@@ -153,10 +153,12 @@ busybox/        mirror/busybox @ 1a64f6a20aaf (1.36.1, static arm64 build)
 vendor-kernel/  8890q/android_kernel_samsung_universal8895 @ 75a068570871 (lineage-20.0),
                 Samsung 4.4 kernel, used only as a register/sequence reference
                 (the four above are fetched by scripts/fetch-sources.sh)
-repack/         your own stock boot.img backup (never commit it)
-firmware/       Wi-Fi blobs copied from your phone (proprietary, never commit)
+repack/         stock boot.img (from the official firmware or a TWRP backup),
+                stockfw/ (downloaded firmware), ufs-backup-*/; never commit
+firmware/       Wi-Fi blobs from your phone or the official firmware
+                (proprietary, never commit)
 out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
-                debian-rootfs.tar, tools/magiskboot
+                debian-rootfs.tar, userdata.img, tools/ (magiskboot, heimdall)
 ```
 
 ### Patches
@@ -191,10 +193,16 @@ adds a Signed-off-by.
 | `scripts/repack.sh` | Puts `out/uniLoader` into your stock `boot.img` (header kept) → `out/new-boot.img`, and checks it. Fetches magiskboot (Magisk v21.4, sha256-checked) on first use |
 | `scripts/make-initramfs.sh` | Packs busybox + `initramfs/init` into `out/ramdisk.cpio.gz` |
 | `scripts/build-rootfs.sh` | Builds `out/debian-rootfs.tar` (Debian trixie arm64 minbase) with mmdebstrap |
-| `scripts/install-wifi-firmware.sh` | Installs the phone's BCM4361 firmware under brcmfmac's file names |
+| `scripts/install-wifi-firmware.sh` | Installs the phone's BCM4361 firmware under brcmfmac's file names (`NVRAM=<file>` if the CID is unknown) |
+| `scripts/fetch-stock-fw.sh` | Downloads the official SM-G950F firmware with samloader and runs `extract-stock-fw.sh` on its AP file. See [Inputs from the official firmware](#inputs-from-the-official-firmware) |
+| `scripts/extract-stock-fw.sh` | Takes `boot.img` and the Wi-Fi blobs out of an official `AP_*.tar.md5` (no root, no phone). Untested on a real package |
+| `scripts/build-heimdall.sh` | Builds heimdall v2.2.2 (Grimler's fork, command line only) → `out/tools/heimdall` |
 | `scripts/rootfs-files/brcmfmac-bind.service` | Re-binds brcmfmac once the rootfs (and firmware) is mounted |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
-| `scripts/ufs-install-rootfs.sh` | Run on the phone: backup of small UFS partitions, then copies the running SD root onto USERDATA |
+| `scripts/make-ufs-image.sh` | Builds `out/userdata.img` (sparse ext4, for Download mode) and `out/debian-ufs-rootfs.tar` (for TWRP) from the rootfs tarball, with UFS fstab, marker, Wi-Fi firmware and first-boot grow; no root needed |
+| `scripts/rootfs-files/s8-growfs.service` | First boot of the UFS image: grows the filesystem to the whole USERDATA, once |
+| `scripts/backup-ufs-partitions.sh` | Run on the PC: read-only copy of every small UFS partition (EFS, PARAM, boot LUs) over ssh |
+| `scripts/ufs-install-rootfs.sh` | Run on the phone: backup of small UFS partitions, then copies the running SD root onto USERDATA (SD → UFS migration) |
 
 ## Prerequisites
 
@@ -209,7 +217,7 @@ from it. About 5 GB of disk is enough (sources are fetched shallow).
 sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
     gcc-aarch64-linux-gnu device-tree-compiler cpio gzip python3 unzip curl \
     mmdebstrap qemu-user-static binfmt-support \
-    dosfstools e2fsprogs \
+    dosfstools e2fsprogs lz4 android-sdk-libsparse-utils \
     picocom telnet openssh-client
 ```
 
@@ -219,38 +227,67 @@ sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
   Debian rootfs.
 - `adb` (Android platform-tools): only for pulling the Wi-Fi firmware from
   TWRP.
+- `lz4 android-sdk-libsparse-utils`: unpacking the official firmware
+  (`lz4`, `simg2img`) and building the UFS image (`img2simg`).
+- **samloader** ([samloader-rs](https://github.com/topjohnwu/samloader-rs),
+  tested 2.0.0): downloads the official firmware from Samsung's servers
+  (no account, no IMEI) **and** flashes in Download mode. Install with
+  Rust's cargo; a current toolchain from [rustup](https://rustup.rs) is
+  tested (Debian's `cargo` 1.85 meets the 2024 edition, but is untested):
+  ```sh
+  cargo install samloader --version 2.0.0 --locked    # → ~/.cargo/bin/samloader
+  sudo ~/.cargo/bin/samloader fix-usb                 # udev rule: Download mode without root
+  ```
+- **heimdall** (alternative flasher,
+  [Grimler's fork](https://git.sr.ht/~grimler/Heimdall)): either Debian's
+  package (`sudo apt install heimdall-flash`, 2.1.0), or v2.2.2 built from
+  source with `sh scripts/build-heimdall.sh` (→ `out/tools/heimdall`, needs
+  `cmake libusb-1.0-0-dev zlib1g-dev`).
 - **magiskboot** to repack `boot.img`: `scripts/repack.sh` downloads
   Magisk v21.4 and checks its sha256 itself. Its x86 `magiskboot` is a static
   i386 binary, so the host kernel needs 32-bit support (default on
   Debian/Ubuntu and WSL2).
 - **WSL2 only:** [usbipd-win](https://github.com/dorssel/usbipd-win) on
-  Windows to pass the phone (USB gadget) or an SD card reader into WSL:
+  Windows to pass the phone (USB gadget, or Download mode, which shows up
+  as a different device with its own bus ID) or an SD card reader into WSL:
   `usbipd attach --wsl --busid <BUSID>` from an admin PowerShell. Without it,
-  use the phone from Windows directly (COM port / UsbNcm network adapter).
+  use the phone from Windows directly (COM port / UsbNcm network adapter;
+  Odin for flashing, see step 6).
 
 ### Phone
 
-- SM-G950F with an **unlocked bootloader** (OEM unlock) and **TWRP**.
-- A backup of the stock `boot.img` (TWRP → Backup → Boot; put it at
-  `repack/boot.img`). Its header is reused for every image built here. Only
-  the repack step needs it, so copy it to the build VM if you repack there.
-- Strongly recommended before any experiment: a TWRP backup of **Boot** and
-  **EFS** (IMEI/calibration data) stored off the phone.
-- A microSD card (tested with a 32 GB card): needed for the first Debian
-  install, which is then copied to the internal UFS. Afterwards it is only
-  the fallback root and can be removed.
-- For Wi-Fi: an intact Android system partition to copy the firmware from.
+- SM-G950F with an **unlocked bootloader** (OEM unlock). Nothing else is
+  needed on the phone for route A of step 6 (Download mode). **TWRP** is
+  used by route B and by the tested route (SD card, then step 8).
+- Samsung's **official SM-G950F firmware**, downloaded by
+  `scripts/fetch-stock-fw.sh`: it provides the `boot.img` template (header
+  and DTBH section are reused for every image built here) and the Wi-Fi
+  blobs. *Untested with a real package so far;* the tested alternative is a
+  TWRP backup of Boot (put it at `repack/boot.img`) and the Wi-Fi blobs
+  pulled with adb (step 5).
+- Strongly recommended: a backup of **EFS** (IMEI/calibration data) stored
+  off the phone: TWRP backup beforehand, or `scripts/backup-ufs-partitions.sh`
+  from Debian after the first boot (it only reads).
+- A microSD card is **optional**: a rescue root, or Debian without touching
+  UFS (step 8).
+- For Wi-Fi: the module's CID (step 5). It is only readable from Android
+  (`/data/vendor/conn/.cid.info`); without it, try the nvram files by hand.
 
 ## Quick start (fresh machine or cloud VM)
 
 ```sh
 git clone <this repo> s8 && cd s8
 sh scripts/fetch-sources.sh                 # linux, uniLoader, busybox at pinned commits
-mkdir -p out && mkdir -p out && sh scripts/build-all.sh 2>&1 | tee out/build.log
-sh scripts/repack.sh /path/to/stock-boot.img   # → out/new-boot.img
+mkdir -p out && sh scripts/build-all.sh 2>&1 | tee out/build.log
+sh scripts/fetch-stock-fw.sh                   # official firmware → repack/boot.img, Wi-Fi blobs
+sh scripts/repack.sh repack/boot.img           # → out/new-boot.img
+sudo sh scripts/build-rootfs.sh                # → out/debian-rootfs.tar
+CID=<your cid> sh scripts/make-ufs-image.sh    # → out/userdata.img
+# phone in Download mode:
+samloader flash -p BOOT out/new-boot.img -p USERDATA out/userdata.img
 ```
 
-Copy `out/new-boot.img` to the phone and flash it (step 6 below).
+Details: firmware (step 5), install routes (step 6), SD card (step 8).
 
 ## Getting the sources
 
@@ -301,12 +338,167 @@ The script checks the result: `KERNEL_FMT [raw]`, the original `EXTRA_SZ`
 `out/uniLoader`. magiskboot splits off the dtb it finds inside uniLoader;
 that is harmless.
 
-### 4. Debian rootfs and SD card
+### 4. Debian rootfs
 
 ```sh
 sudo sh scripts/build-rootfs.sh          # → out/debian-rootfs.tar (~4 min)
                                          # ROOTPW=... to set the root password
 ```
+
+This tarball is the generic root. Step 6 turns it into the UFS image; the
+optional SD card (step 8) takes it as is.
+
+### 5. Wi-Fi firmware (proprietary, from your own phone)
+
+The BCM4361 firmware is not in Debian or linux-firmware, and must never be
+redistributed. Get the blobs once into `firmware/wifi/wifi/`, plus the CID
+(the Wi-Fi module ID that picks the nvram file):
+
+```sh
+# phone in TWRP, Mount → System:
+adb pull /system/vendor/etc/wifi firmware/wifi/
+adb shell cat /data/vendor/conn/.cid.info      # e.g. semco_sem_r02j_e32_b0
+```
+
+Or take them from the official firmware (next section); that needs neither
+TWRP nor Android on the phone. Step 6 installs them into the image
+(`CID=...` or `NVRAM=...`); for an SD root use
+`sudo sh scripts/install-wifi-firmware.sh firmware/wifi/wifi <cid> /mnt`.
+The files end up as `brcmfmac4361-pcie.bin`,
+`brcmfmac4361-pcie.samsung,dreamlte.txt` (+ `brcmfmac4361-pcie.txt`
+symlink) and `brcmfmac4361-pcie.clm_blob` in `/lib/firmware/brcm/`.
+Other install routes (over ssh, from TWRP) are in docs/HANDOFF-WIFI.md.
+
+### Inputs from the official firmware
+
+> **Status: untested on a real Samsung package.** The scripts were only
+> checked against a synthetic `AP_*.tar.md5` (lz4, sparse ext4, md5
+> trailer) and a stand-in for samloader; `samloader check-update` against
+> Samsung's servers works. The TWRP/adb route above is the tested one.
+
+Two inputs normally come from your own phone: `repack/boot.img` (only its
+header and Samsung DTBH `extra` section are used, the kernel is replaced by
+uniLoader) and the Wi-Fi blobs. Both are also in Samsung's official
+SM-G950F firmware, so neither a running Android nor a TWRP backup is
+needed:
+
+```sh
+samloader check-update -m SM-G950F -r XEU      # e.g. G950FXXUCDZE7/G950FOXMCDUD1/...
+sh scripts/fetch-stock-fw.sh                   # REGION=XEU by default; or give a version
+#   → repack/stockfw/ (zip, ~4 GB, reused), repack/boot.img, firmware/wifi/wifi/
+sh scripts/repack.sh repack/boot.img
+```
+
+`fetch-stock-fw.sh` downloads the package with samloader, takes the
+`AP_*.tar.md5` out of the zip and runs `scripts/extract-stock-fw.sh` on it
+(also usable alone, with an AP file from elsewhere). Existing
+`repack/boot.img` and `firmware/wifi/wifi/` are skipped, never overwritten.
+The AP part is the same build for all European CSC regions (XEU, ITV, DBT,
+...). `extract-stock-fw.sh` checks the md5 trailer, unpacks `boot.img(.lz4)` and
+`system.img(.lz4)` (sparse → raw with `simg2img`), and reads the Wi-Fi
+directory out of the image with `debugfs` (no root, no mount). It needs
+about 5 GB free in `out/`. Use a firmware for **SM-G950F**, ideally the
+build that matches the bootloader on the phone, or the latest one. The
+boot.img is only a template and is never flashed as-is, so the
+bootloader's anti-downgrade check does not apply to it.
+
+**The Wi-Fi CID is not in the package.** `/data/vendor/conn/.cid.info` is
+written by Android from the module itself. Use the recorded value if you
+have it (this phone: `semco_sem_r02j_e32_b0`). Otherwise pick an nvram
+by hand and try it (the matching `bcmdhd_sta.bin_<chiprev>` is taken from
+its suffix):
+
+```sh
+NVRAM=nvram.txt_r02j_b0 sh scripts/make-ufs-image.sh       # step 6
+```
+
+A wrong nvram can load without errors but give a weak or no signal, so
+check scan results and signal levels, and try the next one if needed.
+
+### 6. Install Debian on the internal UFS (erases Android's data)
+
+Debian lives on the **USERDATA** partition (sda24, ~58 GB). Installing it
+erases Android's apps and data; nothing else on UFS is written. No SD card
+and no script on the phone are needed. First build the image (no root
+needed):
+
+```sh
+CID=semco_sem_r02j_e32_b0 sh scripts/make-ufs-image.sh   # or NVRAM=..., see step 5
+#   → out/userdata.img          sparse ext4 image   (route A)
+#   → out/debian-ufs-rootfs.tar the same tree, tar  (route B)
+```
+
+The script adds what differs from the SD root: fstab by
+`PARTLABEL=USERDATA`, the `/etc/s8-ufs-root` marker that the initramfs
+requires, the Wi-Fi firmware, and `s8-growfs.service`, which grows the
+filesystem from the image size (`SIZE=4G` by default) to the whole
+partition on first boot.
+
+#### Route A: Download mode (samloader or heimdall), no TWRP needed
+
+> **Status: untested.** Not yet tried whether this phone's Download mode
+> takes a sparse image for USERDATA. If it refuses, use route B; a failed
+> flash can always be repeated from Download mode.
+
+```sh
+# phone off, then Vol Down + Bixby + Power, Vol Up to continue
+# (WSL2: usbipd attach the Download-mode device, it has a new bus ID)
+samloader print-pit | grep -E 'BOOT|USERDATA'     # optional: partition names
+samloader flash -p BOOT out/new-boot.img -p USERDATA out/userdata.img
+# or with heimdall (out/tools/heimdall if built from source):
+heimdall flash --BOOT out/new-boot.img --USERDATA out/userdata.img
+```
+
+Windows without WSL: `ODIN=1 sh scripts/make-ufs-image.sh` also writes
+`out/AP_debian.tar` (`boot.img` + `userdata.img`) for Odin's AP slot.
+Download mode must accept unofficial images (OEM unlock on, the same
+condition as for flashing TWRP). The phone reboots into Debian; the first
+boot grows the filesystem.
+
+#### Route B: TWRP (fallback)
+
+```sh
+# TWRP: Wipe → Format Data → type "yes"   (new ext4 on USERDATA)
+# TWRP: Mount → Data
+adb push out/debian-ufs-rootfs.tar /data/
+adb shell 'cd /data && rm -rf media && tar -xpf debian-ufs-rootfs.tar && rm debian-ufs-rootfs.tar && sync'
+```
+
+Then flash `out/new-boot.img` (step 7) and reboot. TWRP's tar is untested
+with this tarball: if `ls -l /data/usr/bin/sudo /data/lib` in TWRP looks
+wrong (owner not root, `/data/lib` not a symlink to `usr/lib`), use route A
+or the SD route (step 8).
+
+#### After the first boot
+
+```sh
+sh scripts/backup-ufs-partitions.sh    # on the PC: EFS, PARAM, boot LUs → repack/ufs-backup-<date>/
+```
+
+Read-only copies of every small UFS partition, over ssh. Keep them private
+(EFS has the IMEI). `findmnt /` shows `/dev/sda24`, and `df -h /` the
+whole partition once `s8-growfs` has run.
+
+### 7. Flash only the boot image (kernel updates)
+
+After a kernel rebuild only BOOT changes:
+
+- Download mode: `samloader flash -p BOOT out/new-boot.img` (or
+  `heimdall flash --BOOT out/new-boot.img`)
+- TWRP: **Install → Install Image → select `new-boot.img` → Boot
+  partition**, and reboot.
+
+To go back to Android: flash the official firmware (the zip in
+`repack/stockfw/`: `samloader flash -b BL_*.tar.md5 -a AP_*.tar.md5 -c CP_*.tar.md5 -s CSC_*.tar.md5`), or
+restore TWRP's **Boot** and **Data** backups. Force restart: Vol Down +
+Power for about 10 s. Recovery: Vol Up + Bixby + Power. Download mode:
+Vol Down + Bixby + Power.
+
+### 8. SD card (optional: rescue root, or SD-only install)
+
+The initramfs falls back to SD p2 when USERDATA has no Debian with the
+marker, and `s8.root=sd` on the command line forces it. Useful as a rescue
+system, or to run Debian without touching UFS at all.
 
 Card layout: p1 = 1 GiB FAT32 (label `SD`, holds boot images and
 `s8-logs/`), p2 = rest, ext4 (label `debian`, rootfs). With the card reader
@@ -319,39 +511,12 @@ printf 'label: dos\n,1GiB,c\n,,83\n' | sudo sfdisk $D
 sudo mkfs.vfat -F 32 -n SD ${D}1 && sudo mkfs.ext4 -L debian ${D}2
 sudo mount ${D}2 /mnt
 sudo tar --numeric-owner -xpf out/debian-rootfs.tar -C /mnt
-```
-
-### 5. Wi-Fi firmware (proprietary, from your own phone)
-
-The BCM4361 firmware is not in Debian or linux-firmware. Copy it from the
-phone's Android system partition and never redistribute it.
-
-```sh
-# phone in TWRP, Mount → System:
-adb pull /system/vendor/etc/wifi firmware/wifi/
-adb shell cat /data/vendor/conn/.cid.info      # e.g. semco_sem_r02j_e32_b0
 sudo sh scripts/install-wifi-firmware.sh firmware/wifi/wifi <cid> /mnt
 sudo umount /mnt
 ```
 
-This installs `brcmfmac4361-pcie.bin`,
-`brcmfmac4361-pcie.samsung,dreamlte.txt` (+ `brcmfmac4361-pcie.txt`
-symlink) and `brcmfmac4361-pcie.clm_blob` into `/lib/firmware/brcm/`.
-Other install routes (over ssh, from TWRP) are in docs/HANDOFF-WIFI.md.
-
-### 6. Flash
-
-Copy the image to the phone (or to SD p1), then in TWRP:
-**Install → Install Image → select `new-boot.img` → Boot partition**, and
-reboot.
-
-To go back to Android: TWRP **Restore → Boot** backup (and Data, since
-Debian replaces it once moved to UFS). Force restart: Vol Down + Power for
-about 10 s. Recovery: Vol Up + Bixby + Power.
-
-### 7. Move Debian to the internal UFS (optional, erases Android's data)
-
-Boot from the SD card with a current image, then:
+**Moving an SD install to UFS** (the older route, tested 2026-12-06): boot
+from the SD card, then
 
 ```sh
 scp scripts/ufs-install-rootfs.sh scripts/rootfs-files/60-ufs-readonly.rules root@172.16.42.1:/root/
@@ -359,8 +524,9 @@ ssh root@172.16.42.1
 sh /root/ufs-install-rootfs.sh     # backup → type ERASE USERDATA → mkfs + copy
 ```
 
-Copy the backup it makes (SD p1 `s8-ufs-backup/`: EFS, PARAM, boot LUs, …)
-to the PC before confirming. After a reboot `findmnt /` shows `/dev/sda24`.
+It copies the *running* SD root (with your changes) onto USERDATA, after a
+backup of the small partitions to SD p1 `s8-ufs-backup/`; copy that to the
+PC before confirming.
 
 ## Using it
 
@@ -460,14 +626,12 @@ and the bring-up history: [HANDOFF-UFS.md](docs/HANDOFF-UFS.md).
 - **Debian runs from UFS (since 2026-12-06, USERDATA = sda24, ext4 label
   `debian-ufs`).** The initramfs boots the GPT partition named USERDATA if it
   carries `/etc/s8-ufs-root`, otherwise the SD card p2 (`s8.root=sd` on the
-  command line forces SD). The SD card can be removed.
-  `scripts/ufs-install-rootfs.sh` (run on the phone, booted from SD) backs up
-  all small UFS partitions to SD p1 `s8-ufs-backup/`, asks for the
-  confirmation `ERASE USERDATA`, then formats sda24 (`debian-ufs` label) and
-  copies the running root. The udev rule
+  command line forces SD). The SD card can be removed. Installing it: step 6
+  (image from `scripts/make-ufs-image.sh`, via Download mode or TWRP), or
+  from a running SD install with `scripts/ufs-install-rootfs.sh` (step 8). The udev rule
   (`scripts/rootfs-files/60-ufs-readonly.rules`) keeps every other UFS
-  partition read-only. **Don't let TWRP "Format Data" / "Wipe Data"**: that
-  is now the Debian root.
+  partition read-only. **Don't let TWRP "Format Data" / "Wipe Data"**, and
+  don't flash USERDATA again, unless you mean to: that is the Debian root.
 - Wi-Fi firmware can now be copied from SYSTEM
   (`mount -o ro /dev/disk/by-partlabel/SYSTEM /mnt`, then `/mnt/vendor/etc/wifi`).
 - Command-line knobs from patch 0008 if a board misbehaves:
