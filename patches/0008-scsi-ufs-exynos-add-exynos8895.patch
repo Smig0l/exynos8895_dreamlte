@@ -1,0 +1,297 @@
+scsi: ufs: exynos: add Exynos8895 support
+
+The Exynos8895 UFS 2.1 host (downstream "UFS_VER_0004") is the same
+generation as the FSD one. Add a variant with the UniPro/PCS sequences
+of the downstream phy-init, post-phy-init and calib-of-hs tables:
+
+- drv_init: IO coherency (FSYS0 sysreg 0x700, bits 8-9), PHY reference
+  clock from the TCXO (sysreg 0x1150 bit 0), IOP ACG under
+  UFS_ACG_DISABLE control, and the EL3 calls downstream uses for the
+  protector (FMP_SECURITY with the plain PRDT format, SMU_INIT). The
+  protector registers are not written from the normal world
+  (OPT_UFSPR_SECURE). The SMC numbers differ from gs101.
+- pre_link: MPHY reference clock select, ACG off, PCS clock periods
+  from the UniPro clock, RX/TX PCS tuning, connection setup.
+- post_link: PA_TActivate/PA_Hibern8Time from the capability exchange,
+  PA_SaveConfigTime, PCS RX tuning, 1 us tick on the UniPro clock,
+  AXI burst length 3.
+- pre_pwr_change: terminations, L2 timers, and the target HS gear and
+  series for the PHY tables.
+
+Also add two bring-up module parameters, max_hs_gear (0 keeps the link
+in PWM mode) and max_lanes, that cap the negotiated power mode.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 265e01467a9b3..4d69ed1c141e7 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -1756,6 +1756,14 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
+ 	return ret;
+ }
+ 
++/* Bring-up knobs: cap the negotiated power mode (-1/0 = no cap) */
++static int max_hs_gear = -1;
++module_param(max_hs_gear, int, 0444);
++MODULE_PARM_DESC(max_hs_gear, "Highest HS gear to use; 0 stays in PWM mode");
++static int max_lanes;
++module_param(max_lanes, int, 0444);
++MODULE_PARM_DESC(max_lanes, "Highest number of lanes to use");
++
+ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
+ 					 const struct ufs_pa_layer_attr *dev_max_params,
+ 					 struct ufs_pa_layer_attr *dev_req_params)
+@@ -1768,6 +1776,21 @@ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
+ 	host_params.hs_tx_gear = exynos_ufs_get_hs_gear(hba);
+ 	host_params.hs_rx_gear = exynos_ufs_get_hs_gear(hba);
+ 
++	if (max_hs_gear == 0) {
++		host_params.desired_working_mode = UFS_PWM_MODE;
++	} else if (max_hs_gear > 0) {
++		host_params.hs_tx_gear = min_t(u32, host_params.hs_tx_gear,
++					       max_hs_gear);
++		host_params.hs_rx_gear = min_t(u32, host_params.hs_rx_gear,
++					       max_hs_gear);
++	}
++	if (max_lanes > 0) {
++		host_params.tx_lanes = min_t(u32, host_params.tx_lanes,
++					     max_lanes);
++		host_params.rx_lanes = min_t(u32, host_params.rx_lanes,
++					     max_lanes);
++	}
++
+ 	return ufshcd_negotiate_pwr_params(&host_params, dev_max_params, dev_req_params);
+ }
+ 
+@@ -2007,6 +2030,221 @@ static int fsd_ufs_suspend(struct exynos_ufs *ufs)
+ 	return 0;
+ }
+ 
++/*
++ * Exynos8895 (UFS 2.1 host, downstream "UFS_VER_0004"). Same IP generation
++ * as FSD; the values below come from the Samsung downstream device tree
++ * (phy-init / post-phy-init / calib-of-hs-rate-b tables) and driver.
++ */
++#define HCI_UFS_ACG_DISABLE		0xFC
++#define HCI_UFS_ACG_DISABLE_EN		BIT(0)
++#define HCI_MPHY_REFCLK_SEL		0x108
++#define MPHY_REFCLK_SEL_ALT		BIT(0)
++
++/* FSYS0 sysreg */
++#define EXYNOS8895_UFS_SHARABLE		(BIT(9) | BIT(8))
++#define EXYNOS8895_UFS_TCXO_SEL		0x1150
++#define EXYNOS8895_UFS_TCXO_SEL_ALT	BIT(0)
++
++/* EL3 services; the UFS protector registers are not accessible from NS */
++#define EXYNOS8895_SMC_CMD_FMP_SECURITY	\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
++			   ARM_SMCCC_OWNER_SIP, 0x1810)
++#define EXYNOS8895_SMC_CMD_SMU		\
++	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
++			   ARM_SMCCC_OWNER_SIP, 0x1830)
++#define EXYNOS8895_FMP_ID_UFS		0
++#define EXYNOS8895_FMP_DESCTYPE_0	0	/* standard 16-byte PRDT */
++#define EXYNOS8895_FMP_SMU_INIT		0
++
++#define EXYNOS8895_PCS_OV_TM		0x200
++#define EXYNOS8895_RX_MIN_ACTV_TIME_CAP	3
++
++static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
++{
++	struct exynos_ufs_uic_attr *attr = ufs->drv_data->uic_attr;
++	struct ufs_hba *hba = ufs->hba;
++	struct arm_smccc_res res;
++	u32 reg;
++	int ret;
++
++	/*
++	 * Downstream sets no PA_Granularity and derives PA_TActivate and
++	 * PA_Hibern8Time from the capability exchange, see post_link.
++	 */
++	attr->pa_granularity = 0;
++	attr->pa_tactivate = 0;
++	attr->pa_hibern8time = 0;
++
++	ret = exynos_ufs_shareability(ufs);
++	if (ret)
++		return ret;
++
++	/* reference clock from the TCXO ("alternative" path) */
++	if (ufs->sysreg) {
++		ret = regmap_update_bits(ufs->sysreg, EXYNOS8895_UFS_TCXO_SEL,
++					 EXYNOS8895_UFS_TCXO_SEL_ALT,
++					 EXYNOS8895_UFS_TCXO_SEL_ALT);
++		if (ret)
++			return ret;
++	}
++
++	/* set ACG to be controlled by UFS_ACG_DISABLE */
++	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
++	hci_writel(ufs, reg & ~HCI_IOP_ACG_DISABLE_EN, HCI_IOP_ACG_DISABLE);
++
++	/* Plain PRDT entries, no inline encryption; SMU open for all LUNs */
++	arm_smccc_smc(EXYNOS8895_SMC_CMD_FMP_SECURITY, 0, EXYNOS8895_FMP_ID_UFS,
++		      EXYNOS8895_FMP_DESCTYPE_0, 0, 0, 0, 0, &res);
++	if (res.a0)
++		dev_warn(hba->dev, "SMC FMP_SECURITY failed: %ld\n", res.a0);
++
++	arm_smccc_smc(EXYNOS8895_SMC_CMD_SMU, EXYNOS8895_FMP_SMU_INIT,
++		      EXYNOS8895_FMP_ID_UFS, 0, 0, 0, 0, 0, &res);
++	if (res.a0)
++		dev_warn(hba->dev, "SMC SMU_INIT failed: %ld\n", res.a0);
++
++	return 0;
++}
++
++static int exynos8895_ufs_pre_link(struct exynos_ufs *ufs)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 period;
++	int i;
++
++	/* the lane loops below run before exynos_ufs_phy_init() reads these */
++	if (!ufs->avail_ln_rx || !ufs->avail_ln_tx) {
++		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILRXDATALANES),
++			       &ufs->avail_ln_rx);
++		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILTXDATALANES),
++			       &ufs->avail_ln_tx);
++	}
++
++	/* downstream uses the UniPro clock for its PHY/timer periods */
++	ufs->pclk_rate = ufs->mclk_rate;
++	period = NSEC_PER_SEC / ufs->mclk_rate;
++
++	hci_writel(ufs, hci_readl(ufs, HCI_MPHY_REFCLK_SEL) |
++		   MPHY_REFCLK_SEL_ALT, HCI_MPHY_REFCLK_SEL);
++	hci_writel(ufs, hci_readl(ufs, HCI_UFS_ACG_DISABLE) |
++		   HCI_UFS_ACG_DISABLE_EN, HCI_UFS_ACG_DISABLE);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_DBG_CLK_PERIOD), period);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(EXYNOS8895_PCS_OV_TM), 0x40);
++	for_each_ufs_rx_lane(ufs, i) {
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(VND_RX_CLK_PRD, i), period);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x5c, i), 0x38);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0f, i), 0x0);
++		/* THIBERN8 capability (200 us) */
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x65, i), 0x1);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x69, i), 0x1);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x21, i), 0x0);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x22, i), 0x0);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x84, i), 0x1);
++	}
++	for_each_ufs_tx_lane(ufs, i) {
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(VND_TX_CLK_PRD, i), period);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x04, i), 0x1);
++	}
++	ufshcd_dme_set(hba, UIC_ARG_MIB(EXYNOS8895_PCS_OV_TM), 0x0);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_DBG_AUTOMODE_THLD), 0x4e20);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_DBG_OPTION_SUITE), 0x2e820183);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), 0x0);
++
++	exynos_ufs_establish_connt(ufs);
++
++	return 0;
++}
++
++static int exynos8895_ufs_post_link(struct exynos_ufs *ufs)
++{
++	struct ufs_hba *hba = ufs->hba;
++	u32 peer_tactivate, hibern8time;
++	int i;
++
++	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TACTIVATE), &peer_tactivate);
++	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_HIBERN8TIME), &hibern8time);
++	if (peer_tactivate >= EXYNOS8895_RX_MIN_ACTV_TIME_CAP)
++		ufshcd_dme_peer_set(hba, UIC_ARG_MIB(PA_TACTIVATE),
++				    peer_tactivate + 1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_HIBERN8TIME), hibern8time + 1);
++
++	exynos_ufs_enable_dbg_mode(hba);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_SAVECONFIGTIME), 0xfa);
++	exynos_ufs_disable_dbg_mode(hba);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(EXYNOS8895_PCS_OV_TM), 0x40);
++	for_each_ufs_rx_lane(ufs, i) {
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x35, i), 0x05);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x73, i), 0x01);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x41, i), 0x02);
++		ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x42, i), 0xac);
++	}
++	ufshcd_dme_set(hba, UIC_ARG_MIB(EXYNOS8895_PCS_OV_TM), 0x0);
++
++	/* 1 us tick counted on the UniPro clock (IA_TICK_SEL set by opts) */
++	hci_writel(ufs, (ufs->mclk_rate / USEC_PER_SEC) & CNT_VAL_1US_MASK,
++		   HCI_1US_TO_CNT_VAL);
++	hci_writel(ufs, WLU_EN | WLU_BURST_LEN(3),
++		   HCI_AXIDMA_RWDATA_BURST_LEN);
++
++	return 0;
++}
++
++static int exynos8895_ufs_pre_pwr_change(struct exynos_ufs *ufs,
++					 struct ufs_pa_layer_attr *pwr)
++{
++	struct ufs_hba *hba = ufs->hba;
++	bool hs = ufshcd_is_hs_mode(pwr);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXTERMINATION), hs);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_RXTERMINATION), hs);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA0), 12000);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA1), 32000);
++	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA2), 16000);
++
++	unipro_writel(ufs, 8064, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER0);
++	unipro_writel(ufs, 28224, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER1);
++	unipro_writel(ufs, 20160, UNIPRO_DME_POWERMODE_REQ_LOCALL2TIMER2);
++	unipro_writel(ufs, 12000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER0);
++	unipro_writel(ufs, 32000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER1);
++	unipro_writel(ufs, 16000, UNIPRO_DME_POWERMODE_REQ_REMOTEL2TIMER2);
++
++	/* PHY TX amplitude/cap values depend on the target gear */
++	if (hs)
++		phy_set_mode_ext(ufs->phy,
++				 pwr->hs_rate == PA_HS_MODE_A ?
++				 PHY_MODE_UFS_HS_A : PHY_MODE_UFS_HS_B,
++				 max_t(u32, pwr->gear_rx, pwr->gear_tx));
++
++	return 0;
++}
++
++static struct exynos_ufs_uic_attr exynos8895_uic_attr = {
++	.tx_trailingclks		= 0x10,
++	/* PA_DBG_CLK_PERIOD and PA_DBG_OPTION_SUITE are set in pre_link */
++};
++
++static const struct exynos_ufs_drv_data exynos8895_ufs_drvs = {
++	.uic_attr		= &exynos8895_uic_attr,
++	.quirks			= UFSHCD_QUIRK_PRDT_BYTE_GRAN |
++				  UFSHCI_QUIRK_BROKEN_REQ_LIST_CLR |
++				  UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
++				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING |
++				  UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR,
++	.opts			= EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |
++				  EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
++				  EXYNOS_UFS_OPT_UFSPR_SECURE |
++				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT,
++	.iocc_mask		= EXYNOS8895_UFS_SHARABLE,
++	.drv_init		= exynos8895_ufs_drv_init,
++	.pre_link		= exynos8895_ufs_pre_link,
++	.post_link		= exynos8895_ufs_post_link,
++	.pre_pwr_change		= exynos8895_ufs_pre_pwr_change,
++};
++
+ static inline u32 get_mclk_period_unipro_18(struct exynos_ufs *ufs)
+ {
+ 	return (16 * 1000 * 1000000UL / ufs->mclk_rate);
+@@ -2316,6 +2554,8 @@ static const struct of_device_id exynos_ufs_of_match[] = {
+ 	  .data	      = &gs101_ufs_drvs },
+ 	{ .compatible = "samsung,exynos7-ufs",
+ 	  .data	      = &exynos_ufs_drvs },
++	{ .compatible = "samsung,exynos8895-ufs",
++	  .data	      = &exynos8895_ufs_drvs },
+ 	{ .compatible = "samsung,exynosautov9-ufs",
+ 	  .data	      = &exynosauto_ufs_drvs },
+ 	{ .compatible = "samsung,exynosautov9-ufs-vh",

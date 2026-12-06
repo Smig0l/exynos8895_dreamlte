@@ -1,0 +1,75 @@
+arm64: dts: exynos8895-dreamlte: power the microSD slot
+
+The card VDD on dreamlte is a GPIO-switched supply enabled by gpb1-1
+(TFLASH_EN in the vendor tree). Nothing drove the pin, so the card stayed
+unpowered and never answered CMD0. Model it as a fixed regulator and use it
+as vmmc-supply.
+
+The I/O pad supply is S2MPS17 LDO2, which mainline cannot control yet, so
+UHS 1.8 V signalling is not possible. Drop sd-uhs-sdr50/sdr104, add
+no-1-8-v and cap-sd-highspeed so the card runs in 3.3 V high-speed mode.
+
+Verified by hand on SM-G950F: driving gpb1-1 high and rebinding dw_mmc
+makes the card enumerate.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 32bfe913b82e3..60f0d078fe67b 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -100,6 +100,19 @@ reg_placeholder: regulator-0 {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "reg-placeholder";
+ 	};
++
++	/* microSD card VDD, switched by gpb1-1 (TFLASH_EN) */
++	vmmc_sd: regulator-vmmc-sd {
++		compatible = "regulator-fixed";
++		regulator-name = "vmmc_sd";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&gpb1 1 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <10000>;
++		pinctrl-0 = <&sd2_pwr_en>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &hsi2c_23 {
+@@ -134,10 +147,14 @@ &mmc {
+ 	cd-gpios = <&gpa1 5 GPIO_ACTIVE_LOW>;
+ 	clock-frequency = <800000000>;
+ 	disable-wp;
+-	sd-uhs-sdr50;
+-	sd-uhs-sdr104;
+-
+-	/* TODO: Add regulators once PMIC is implemented */
++	cap-sd-highspeed;
++	/*
++	 * The I/O pads are fed by S2MPS17 LDO2, which has no driver yet, so
++	 * the signalling voltage cannot be switched to 1.8 V. Stay at 3.3 V
++	 * and leave UHS modes off until a PMIC driver provides vqmmc.
++	 */
++	no-1-8-v;
++	vmmc-supply = <&vmmc_sd>;
+ 
+ 	samsung,dw-mshc-ciu-div = <3>;
+ 	samsung,dw-mshc-ddr-timing = <1 2>;
+@@ -203,6 +220,15 @@ ts_int: ts-int-pins {
+ 	};
+ };
+ 
++&pinctrl_peric0 {
++	sd2_pwr_en: sd2-pwr-en-pins {
++		samsung,pins = "gpb1-1";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++	};
++};
++
+ &usi9 {
+ 	samsung,mode = <USI_MODE_I2C0_1>;
+ 

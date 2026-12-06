@@ -1,0 +1,82 @@
+arm64: dts: exynos8895: add USB DRD controller and PHY; enable on dreamlte
+
+DWC3 at 0x10c00000 (GIC SPI 337), PHY at 0x10e00000 + 0x10e10000,
+refclk select at 0x10e50070 (values from the vendor 4.4 device tree).
+dreamlte: peripheral mode, high-speed only. Not tested on hardware yet.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index da02b557a8f27..32bfe913b82e3 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -146,6 +146,19 @@ &mmc {
+ 	status = "okay";
+ };
+ 
++&usbdrd {
++	status = "okay";
++};
++
++&usbdrd_phy {
++	status = "okay";
++};
++
++&usbdrd_dwc3 {
++	dr_mode = "peripheral";
++	maximum-speed = "high-speed";
++};
++
+ &pinctrl_alive {
+ 	key_power: key-power-pins {
+ 		samsung,pins = "gpa2-4";
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index a9a6f6970d717..a62ff47818bd5 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1425,6 +1425,45 @@ spi_1: spi@109e0000 {
+ 			status = "disabled";
+ 		};
+ 
++		usbdrd: usb@10c00000 {
++			compatible = "samsung,exynos8895-dwusb3";
++			ranges = <0x0 0x10c00000 0x10000>;
++			#address-cells = <1>;
++			#size-cells = <1>;
++			clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_ACLK>,
++				 <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_REF_CLK>,
++				 <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_SUSPEND_CLK>;
++			clock-names = "bus_early", "ref", "susp_clk";
++
++			status = "disabled";
++
++			usbdrd_dwc3: usb@0 {
++				compatible = "snps,dwc3";
++				reg = <0x0 0x10000>;
++				interrupts = <GIC_SPI 337 IRQ_TYPE_LEVEL_HIGH>;
++				phys = <&usbdrd_phy 0>;
++				phy-names = "usb2-phy";
++				snps,dis_u2_susphy_quirk;
++				snps,dis_u3_susphy_quirk;
++				snps,usb2-gadget-lpm-disable;
++			};
++		};
++
++		usbdrd_phy: phy@10e00000 {
++			compatible = "samsung,exynos8895-usbdrd-phy";
++			/* port 0, port 1 (Type-C flip), USBPHY refclk select */
++			reg = <0x10e00000 0x100>,
++			      <0x10e10000 0x100>,
++			      <0x10e50070 0x10>;
++			#phy-cells = <1>;
++			clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_ACLK>,
++				 <&oscclk>;
++			clock-names = "phy", "ref";
++			samsung,pmu-syscon = <&pmu_system_controller>;
++
++			status = "disabled";
++		};
++
+ 		cmu_fsys0: clock-controller@11000000 {
+ 			compatible = "samsung,exynos8895-cmu-fsys0";
+ 			reg = <0x11000000 0x8000>;

@@ -1,0 +1,135 @@
+scsi: ufs: exynos: get power mode results from UniPro on Exynos8895
+
+The first hardware test brought the link up, but the power mode change
+to HS failed with "host upmcrs:0x0": the Exynos8895 host does not update
+HCS.UPMCRS. The downstream driver reads the result from the UniPro DME
+indication registers instead (UFSHCD_QUIRK_GET_UPMCRS_DIRECT there).
+
+- core: add an optional get_upmcrs() variant op, used by
+  ufshcd_uic_pwr_ctrl() instead of HCS.UPMCRS when present.
+- exynos: implement it; with the new OPT_UPMCRS_FROM_UNIPRO it reads
+  DME_PWR_IND_RESULT (0x78ec) or the hibern8 enter/exit indication
+  results, otherwise HCS.UPMCRS as before.
+- exynos: OPT_SKIP_SYNC_PATTERN_MASK. The generic RX sync pattern mask
+  setup uses PA_DBG_OV_TM (0x9540), which this host rejects; downstream
+  only does it for HS series A.
+
+Set both options for Exynos8895.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index c9b2eefbd7b0b..dbdebe0804bff 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -4581,7 +4581,10 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
+ 	}
+ 
+ check_upmcrs:
+-	status = ufshcd_get_upmcrs(hba);
++	if (hba->vops && hba->vops->get_upmcrs)
++		status = hba->vops->get_upmcrs(hba, cmd);
++	else
++		status = ufshcd_get_upmcrs(hba);
+ 	if (status != PWR_LOCAL) {
+ 		dev_err(hba->dev,
+ 			"pwr ctrl cmd 0x%x with (MIBattribute 0x%x, mode 0x%x) failed, host upmcrs:0x%x\n",
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 4d69ed1c141e7..278e396a7cf5b 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -927,7 +927,8 @@ static int exynos_ufs_pre_pwr_mode(struct ufs_hba *hba,
+ 		ufs->drv_data->pre_pwr_change(ufs, dev_req_params);
+ 
+ 	if (ufshcd_is_hs_mode(dev_req_params)) {
+-		exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
++		if (!(ufs->opts & EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK))
++			exynos_ufs_config_sync_pattern_mask(ufs, dev_req_params);
+ 
+ 		switch (dev_req_params->hs_rate) {
+ 		case PA_HS_MODE_A:
+@@ -2237,7 +2238,9 @@ static const struct exynos_ufs_drv_data exynos8895_ufs_drvs = {
+ 	.opts			= EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |
+ 				  EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
+ 				  EXYNOS_UFS_OPT_UFSPR_SECURE |
+-				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT,
++				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT |
++				  EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO |
++				  EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK,
+ 	.iocc_mask		= EXYNOS8895_UFS_SHARABLE,
+ 	.drv_init		= exynos8895_ufs_drv_init,
+ 	.pre_link		= exynos8895_ufs_pre_link,
+@@ -2341,6 +2344,30 @@ static int gs101_ufs_pre_pwr_change(struct exynos_ufs *ufs,
+ 	return 0;
+ }
+ 
++/* UniPro DME indication results, for hosts without a usable HCS.UPMCRS */
++#define UNIPRO_DME_HIBERN8_ENTER_IND_RESULT	0x7868
++#define UNIPRO_DME_HIBERN8_EXIT_IND_RESULT	0x7878
++#define UNIPRO_DME_PWR_IND_RESULT		0x78ec
++
++static u8 exynos_ufs_get_upmcrs(struct ufs_hba *hba,
++				const struct uic_command *cmd)
++{
++	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
++	u32 reg;
++
++	if (!(ufs->opts & EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO))
++		return (ufshcd_readl(hba, REG_CONTROLLER_STATUS) >> 8) & 0x7;
++
++	if (cmd->command == UIC_CMD_DME_HIBER_ENTER)
++		reg = UNIPRO_DME_HIBERN8_ENTER_IND_RESULT;
++	else if (cmd->command == UIC_CMD_DME_HIBER_EXIT)
++		reg = UNIPRO_DME_HIBERN8_EXIT_IND_RESULT;
++	else
++		reg = UNIPRO_DME_PWR_IND_RESULT;
++
++	return unipro_readl(ufs, reg) & 0x7;
++}
++
+ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
+ 	.name				= "exynos_ufs",
+ 	.init				= exynos_ufs_init,
+@@ -2353,6 +2380,7 @@ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
+ 	.setup_xfer_req			= exynos_ufs_specify_nexus_t_xfer_req,
+ 	.setup_task_mgmt		= exynos_ufs_specify_nexus_t_tm_req,
+ 	.hibern8_notify			= exynos_ufs_hibern8_notify,
++	.get_upmcrs			= exynos_ufs_get_upmcrs,
+ 	.suspend			= exynos_ufs_suspend,
+ 	.resume				= exynos_ufs_resume,
+ 	.fill_crypto_prdt		= exynos_ufs_fmp_fill_prdt,
+diff --git a/drivers/ufs/host/ufs-exynos.h b/drivers/ufs/host/ufs-exynos.h
+index abe7e472759e9..abc449daced26 100644
+--- a/drivers/ufs/host/ufs-exynos.h
++++ b/drivers/ufs/host/ufs-exynos.h
+@@ -245,6 +245,8 @@ struct exynos_ufs {
+ #define EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR	BIT(5)
+ #define EXYNOS_UFS_OPT_UFSPR_SECURE		BIT(6)
+ #define EXYNOS_UFS_OPT_TIMER_TICK_SELECT	BIT(7)
++#define EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO	BIT(8)
++#define EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK	BIT(9)
+ };
+ 
+ #define for_each_ufs_rx_lane(ufs, i) \
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index be62165b785e0..606bc409ad442 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -385,6 +385,8 @@ struct ufshcd_tx_eq_params {
+  *                     variant specific Uni-Pro initialization.
+  * @link_startup_notify: called before and after Link startup is carried out
+  *                       to allow variant specific Uni-Pro initialization.
++ * @get_upmcrs: called to get the result of a power mode change or hibern8
++ *              UIC command, for hosts that don't report it in HCS.UPMCRS
+  * @negotiate_pwr_mode: called to negotiate power mode.
+  * @pwr_change_notify: called before and after a power mode change
+  *			is carried out to allow vendor spesific capabilities
+@@ -435,6 +437,8 @@ struct ufs_hba_variant_ops {
+ 				     enum ufs_notify_change_status);
+ 	int	(*link_startup_notify)(struct ufs_hba *,
+ 				       enum ufs_notify_change_status);
++	u8	(*get_upmcrs)(struct ufs_hba *hba,
++			      const struct uic_command *cmd);
+ 	int	(*negotiate_pwr_mode)(struct ufs_hba *hba,
+ 				      const struct ufs_pa_layer_attr *desired_pwr_mode,
+ 				      struct ufs_pa_layer_attr *final_params);

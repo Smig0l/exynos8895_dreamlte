@@ -1,0 +1,144 @@
+diff --git a/board/samsung/board-dreamlte.c b/board/samsung/board-dreamlte.c
+index b9c5092..2cb6425 100644
+--- a/board/samsung/board-dreamlte.c
++++ b/board/samsung/board-dreamlte.c
+@@ -12,6 +12,8 @@
+ #include <lib/debug.h>
+ #include <soc/exynos8895.h>
+ #include <drivers/samsung/exynos-speedy.h>
++#include <lib/libfdt/libfdt.h>
++#include <drivers/ramdisk-handler.h>
+ 
+ /* DECON Register MAP */
+ #define HW_SW_TRIG_CONTROL		0x70
+@@ -35,6 +37,8 @@ struct s2mps17_data {
+ /* Slave addr = 0xCC */
+ /* S2MPS17 Register MAP */
+ #define S2MPS17_PMIC_REG_L2CTRL		0x3e
++#define S2MPS17_PMIC_REG_L6CTRL		0x42
++#define S2MPS17_PMIC_REG_L10CTRL	0x47
+ #define S2MPS17_PMIC_REG_L34CTRL	0x5f
+ #define S2MPS17_PMIC_REG_L35CTRL	0x60
+ 
+@@ -108,6 +112,78 @@ handle_err:
+ 	return;
+ }
+ 
++/*
++ * USB PHY supplies: LDO6 (HS, 1.8 V base, 25 mV steps) and LDO10 (SS, 0.4 V
++ * base, 12.5 mV steps). The vendor kernel only toggles the enable bits and
++ * keeps the voltage S-Boot programmed. Linux has no S2MPS17 driver yet, so
++ * turn them on here and pass the before/after register values via /chosen.
++ */
++struct usb_ldo {
++	const char *name;
++	uint8_t reg;
++	uint8_t vsel_min, vsel_max, vsel_fallback;
++	uint32_t before, after;
++	int ok;
++};
++
++static struct usb_ldo usb_ldos[] = {
++	/* 1.7..3.35 V per vendor DT -> 0..62; fallback 3.3 V */
++	{ "uniloader,s2mps17-l6ctrl", S2MPS17_PMIC_REG_L6CTRL, 0, 62, 60 },
++	/* 0.70..0.95 V per vendor DT -> 24..44; fallback 0.85 V */
++	{ "uniloader,s2mps17-l10ctrl", S2MPS17_PMIC_REG_L10CTRL, 24, 44, 36 },
++};
++
++static void s2mps17_usb_ldo_setup(void)
++{
++	struct speedy_transaction tr = { .base = SPEEDY_BASE, .slave = 1 };
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(usb_ldos); i++) {
++		struct usb_ldo *l = &usb_ldos[i];
++		uint32_t v, vsel;
++
++		tr.offset = l->reg;
++		if (speedy_read(&tr))
++			goto err;
++		l->before = tr.val & 0xff;
++
++		vsel = l->before & S2MPS17_LDO_VSEL_MASK;
++		if (vsel < l->vsel_min || vsel > l->vsel_max)
++			vsel = l->vsel_fallback;
++		v = S2MPS17_ENABLE_MASK | vsel;
++
++		tr.offset = l->reg;
++		tr.val = v;
++		if (speedy_write(&tr))
++			goto err;
++
++		tr.offset = l->reg;
++		if (speedy_read(&tr))
++			goto err;
++		l->after = tr.val & 0xff;
++		l->ok = 1;
++		printk(KERN_INFO, "s2mps17: reg 0x%x 0x%x -> 0x%x\n",
++		       l->reg, l->before, l->after);
++		continue;
++err:
++		printk(KERN_ERR, "s2mps17: usb ldo reg 0x%x failed\n", l->reg);
++	}
++}
++
++/* Called by ramdisk_handler_patch_dtb() with the /chosen node offset */
++void board_patch_dtb(void *fdt, int chosen)
++{
++	for (unsigned int i = 0; i < ARRAY_SIZE(usb_ldos); i++) {
++		struct usb_ldo *l = &usb_ldos[i];
++		uint32_t cells[2] = { l->before, l->after };
++
++		if (!l->ok)
++			continue;
++		cells[0] = cpu_to_fdt32(cells[0]);
++		cells[1] = cpu_to_fdt32(cells[1]);
++		fdt_setprop(fdt, chosen, l->name, cells, sizeof(cells));
++	}
++}
++
+ int dreamlte_init(void)
+ {
+ 	/* allow framebuffer to be written to */
+@@ -130,6 +206,7 @@ static const struct device dreamlte_devices[] = {
+ int dreamlte_late_init(void)
+ {
+ 	s2mps17_setup();
++	s2mps17_usb_ldo_setup();
+ 
+ 	return 0;
+ }
+diff --git a/drivers/ramdisk-handler.c b/drivers/ramdisk-handler.c
+index b38aa1d..a3618c9 100644
+--- a/drivers/ramdisk-handler.c
++++ b/drivers/ramdisk-handler.c
+@@ -7,6 +7,11 @@
+ #include <lib/debug.h>
+ #include <lib/libfdt/libfdt.h>
+ 
++/* Boards may add their own properties to /chosen */
++__attribute__((weak)) void board_patch_dtb(void *fdt, int chosen)
++{
++}
++
+ int ramdisk_handler_patch_dtb(const void *fdt, void *buf, int bufsize)
+ {
+ 	int ret, dtb_chosen_offset;
+@@ -51,5 +56,7 @@ int ramdisk_handler_patch_dtb(const void *fdt, void *buf, int bufsize)
+ 		return ret;
+ 	}
+ 
++	board_patch_dtb(buf, dtb_chosen_offset);
++
+ 	return 0;
+ }
+diff --git a/include/drivers/ramdisk-handler.h b/include/drivers/ramdisk-handler.h
+index 7be0bcc..af84057 100644
+--- a/include/drivers/ramdisk-handler.h
++++ b/include/drivers/ramdisk-handler.h
+@@ -9,5 +9,6 @@
+ extern unsigned long ramdisk_size;
+ 
+ int ramdisk_handler_patch_dtb(const void *fdt, void *buf, int bufsize);
++void board_patch_dtb(void *fdt, int chosen);
+ 
+ #endif

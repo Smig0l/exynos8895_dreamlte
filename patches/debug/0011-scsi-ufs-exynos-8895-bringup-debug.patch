@@ -1,0 +1,217 @@
+scsi: ufs: exynos: bring-up debugging for Exynos8895 (temporary)
+
+Not for upstream; drop once UFS works. The first boot with UFS froze the
+whole system with no log. Add:
+
+- ufs_exynos.probe_enable (0644, default 1): with 0 the probe returns
+  -ENODEV, so the system boots without touching UFS. Then
+  echo 1 > /sys/module/ufs_exynos/parameters/probe_enable
+  echo 11120000.ufs > /sys/bus/platform/drivers/exynos-ufshc/bind
+- ufs_exynos.skip_smc (0644): skip the EL3 FMP/SMU calls in drv_init.
+- "8895dbg:" markers before every risky step (first HCI reads, SMCs,
+  clock rates, HCE, PHY init, link startup, power mode change), and the
+  raw UniPro power mode result.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 278e396a7cf5b..114e7615711c1 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -28,6 +28,15 @@
+ 
+ #include "ufs-exynos.h"
+ 
++/* Bring-up debugging (patch 0010, drop once UFS works) */
++static bool probe_enable = true;
++module_param(probe_enable, bool, 0644);
++MODULE_PARM_DESC(probe_enable, "Probe the UFS host (0: wait for a manual bind)");
++static bool skip_smc;
++module_param(skip_smc, bool, 0644);
++MODULE_PARM_DESC(skip_smc, "Exynos8895: skip the EL3 FMP/SMU calls");
++#define UFSDBG(dev, fmt, ...) dev_info(dev, "8895dbg: " fmt "\n", ##__VA_ARGS__)
++
+ #define DATA_UNIT_SIZE		4096
+ 
+ /*
+@@ -1149,7 +1158,9 @@ static int exynos_ufs_pre_link(struct ufs_hba *hba)
+ 		ufs->drv_data->pre_link(ufs);
+ 
+ 	/* m-phy */
++	UFSDBG(hba->dev, "pre_link: phy init");
+ 	exynos_ufs_phy_init(ufs);
++	UFSDBG(hba->dev, "pre_link: phy init done, link startup next");
+ 	if (!(ufs->opts & EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR)) {
+ 		exynos_ufs_config_phy_time_attr(ufs);
+ 		exynos_ufs_config_phy_cap_attr(ufs);
+@@ -1568,6 +1579,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
+ 		dev_err(dev, "failed to get dt info.\n");
+ 		goto out;
+ 	}
++	UFSDBG(dev, "init: dt parsed, getting phy");
+ 
+ 	ufs->phy = devm_phy_get(dev, "ufs-phy");
+ 	if (IS_ERR(ufs->phy)) {
+@@ -1580,6 +1592,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
+ 
+ 	exynos_ufs_fmp_init(hba, ufs);
+ 
++	UFSDBG(dev, "init: phy ok, drv_init next");
+ 	if (ufs->drv_data->drv_init) {
+ 		ret = ufs->drv_data->drv_init(ufs);
+ 		if (ret) {
+@@ -1591,11 +1604,14 @@ static int exynos_ufs_init(struct ufs_hba *hba)
+ 	ret = exynos_ufs_get_clk_info(ufs);
+ 	if (ret)
+ 		goto out;
++	UFSDBG(dev, "init: core clk %u, unipro clk %lu", ufs->pclk_rate,
++	       ufs->mclk_rate);
+ 	exynos_ufs_specify_phy_time_attr(ufs);
+ 
+ 	exynos_ufs_config_smu(ufs);
+ 
+ 	hba->host->dma_alignment = DATA_UNIT_SIZE - 1;
++	UFSDBG(dev, "init: done");
+ 	return 0;
+ 
+ out:
+@@ -1721,12 +1737,16 @@ static int exynos_ufs_hce_enable_notify(struct ufs_hba *hba,
+ 				return ret;
+ 		}
+ 
++		UFSDBG(hba->dev, "hce: host sw reset");
+ 		ret = exynos_ufs_host_reset(hba);
+ 		if (ret)
+ 			return ret;
++		UFSDBG(hba->dev, "hce: device hw reset");
+ 		exynos_ufs_dev_hw_reset(hba);
++		UFSDBG(hba->dev, "hce: enabling HCE");
+ 		break;
+ 	case POST_CHANGE:
++		UFSDBG(hba->dev, "hce: enabled");
+ 		exynos_ufs_calc_pwm_clk_div(ufs);
+ 		if (!(ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL))
+ 			exynos_ufs_enable_auto_ctrl_hcc(ufs);
+@@ -2076,9 +2096,11 @@ static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
+ 	attr->pa_tactivate = 0;
+ 	attr->pa_hibern8time = 0;
+ 
++	UFSDBG(hba->dev, "drv_init: iocc (sysreg %s)", ufs->sysreg ? "ok" : "missing");
+ 	ret = exynos_ufs_shareability(ufs);
+ 	if (ret)
+ 		return ret;
++	UFSDBG(hba->dev, "drv_init: tcxo sel");
+ 
+ 	/* reference clock from the TCXO ("alternative" path) */
+ 	if (ufs->sysreg) {
+@@ -2089,20 +2111,35 @@ static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
+ 			return ret;
+ 	}
+ 
++	UFSDBG(hba->dev, "drv_init: reading std HCI");
++	UFSDBG(hba->dev, "drv_init: CAP %08x VER %08x HCS %08x",
++	       ufshcd_readl(hba, REG_CONTROLLER_CAPABILITIES),
++	       ufshcd_readl(hba, REG_UFS_VERSION),
++	       ufshcd_readl(hba, REG_CONTROLLER_STATUS));
++	UFSDBG(hba->dev, "drv_init: reading vendor HCI");
+ 	/* set ACG to be controlled by UFS_ACG_DISABLE */
+ 	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
+ 	hci_writel(ufs, reg & ~HCI_IOP_ACG_DISABLE_EN, HCI_IOP_ACG_DISABLE);
++	UFSDBG(hba->dev, "drv_init: IOP_ACG was %08x", reg);
++
++	if (skip_smc) {
++		UFSDBG(hba->dev, "drv_init: skipping SMCs");
++		return 0;
++	}
+ 
++	UFSDBG(hba->dev, "drv_init: SMC FMP_SECURITY");
+ 	/* Plain PRDT entries, no inline encryption; SMU open for all LUNs */
+ 	arm_smccc_smc(EXYNOS8895_SMC_CMD_FMP_SECURITY, 0, EXYNOS8895_FMP_ID_UFS,
+ 		      EXYNOS8895_FMP_DESCTYPE_0, 0, 0, 0, 0, &res);
+ 	if (res.a0)
+ 		dev_warn(hba->dev, "SMC FMP_SECURITY failed: %ld\n", res.a0);
++	UFSDBG(hba->dev, "drv_init: SMC SMU_INIT");
+ 
+ 	arm_smccc_smc(EXYNOS8895_SMC_CMD_SMU, EXYNOS8895_FMP_SMU_INIT,
+ 		      EXYNOS8895_FMP_ID_UFS, 0, 0, 0, 0, 0, &res);
+ 	if (res.a0)
+ 		dev_warn(hba->dev, "SMC SMU_INIT failed: %ld\n", res.a0);
++	UFSDBG(hba->dev, "drv_init: done");
+ 
+ 	return 0;
+ }
+@@ -2113,6 +2150,7 @@ static int exynos8895_ufs_pre_link(struct exynos_ufs *ufs)
+ 	u32 period;
+ 	int i;
+ 
++	UFSDBG(hba->dev, "pre_link: start, mclk %lu", ufs->mclk_rate);
+ 	/* the lane loops below run before exynos_ufs_phy_init() reads these */
+ 	if (!ufs->avail_ln_rx || !ufs->avail_ln_tx) {
+ 		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILRXDATALANES),
+@@ -2124,6 +2162,8 @@ static int exynos8895_ufs_pre_link(struct exynos_ufs *ufs)
+ 	/* downstream uses the UniPro clock for its PHY/timer periods */
+ 	ufs->pclk_rate = ufs->mclk_rate;
+ 	period = NSEC_PER_SEC / ufs->mclk_rate;
++	UFSDBG(hba->dev, "pre_link: lanes rx %d tx %d, period %u",
++	       ufs->avail_ln_rx, ufs->avail_ln_tx, period);
+ 
+ 	hci_writel(ufs, hci_readl(ufs, HCI_MPHY_REFCLK_SEL) |
+ 		   MPHY_REFCLK_SEL_ALT, HCI_MPHY_REFCLK_SEL);
+@@ -2155,6 +2195,7 @@ static int exynos8895_ufs_pre_link(struct exynos_ufs *ufs)
+ 	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), 0x0);
+ 
+ 	exynos_ufs_establish_connt(ufs);
++	UFSDBG(hba->dev, "pre_link: unipro/pcs done");
+ 
+ 	return 0;
+ }
+@@ -2165,6 +2206,7 @@ static int exynos8895_ufs_post_link(struct exynos_ufs *ufs)
+ 	u32 peer_tactivate, hibern8time;
+ 	int i;
+ 
++	UFSDBG(hba->dev, "post_link: start");
+ 	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TACTIVATE), &peer_tactivate);
+ 	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_HIBERN8TIME), &hibern8time);
+ 	if (peer_tactivate >= EXYNOS8895_RX_MIN_ACTV_TIME_CAP)
+@@ -2190,6 +2232,8 @@ static int exynos8895_ufs_post_link(struct exynos_ufs *ufs)
+ 		   HCI_1US_TO_CNT_VAL);
+ 	hci_writel(ufs, WLU_EN | WLU_BURST_LEN(3),
+ 		   HCI_AXIDMA_RWDATA_BURST_LEN);
++	UFSDBG(hba->dev, "post_link: done (tactivate %u h8time %u)",
++	       peer_tactivate, hibern8time);
+ 
+ 	return 0;
+ }
+@@ -2200,6 +2244,9 @@ static int exynos8895_ufs_pre_pwr_change(struct exynos_ufs *ufs,
+ 	struct ufs_hba *hba = ufs->hba;
+ 	bool hs = ufshcd_is_hs_mode(pwr);
+ 
++	UFSDBG(hba->dev, "pre_pwr: %s gear %u/%u lanes %u/%u rate %u",
++	       hs ? "HS" : "PWM", pwr->gear_rx, pwr->gear_tx,
++	       pwr->lane_rx, pwr->lane_tx, pwr->hs_rate);
+ 	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TXTERMINATION), hs);
+ 	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_RXTERMINATION), hs);
+ 	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_PWRMODEUSERDATA0), 12000);
+@@ -2365,6 +2412,9 @@ static u8 exynos_ufs_get_upmcrs(struct ufs_hba *hba,
+ 	else
+ 		reg = UNIPRO_DME_PWR_IND_RESULT;
+ 
++	UFSDBG(hba->dev, "upmcrs: cmd %x unipro[%x]=%08x HCS=%08x", cmd->command,
++	       reg, unipro_readl(ufs, reg),
++	       ufshcd_readl(hba, REG_CONTROLLER_STATUS));
+ 	return unipro_readl(ufs, reg) & 0x7;
+ }
+ 
+@@ -2403,6 +2453,12 @@ static int exynos_ufs_probe(struct platform_device *pdev)
+ 	if (drv_data && drv_data->vops)
+ 		vops = drv_data->vops;
+ 
++	if (!probe_enable) {
++		UFSDBG(dev, "probe disabled (probe_enable=0), bind manually");
++		return -ENODEV;
++	}
++	UFSDBG(dev, "probe: start");
++
+ 	err = ufshcd_pltfrm_init(pdev, vops);
+ 	if (err)
+ 		dev_err(dev, "ufshcd_pltfrm_init() failed %d\n", err);

@@ -1,0 +1,22 @@
+# Upstream checkouts: fetched by scripts/fetch-sources.sh at pinned commits
+/linux/
+/uniLoader/
+/busybox/
+/vendor-kernel/
+
+# Build output (kernel build dir is linux/out/, already ignored above)
+/out/
+
+# Your phone's own images and backups: never commit
+/repack/
+*.img
+*.tar
+*.cpio
+*.cpio.gz
+
+# Proprietary Wi-Fi firmware copied from the phone: never commit or publish
+/firmware/
+
+# Logs and scratch
+*.log
+/rootfs/

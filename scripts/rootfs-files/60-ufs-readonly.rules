@@ -1,0 +1,7 @@
+# Keep the internal UFS read-only, except the Debian root (GPT name USERDATA).
+# Never set the whole sda disk read-only: since Linux 5.12 that makes every
+# partition read-only too, including the root on sda24.
+# Bootloader LUs (sdb, sdc, sdd, ...) and their partitions:
+SUBSYSTEM=="block", ACTION=="add|change", KERNEL=="sd[b-z]*", RUN+="/usr/sbin/blockdev --setro /dev/%k"
+# Every partition of the main LU except USERDATA (EFS, BOOT, RECOVERY, SYSTEM, ...):
+SUBSYSTEM=="block", ACTION=="add|change", KERNEL=="sda[0-9]*", ENV{PARTNAME}!="USERDATA", RUN+="/usr/sbin/blockdev --setro /dev/%k"

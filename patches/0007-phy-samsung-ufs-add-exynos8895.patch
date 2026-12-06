@@ -1,0 +1,254 @@
+phy: samsung-ufs: add Exynos8895 UFS PHY
+
+Add the PMA tables of the Exynos8895 embedded UFS PHY, taken from the
+Samsung downstream device tree: the init table, the HS series A/B
+calibration (identical downstream) and the CDR lock wait after a power
+mode change. On this PHY lane 1 TRSV registers sit 0x50 registers after
+lane 0, and the CDR lock is bit 0 of TRSV register 0x7f of lane 0; there
+is no PLL lock poll. The reference clock is the TCXO.
+
+Some HS values differ per gear (TX amplitude and aux cap). The common
+code writes every table entry and ignores the descriptor, so add an
+opt-in match_pwr_mode flag: when set, entries for another gear or series
+than the one given with phy_set_mode_ext() are skipped. Nothing calls
+phy_set_mode() for the other SoCs, so their behaviour is unchanged.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/phy/samsung/Makefile b/drivers/phy/samsung/Makefile
+index 342682638a871..4b017dbe79a52 100644
+--- a/drivers/phy/samsung/Makefile
++++ b/drivers/phy/samsung/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_PHY_SAMSUNG_UFS)		+= phy-exynos-ufs.o
+ phy-exynos-ufs-y			+= phy-gs101-ufs.o
+ phy-exynos-ufs-y			+= phy-samsung-ufs.o
+ phy-exynos-ufs-y			+= phy-exynos7-ufs.o
++phy-exynos-ufs-y			+= phy-exynos8895-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov9-ufs.o
+ phy-exynos-ufs-y			+= phy-exynosautov920-ufs.o
+ phy-exynos-ufs-y			+= phy-fsd-ufs.o
+diff --git a/drivers/phy/samsung/phy-exynos8895-ufs.c b/drivers/phy/samsung/phy-exynos8895-ufs.c
+new file mode 100644
+index 0000000000000..bcec90791b208
+--- /dev/null
++++ b/drivers/phy/samsung/phy-exynos8895-ufs.c
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UFS PHY driver data for Samsung Exynos8895 SoC
++ *
++ * Tuning values come from the Samsung downstream device tree for this SoC
++ * (phy-init, calib-of-hs-rate-a/b, post-calib-of-hs-rate-a/b tables).
++ */
++
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++
++#include "phy-samsung-ufs.h"
++
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL	0x724
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_MASK	0x1
++#define EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_EN	BIT(0)
++
++/* TRSV registers of lane 1 sit 0x50 registers (0x140 bytes) after lane 0 */
++#define EXYNOS8895_PHY_TRSV_CH_OFFSET		0x50
++#define EXYNOS8895_PHY_CDR_LOCK_STATUS		0x7f	/* TRSV, lane 0 */
++#define EXYNOS8895_PHY_CDR_LOCK_BIT		BIT(0)
++
++#define PHY_EXYNOS8895_TRSV_REG_CFG(o, v, d) \
++	PHY_TRSV_REG_CFG_OFFSET(o, v, d, EXYNOS8895_PHY_TRSV_CH_OFFSET)
++
++/* PMA part of the downstream "phy-init" table */
++static const struct samsung_ufs_phy_cfg exynos8895_pre_init_cfg[] = {
++	PHY_COMN_REG_CFG(0x023, 0x80, PWR_MODE_ANY),
++	/* PWM clock generation: reference clock */
++	PHY_COMN_REG_CFG(0x01d, 0x10, PWR_MODE_ANY),
++	/* RXAFE_DIFN_SQ_PULSE_REJ_EN = 0 */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x044, 0xb5, PWR_MODE_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04d, 0x43, PWR_MODE_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x05b, 0x20, PWR_MODE_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x05e, 0xc0, PWR_MODE_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x038, 0x12, PWR_MODE_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x059, 0x58, PWR_MODE_ANY),
++	PHY_COMN_REG_CFG(0x023, 0xc0, PWR_MODE_ANY),
++	PHY_COMN_REG_CFG(0x023, 0x00, PWR_MODE_ANY),
++	END_UFS_PHY_CFG
++};
++
++/* Calibration for HS mode series A/B (identical downstream) */
++static const struct samsung_ufs_phy_cfg exynos8895_pre_pwr_hs_cfg[] = {
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x032, 0xbc, PWR_MODE_HS_ANY),
++	/* TX_SLEW_PREEMP_EN_CTRL_EN = 1 */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x03c, 0x7f, PWR_MODE_HS_ANY),
++	/* TX_AMPL_CNTR_EN = 1 */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x048, 0xc0, PWR_MODE_HS_ANY),
++	/* TX_AMPL_CTRL: amplitude per gear */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04a, 0x08, PWR_MODE_HS_G1_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04a, 0x02, PWR_MODE_HS_G2_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04a, 0x00, PWR_MODE_HS_G3_ANY),
++	/* TX_PREEMP_CTRL = 0 dB */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04b, 0x00, PWR_MODE_HS_ANY),
++	/* TX_AUX_CAP_INV_SEL / TX_AUX_CAP_CTRL per gear */
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04d, 0xd3, PWR_MODE_HS_G1_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04d, 0x73, PWR_MODE_HS_G2_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x04d, 0x63, PWR_MODE_HS_G3_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x042, 0x5d, PWR_MODE_HS_ANY),
++	PHY_EXYNOS8895_TRSV_REG_CFG(0x043, 0x90, PWR_MODE_HS_ANY),
++	END_UFS_PHY_CFG
++};
++
++/* Nothing to write after PMC, only the CDR lock wait (non-NULL on purpose) */
++static const struct samsung_ufs_phy_cfg exynos8895_post_pwr_hs_cfg[] = {
++	END_UFS_PHY_CFG
++};
++
++static const struct samsung_ufs_phy_cfg *exynos8895_ufs_phy_cfgs[CFG_TAG_MAX] = {
++	[CFG_PRE_INIT]		= exynos8895_pre_init_cfg,
++	[CFG_PRE_PWR_HS]	= exynos8895_pre_pwr_hs_cfg,
++	[CFG_POST_PWR_HS]	= exynos8895_post_pwr_hs_cfg,
++};
++
++static const char * const exynos8895_ufs_phy_clks[] = {
++	"ref_clk",
++};
++
++/* Downstream waits 200 us after the init table ("COMMON_WAIT") */
++static int exynos8895_ufs_phy_wait_for_cal(struct phy *phy, u8 lane)
++{
++	if (lane == 0)
++		udelay(200);
++
++	return 0;
++}
++
++/* Downstream polls the CDR lock of lane 0 only, there is no PLL lock poll */
++static int exynos8895_ufs_phy_wait_for_cdr(struct phy *phy, u8 lane)
++{
++	struct samsung_ufs_phy *ufs_phy = get_samsung_ufs_phy(phy);
++	u32 val;
++	int err;
++
++	if (lane != 0)
++		return 0;
++
++	err = readl_poll_timeout(ufs_phy->reg_pma +
++				 PHY_APB_ADDR(EXYNOS8895_PHY_CDR_LOCK_STATUS),
++				 val, val & EXYNOS8895_PHY_CDR_LOCK_BIT,
++				 10, 100000);
++	if (err)
++		dev_err(ufs_phy->dev, "failed to get phy cdr lock: %d\n", err);
++
++	return err;
++}
++
++const struct samsung_ufs_phy_drvdata exynos8895_ufs_phy = {
++	.cfgs = exynos8895_ufs_phy_cfgs,
++	.isol = {
++		.offset = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL,
++		.mask = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_MASK,
++		.en = EXYNOS8895_EMBEDDED_COMBO_PHY_CTRL_EN,
++	},
++	.clk_list = exynos8895_ufs_phy_clks,
++	.num_clks = ARRAY_SIZE(exynos8895_ufs_phy_clks),
++	.match_pwr_mode = true,
++	.wait_for_cal = exynos8895_ufs_phy_wait_for_cal,
++	.wait_for_cdr = exynos8895_ufs_phy_wait_for_cdr,
++};
+diff --git a/drivers/phy/samsung/phy-samsung-ufs.c b/drivers/phy/samsung/phy-samsung-ufs.c
+index 56c2fa53bf774..c448e7685e6b3 100644
+--- a/drivers/phy/samsung/phy-samsung-ufs.c
++++ b/drivers/phy/samsung/phy-samsung-ufs.c
+@@ -73,6 +73,31 @@ int samsung_ufs_phy_wait_for_lock_acq(struct phy *phy, u8 lane)
+ 	return err;
+ }
+ 
++/*
++ * For drivers with match_pwr_mode, skip entries meant for another HS gear or
++ * series than the one the host announced with phy_set_mode_ext().
++ */
++static bool samsung_ufs_phy_cfg_match(struct samsung_ufs_phy *ufs_phy,
++				      const struct samsung_ufs_phy_cfg *cfg)
++{
++	u8 gear = (cfg->desc >> 4) & GR_MASK;
++	u8 series = (cfg->desc >> 2) & SR_MASK;
++
++	if (!ufs_phy->drvdata->match_pwr_mode)
++		return true;
++
++	if (gear && ufs_phy->submode && gear != ufs_phy->submode)
++		return false;
++
++	if (series == PWR_DESC_SER_A && ufs_phy->mode == PHY_MODE_UFS_HS_B)
++		return false;
++
++	if (series == PWR_DESC_SER_B && ufs_phy->mode == PHY_MODE_UFS_HS_A)
++		return false;
++
++	return true;
++}
++
+ static int samsung_ufs_phy_calibrate(struct phy *phy)
+ {
+ 	struct samsung_ufs_phy *ufs_phy = get_samsung_ufs_phy(phy);
+@@ -92,6 +117,8 @@ static int samsung_ufs_phy_calibrate(struct phy *phy)
+ 		goto out;
+ 
+ 	for_each_phy_cfg(cfg) {
++		if (!samsung_ufs_phy_cfg_match(ufs_phy, cfg))
++			continue;
+ 		for_each_phy_lane(ufs_phy, i) {
+ 			samsung_ufs_phy_config(ufs_phy, cfg, i);
+ 		}
+@@ -209,9 +236,12 @@ static int samsung_ufs_phy_set_mode(struct phy *generic_phy,
+ 	struct samsung_ufs_phy *ss_phy = get_samsung_ufs_phy(generic_phy);
+ 
+ 	ss_phy->mode = PHY_MODE_INVALID;
++	ss_phy->submode = 0;
+ 
+-	if (mode > 0)
++	if (mode > 0) {
+ 		ss_phy->mode = mode;
++		ss_phy->submode = submode;
++	}
+ 
+ 	return 0;
+ }
+@@ -359,6 +389,9 @@ static const struct of_device_id samsung_ufs_phy_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7-ufs-phy",
+ 		.data = &exynos7_ufs_phy,
++	}, {
++		.compatible = "samsung,exynos8895-ufs-phy",
++		.data = &exynos8895_ufs_phy,
+ 	}, {
+ 		.compatible = "samsung,exynosautov9-ufs-phy",
+ 		.data = &exynosautov9_ufs_phy,
+diff --git a/drivers/phy/samsung/phy-samsung-ufs.h b/drivers/phy/samsung/phy-samsung-ufs.h
+index f2c2e744e5bae..e7d547346b188 100644
+--- a/drivers/phy/samsung/phy-samsung-ufs.h
++++ b/drivers/phy/samsung/phy-samsung-ufs.h
+@@ -118,6 +118,8 @@ struct samsung_ufs_phy_drvdata {
+ 	const char * const *clk_list;
+ 	int num_clks;
+ 	u32 cdr_lock_status_offset;
++	/* only apply cfgs whose desc matches the gear/series set via set_mode */
++	bool match_pwr_mode;
+ 	/* SoC's specific operations */
+ 	int (*wait_for_cal)(struct phy *phy, u8 lane);
+ 	int (*wait_for_cdr)(struct phy *phy, u8 lane);
+@@ -135,6 +137,7 @@ struct samsung_ufs_phy {
+ 	u8 lane_cnt;
+ 	int ufs_phy_state;
+ 	enum phy_mode mode;
++	int submode;
+ };
+ 
+ static inline struct samsung_ufs_phy *get_samsung_ufs_phy(struct phy *phy)
+@@ -155,6 +158,7 @@ void samsung_ufs_phy_config(struct samsung_ufs_phy *phy,
+ 			    const struct samsung_ufs_phy_cfg *cfg, u8 lane);
+ 
+ extern const struct samsung_ufs_phy_drvdata exynos7_ufs_phy;
++extern const struct samsung_ufs_phy_drvdata exynos8895_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata exynosautov9_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata exynosautov920_ufs_phy;
+ extern const struct samsung_ufs_phy_drvdata fsd_ufs_phy;

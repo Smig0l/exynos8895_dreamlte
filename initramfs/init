@@ -1,0 +1,252 @@
+#!/bin/sh
+# Minimal initramfs for the Galaxy S8 on mainline (via uniLoader).
+# 1. Root filesystem: internal UFS USERDATA (if prepared), else SD card p2.
+# 2. If both fail, stay up and show the kernel log on screen.
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /sys/fs/pstore
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+
+echo "== S8 mainline initramfs: $(uname -r) =="
+
+# ---- USB gadget: CDC NCM (network, usb0) + optional CDC ACM (serial, /dev/ttyGS0) ----
+# The serial function is off by default (Wi-Fi and NCM/ssh cover normal use).
+# Turn it on at build time (USB_SERIAL=1 sh scripts/build-all.sh, stored in
+# /etc/s8-usb.conf) or with s8.usbserial=1 on the kernel command line.
+mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+mkdir -p /tmp /etc
+USB_SERIAL=0
+[ -f /etc/s8-usb.conf ] && . /etc/s8-usb.conf
+for a in $(cat /proc/cmdline); do
+	case $a in s8.usbserial=*) USB_SERIAL=${a#s8.usbserial=} ;; esac
+done
+UDC=
+
+usb_gadget() {
+	G=/sys/kernel/config/usb_gadget/g1
+	[ -d /sys/kernel/config/usb_gadget ] || { echo "usb: no configfs usb_gadget"; return 1; }
+	# The UDC shows up once dwc3 probes; give deferred probes some time.
+	i=0
+	while [ -z "$(ls /sys/class/udc 2>/dev/null)" ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+	UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$UDC" ] || { echo "usb: no UDC after 10 s"; return 1; }
+
+	mkdir -p $G && cd $G || return 1
+	echo 0x1d6b > idVendor		# Linux Foundation
+	echo 0x0104 > idProduct		# Multifunction Composite Gadget
+	echo 0x0100 > bcdDevice
+	echo 0x0200 > bcdUSB
+	echo 0xEF > bDeviceClass	# Misc / IAD: lets Windows bind usbser + UsbNcm
+	echo 0x02 > bDeviceSubClass
+	echo 0x01 > bDeviceProtocol
+	mkdir -p strings/0x409
+	echo "s8mainline0001" > strings/0x409/serialnumber
+	echo "Linux" > strings/0x409/manufacturer
+	echo "Galaxy S8 mainline" > strings/0x409/product
+	mkdir -p configs/c.1/strings/0x409
+	echo 250 > configs/c.1/MaxPower
+	mkdir -p functions/ncm.usb0
+	echo 02:53:38:00:00:01 > functions/ncm.usb0/dev_addr
+	echo 02:53:38:00:00:02 > functions/ncm.usb0/host_addr
+	if [ "$USB_SERIAL" = 1 ]; then
+		echo "ACM + NCM" > configs/c.1/strings/0x409/configuration
+		mkdir -p functions/acm.usb0
+		ln -s functions/acm.usb0 configs/c.1/
+	else
+		echo "NCM" > configs/c.1/strings/0x409/configuration
+	fi
+	ln -s functions/ncm.usb0 configs/c.1/
+	echo $UDC > UDC || { echo "usb: binding $UDC failed"; cd /; return 1; }
+	IF=$(cat functions/ncm.usb0/ifname 2>/dev/null)
+	cd /
+	echo "usb: gadget bound to $UDC, net if ${IF:-?}, serial $([ "$USB_SERIAL" = 1 ] && echo ttyGS0 || echo off)"
+
+	# Serial shell, restarted whenever it exits (e.g. PuTTY closed).
+	if [ "$USB_SERIAL" = 1 ]; then
+		(while true; do
+			setsid -c sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+			sleep 1
+		done) &
+		SERIAL_LOOP=$!
+	fi
+
+	# Network: phone 172.16.42.1, PC gets 172.16.42.2 via DHCP.
+	ip link set lo up
+	if [ -n "$IF" ]; then
+		ip addr add 172.16.42.1/24 dev $IF
+		ip link set $IF up
+		cat > /etc/udhcpd.conf <<-EOC
+		start 172.16.42.2
+		end 172.16.42.2
+		max_leases 1
+		interface $IF
+		lease_file /tmp/udhcpd.leases
+		option subnet 255.255.255.0
+		option lease 86400
+		EOC
+		touch /tmp/udhcpd.leases
+		udhcpd /etc/udhcpd.conf
+		telnetd -l /bin/sh
+	fi
+}
+
+usb_report() {
+	echo "---- USB report ----"
+	echo "udc: ${UDC:-none} state: $(cat /sys/class/udc/$UDC/state 2>/dev/null)"
+	for f in /proc/device-tree/chosen/uniloader,s2mps17-l6ctrl \
+		 /proc/device-tree/chosen/uniloader,s2mps17-l10ctrl; do
+		[ -e $f ] && echo "${f##*,} before/after: $(hexdump -v -e '4/1 "%02x" " "' $f)" \
+			  || echo "${f##*,}: missing"
+	done
+	echo "phy driver: $(basename "$(readlink /sys/bus/platform/devices/10e00000.phy/driver)" 2>/dev/null)"
+	echo "dwc3 glue: $(basename "$(readlink /sys/bus/platform/devices/10c00000.usb/driver)" 2>/dev/null)"
+	cat /sys/kernel/debug/devices_deferred 2>/dev/null
+	dmesg | grep -i -E 'dwc3|usbdrd|usbcon|phy|udc|gadget|usb' | tail -n 25
+	ip -4 addr show 2>/dev/null | grep inet
+}
+
+usb_gadget
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+# Quiet the console so the report stays readable in a photo.
+dmesg -n 1
+usb_report
+# Only touch PHY registers if the driver bound (its clocks are then on),
+# otherwise a read of a gated block could hang the bus.
+if [ -e /sys/bus/platform/devices/10e00000.phy/driver ]; then
+	echo "PHY regs 0x10e00000..0x70:"
+	a=0; line=
+	while [ $a -le 112 ]; do
+		line="$line $(devmem $((0x10e00000 + a)) 32)"
+		a=$((a+4))
+		[ $((a % 16)) -eq 0 ] && { echo "$line"; line=; }
+	done
+	[ -n "$line" ] && echo "$line"
+fi
+
+# ---- Root filesystem: internal UFS (USERDATA) first, then SD card p2 ----
+# The UFS root is the GPT partition named USERDATA, used only if it carries
+# /etc/s8-ufs-root (written by scripts/ufs-install-rootfs.sh), so a stock
+# Android userdata is never mounted rw. s8.root=sd forces the SD card.
+ROOTPREF=
+for a in $(cat /proc/cmdline); do
+	case $a in s8.root=*) ROOTPREF=${a#s8.root=} ;; esac
+done
+
+find_part() { # <GPT partition name> -> /dev/sdXN
+	for u in /sys/class/block/sd*/uevent; do
+		[ -e "$u" ] || continue
+		if grep -qx "PARTNAME=$1" "$u"; then
+			d=${u%/uevent}; echo /dev/${d##*/}; return 0
+		fi
+	done
+	return 1
+}
+
+switch_to() { # <device> <description>; returns only on failure
+	mount -o ro $1 /newroot 2>/dev/null || { echo "$2: mount failed"; return 1; }
+	if [ -n "$3" ] && [ ! -e /newroot/$3 ]; then
+		echo "$2: no $3 marker, not using it"; umount /newroot; return 1
+	fi
+	if [ ! -x /newroot/sbin/init ] && [ ! -L /newroot/sbin/init ]; then
+		echo "$2: no /sbin/init"; umount /newroot; return 1
+	fi
+	mount -o remount,rw /newroot || { echo "$2: remount rw failed"; umount /newroot; return 1; }
+	echo "Switching to $2 root ($1)"
+	# Hand ttyGS0 and usb0 over to Debian (serial-getty, networkd):
+	# stop the initramfs shell loop, DHCP server and telnetd. The
+	# gadget itself stays bound in configfs.
+	[ -n "$SERIAL_LOOP" ] && kill $SERIAL_LOOP 2>/dev/null
+	for f in /proc/[0-9]*/fd/0; do
+		[ "$(readlink $f 2>/dev/null)" = /dev/ttyGS0 ] || continue
+		p=${f#/proc/}; kill -9 ${p%%/*} 2>/dev/null
+	done
+	killall udhcpd telnetd 2>/dev/null
+	umount /sys/kernel/debug /sys/fs/pstore 2>/dev/null
+	mount --move /dev /newroot/dev
+	mount --move /sys /newroot/sys
+	mount --move /proc /newroot/proc
+	exec switch_root /newroot /sbin/init
+}
+
+if [ "$ROOTPREF" != sd ]; then
+	# The UFS LUN scan runs asynchronously; give it up to 5 s.
+	i=0
+	while ! UFSROOT=$(find_part USERDATA) && [ $i -lt 5 ]; do sleep 1; i=$((i+1)); done
+	if [ -n "$UFSROOT" ]; then
+		switch_to $UFSROOT "internal UFS" etc/s8-ufs-root
+	else
+		echo "No UFS USERDATA partition found"
+	fi
+fi
+
+# Wait up to 10 s for the SD card.
+i=0
+while [ ! -b /dev/mmcblk0p2 ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+if [ -b /dev/mmcblk0p2 ]; then
+	switch_to /dev/mmcblk0p2 "SD card"
+else
+	echo "No usable SD card root on mmcblk0p2"
+fi
+
+# Fallback: stay in the initramfs and save logs to the SD card's first
+# FAT/exFAT partition (the one Android/TWRP use), folder s8-logs/.
+# The kernel already prints its log on screen (loglevel=7).
+mkdir -p /sd /tmp
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+L=
+for d in /dev/mmcblk0p1 /dev/mmcblk0 /dev/mmcblk1p1 /dev/mmcblk1; do
+	[ -b $d ] || continue
+	for t in vfat exfat; do
+		if mount -t $t -o rw $d /sd 2>/dev/null; then L=/sd/s8-logs; break 2; fi
+	done
+done
+
+if [ -z "$L" ]; then
+	echo "!! Could not mount an SD card partition for logs. Block devices:"
+	ls -l /dev/mmcblk* 2>&1
+	echo "Staying in initramfs (logs on screen; shell via telnet 172.16.42.1, or USB serial if enabled)."
+	last=
+	while true; do
+		st=$(cat /sys/class/udc/$UDC/state 2>/dev/null)
+		[ "$st" != "$last" ] && echo "usb state: $st" && last=$st
+		sleep 2
+	done
+fi
+
+mkdir -p $L
+N=1; while [ -e $L/boot$N ]; do N=$((N+1)); done
+B=$L/boot$N; mkdir -p $B
+echo "Saving logs to SD card: s8-logs/boot$N/ (on $d, $t)"
+
+# One-time hardware snapshot, useful for driver work.
+{
+	echo "== uname";      uname -a
+	echo "== cmdline";    cat /proc/cmdline
+	echo "== cpuinfo";    cat /proc/cpuinfo
+	echo "== meminfo";    cat /proc/meminfo
+	echo "== iomem";      cat /proc/iomem
+	echo "== interrupts"; cat /proc/interrupts
+	echo "== block";      ls -l /dev/block /sys/block; cat /proc/partitions
+	echo "== input";      cat /proc/bus/input/devices
+	echo "== drivers";    ls /sys/bus/platform/drivers
+	echo "== deferred";   cat /sys/kernel/debug/devices_deferred
+	echo "== regulators"; cat /sys/kernel/debug/regulator/regulator_summary
+	echo "== clocks";     cat /sys/kernel/debug/clk/clk_summary
+	echo "== gpio";       cat /sys/kernel/debug/gpio
+	echo "== pinctrl";    cat /sys/kernel/debug/pinctrl/pinctrl-handles
+	echo "== pstore (previous boot)"; ls -l /sys/fs/pstore
+} > $B/info.txt 2>&1
+cp /sys/fs/pstore/* $B/ 2>/dev/null
+sync
+
+# Refresh the kernel log every 5 s, so it survives a forced reboot.
+echo "Done. Kernel log is refreshed every 5 s; hold Vol Down + Power to reboot."
+while true; do
+	dmesg > $B/dmesg.txt
+	cp /tmp/udhcpd.leases $B/ 2>/dev/null
+	sync
+	sleep 5
+done

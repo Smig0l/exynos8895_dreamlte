@@ -1,0 +1,93 @@
+#!/bin/sh
+# Make a small arm64 config for the Galaxy S8 (dreamlte) on mainline.
+# Usage: run from the linux source dir: sh ../scripts/config-dreamlte.sh
+set -e
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+O=${O:-out}
+
+make O=$O defconfig
+
+# Drop every other SoC platform; keep Exynos only.
+for p in $(grep -o '^CONFIG_ARCH_[A-Z0-9_]*=y' $O/.config | sed 's/CONFIG_//;s/=y//'); do
+  case $p in
+    ARCH_EXYNOS|ARCH_HAS_*|ARCH_SUPPORTS_*|ARCH_WANT*|ARCH_USE_*|ARCH_INLINE_*|ARCH_MMAP_*|ARCH_HIBERNATION*|ARCH_SUSPEND*|ARCH_ENABLE_*|ARCH_KEEP_*|ARCH_CORRECT_*|ARCH_PROC_*|ARCH_SELECT_*|ARCH_STACKWALK|ARCH_SPARSEMEM*|ARCH_HAVE_*|ARCH_FORCE_*|ARCH_BINFMT_*|ARCH_DMA_*|ARCH_MHP_*|ARCH_NR_*|ARCH_FLATMEM*) ;;
+    *) scripts/config --file $O/.config -d $p ;;
+  esac
+done
+
+C="scripts/config --file $O/.config"
+# Everything built in: uniLoader passes one Image + dtb, no module loading.
+$C -d MODULES
+
+# --- Trim subsystems the S8 does not use (yet). Big build-time savers. ---
+$C -d VIRTUALIZATION -d KVM -d XEN -d HYPERVISOR_GUEST
+$C -d SOUND -d SND -d MEDIA_SUPPORT -d RC_CORE
+$C -d BT -d NFC -d WIMAX
+$C -d ETHERNET -d CAN -d MDIO_DEVICE -d PHYLIB -d NET_DSA -d ATM -d IEEE802154
+$C -d INFINIBAND -d ATA -d MTD -d NVME_CORE -d BLK_DEV_NVME -d MD
+$C -d STAGING -d CHROME_PLATFORMS -d SURFACE_PLATFORMS -d REMOTEPROC -d RPMSG
+$C -d IIO -d PWM -d SPMI -d SOUNDWIRE -d SLIMBUS -d MAILBOX -d INTERCONNECT
+$C -d TYPEC -d HID -d INPUT_JOYSTICK -d INPUT_TABLET -d INPUT_MISC
+$C -d DRM_NOUVEAU -d DRM_AMDGPU -d DRM_RADEON -d DRM_MSM -d DRM_PANFROST -d DRM_LIMA
+$C -d DRM_ETNAVIV -d DRM_EXYNOS -d DRM_PANEL -d DRM_BRIDGE -d DRM_I2C_NXP_TDA998X
+$C -d DRM_V3D -d DRM_VC4 -d DRM_TEGRA -d DRM_ROCKCHIP -d DRM_SUN4I -d DRM_MESON
+$C -d DRM_IMX -d DRM_HISI_HIBMC -d DRM_HISI_KIRIN -d DRM_MXSFB -d DRM_RCAR_DU
+$C -d DRM_TIDSS -d DRM_PANTHOR -d DRM_POWERVR -d DRM_LOGICVC -d DRM_VIRTIO_GPU
+$C -d DRM_NOVA -d NOVA_CORE -d DRM_XE -d DRM_ADP -d DRM_ASAHI -d DRM_MGAG200
+$C -d VIRTIO_MENU -d VHOST_MENU -d FIRMWARE_EDID -d SECURITY
+$C -d BPF_SYSCALL -d FTRACE -d DEBUG_INFO -d DEBUG_INFO_DWARF5 -d DEBUG_INFO_DWARF4
+$C -e DEBUG_INFO_NONE -d KPROBES -d PROFILING -d NFS_FS -d NFSD -d BTRFS_FS -d XFS_FS
+$C -d CRYPTO_DEV_QCOM_RNG -d ARM_SMMU -d ARM_SMMU_V3 -d SOC_TI -d QCOM_QMI_HELPERS
+$C -d REGULATOR_QCOM_RPMH -d COMMON_CLK_QCOM -d THERMAL -d CPU_FREQ -d CPU_IDLE
+$C -d EFI -d ACPI -d HIBERNATION -d SUSPEND
+$C -d IP_VS -d NET_9P -d IPMI_HANDLER -d FPGA -d VFIO -d SQUASHFS -d GNSS -d EDAC
+$C -d WAN -d USB_NET_DRIVERS -d MACSEC -d TUN -d VETH -d MACVLAN -d IPVLAN -d VXLAN
+$C -d BRIDGE -d NETFILTER -d NET_SCHED -d WIREGUARD -d BONDING -d DUMMY -d NET_TEAM
+
+# USB gadget only (no host stack): CDC ACM serial + CDC NCM/ECM network via configfs
+$C -e USB_SUPPORT -d USB -e USB_GADGET -e USB_DWC3 -e USB_DWC3_GADGET -d USB_DWC3_HOST -d USB_DWC3_DUAL_ROLE
+$C -e USB_DWC3_EXYNOS -e PHY_EXYNOS5_USBDRD -e GENERIC_PHY
+$C -e NETDEVICES -e NET_CORE -e CONFIGFS_FS -e USB_LIBCOMPOSITE -e USB_CONFIGFS
+$C -e USB_CONFIGFS_ACM -e USB_CONFIGFS_NCM -e USB_CONFIGFS_ECM -e USB_CONFIGFS_RNDIS
+$C -d USB_G_SERIAL -d USB_ETH -d USB_G_NCM -d USB_MASS_STORAGE -d USB_ZERO -d USB_SNP_UDC_PLAT -d USB_BDC_UDC
+$C -e UNIX98_PTYS -e DEVMEM
+
+# Early display and logs (SYSFB_SIMPLEFB needs EFI/x86; simpledrm reads the DT node directly)
+$C -e DRM -e DRM_SIMPLEDRM -e FB -e FRAMEBUFFER_CONSOLE -e DRM_FBDEV_EMULATION
+$C -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG
+# Board pieces present in mainline's dreamlte dts
+$C -e PINCTRL_EXYNOS -e PINCTRL_EXYNOS_ARM64 -e EXYNOS_USI -e EXYNOS_CHIPID
+$C -e COMMON_CLK_SAMSUNG -e EXYNOS_ARM64_COMMON_CLK
+$C -e I2C -e I2C_EXYNOS5 -e INPUT_TOUCHSCREEN -e TOUCHSCREEN_S6SY761
+$C -e KEYBOARD_GPIO -e INPUT_EVDEV -e INPUT_KEYBOARD
+$C -e REGULATOR -e REGULATOR_FIXED_VOLTAGE
+$C -e MMC -e MMC_DW -e MMC_DW_EXYNOS -e MMC_BLOCK
+# Internal UFS (HANDOFF-UFS.md): 8895 PHY + host variant + DT (patches 0007-0009).
+# No UFS crypto: with OPT_UFSPR_SECURE it would issue gs101 SMC numbers.
+# No BSG: keeps userspace (ufs-utils) from writing descriptors/attributes.
+$C -e SCSI -e BLK_DEV_SD -e SCSI_UFSHCD -e SCSI_UFSHCD_PLATFORM -e SCSI_UFS_EXYNOS -e PHY_SAMSUNG_UFS
+$C -d SCSI_UFS_CRYPTO -d SCSI_UFS_BSG
+# Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
+$C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
+$C -e PARTITION_ADVANCED -e EFI_PARTITION
+# WiFi BCM4361 on PCIe ch0 (HANDOFF-WIFI.md): 8895 PCIe host (patch 0005) + brcmfmac 4361 (patch 0006)
+$C -e PCI -e PCI_MSI -e PCIEPORTBUS -e PCIE_DW_HOST -e PCIE_EXYNOS8895 -d PCI_EXYNOS -d PHY_EXYNOS_PCIE
+$C -e WIRELESS -e CFG80211 -e RFKILL -e WLAN -e WLAN_VENDOR_BROADCOM
+$C -e BRCMFMAC -e BRCMFMAC_PCIE -e BRCMFMAC_PROTO_MSGBUF -e BRCMUTIL
+$C -d BRCMSMAC -d BRCMFMAC_SDIO -d BRCMFMAC_USB -d BRCM_TRACING -e BRCMDBG
+$C -d WLAN_VENDOR_ATH -d WLAN_VENDOR_INTEL -d WLAN_VENDOR_MEDIATEK -d WLAN_VENDOR_REALTEK -d WLAN_VENDOR_TI
+$C -d WLAN_VENDOR_MARVELL -d WLAN_VENDOR_ATMEL -d WLAN_VENDOR_INTERSIL -d WLAN_VENDOR_RALINK -d WLAN_VENDOR_ZYDAS
+$C -d WLAN_VENDOR_QUANTENNA -d WLAN_VENDOR_MICROCHIP -d WLAN_VENDOR_PURELIFI -d WLAN_VENDOR_SILABS -d WLAN_VENDOR_ADMTEK -d WLAN_VENDOR_ST
+$C -d WLAN_VENDOR_MORSEMICRO -d WLAN_VENDOR_NXP -d WLAN_VENDOR_RSI
+$C -d MAC80211 -e BINFMT_MISC
+$C -e SERIAL_SAMSUNG -e SERIAL_SAMSUNG_CONSOLE
+# Userspace basics for a Debian rootfs on the SD card
+$C -e DEVTMPFS -e DEVTMPFS_MOUNT -e EXT4_FS -e VFAT_FS -e EXFAT_FS -e NLS_UTF8 -e NLS_CODEPAGE_437 -e DEBUG_FS -e TMPFS -e BLK_DEV_INITRD -e RD_GZIP
+$C -e NAMESPACES -e UTS_NS -e IPC_NS -e PID_NS -e NET_NS -e USER_NS -e CGROUPS -e SYSVIPC
+$C -e IKCONFIG -e IKCONFIG_PROC -e PRINTK_TIME
+# Default cmdline (used when the dtb has no bootargs): root on SD partition 2
+# UFS verified at HS-G3 x2. Bring-up knobs if needed: ufs_exynos.max_hs_gear=N,
+# ufs_exynos.max_lanes=N (patch 0008); probe_enable/skip_smc need patches/debug/0011
+$C --set-str CMDLINE "console=tty0 root=/dev/mmcblk0p2 rootwait rw loglevel=7 clk_ignore_unused pd_ignore_unused"
+
+make O=$O olddefconfig

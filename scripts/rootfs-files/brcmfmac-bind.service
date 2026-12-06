@@ -1,0 +1,16 @@
+[Unit]
+Description=Bind brcmfmac to the BCM4361 once /lib/firmware is mounted
+# brcmfmac is built in and asks for firmware before the SD rootfs is
+# mounted, so the first probe fails and leaves the device unbound.
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/sys/bus/pci/devices/0000:01:00.0
+ConditionPathExists=!/sys/bus/pci/devices/0000:01:00.0/driver
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 0000:01:00.0 > /sys/bus/pci/drivers/brcmfmac/bind'
+
+[Install]
+WantedBy=multi-user.target

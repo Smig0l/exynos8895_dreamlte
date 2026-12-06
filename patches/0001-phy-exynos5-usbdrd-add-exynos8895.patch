@@ -1,0 +1,412 @@
+phy: exynos5-usbdrd: add Exynos8895 USB DRD PHY support (work in progress)
+
+Adds a "samsung,exynos8895-usbdrd-phy" variant. Register sequence follows
+Samsung's USB CAL v01_1_1 (vendor kernel drivers/phy/phy-samsung-usb3-cal.c,
+8890q/android_kernel_samsung_universal8895, branch lineage-20.0):
+  - auto-detect USBCON version register at offset 0 (shifts regs by 4)
+  - q-channel workaround, link reset, PHY mux on port 0
+  - 26 MHz clock-core reference, SS MPLL/SSC setup
+  - power down unused second port (Type-C flip)
+  - force VBUS valid (VBUS pad not used), device-mode tuning
+DT reg windows: 0 = port 0, 1 = port 1, 2 = refclk select (0x10e50070).
+SuperSpeed CR-port tuning not done; high-speed only for now.
+Not tested on hardware yet.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index 73fad570934f5..3c76fbe8c8875 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -198,6 +198,35 @@
+ #define HSPHYPLLTUNE_PLL_I_TUNE			GENMASK(5, 4)
+ #define HSPHYPLLTUNE_PLL_P_TUNE			GENMASK(3, 0)
+ 
++/*
++ * Exynos8895: same USBCON block as Exynos5/7 (Samsung CAL version 01_1_1),
++ * but when offset 0x0 holds a non-zero hardware version, the whole register
++ * file is shifted by 4 bytes. A second PHY port (Type-C flip) sits in its
++ * own register window.
++ */
++#define EXYNOS8895_DRD_PHYCLKRST_FSEL		GENMASK(10, 5)
++#define EXYNOS8895_FSEL_DIFF_26MHZ		0x02
++#define EXYNOS8895_REFCLKSEL_CLKCORE		0x2
++#define EXYNOS8895_MPLL_MULTIPLIER_26MHZ	0x60
++#define EXYNOS8895_SSC_REFCLKSEL_26MHZ		0x08
++
++#define EXYNOS8895_DRD_PHYPIPE_CLOCK_SEL	BIT(4)
++
++#define PHYRESUME_DIS_LINKGATE_QACT		BIT(13)
++#define PHYRESUME_DIS_ID0_QACT			BIT(12)
++#define PHYRESUME_DIS_VBUSVALID_QACT		BIT(11)
++#define PHYRESUME_DIS_BVALID_QACT		BIT(10)
++#define PHYRESUME_FORCE_QACT			BIT(9)
++
++#define LINKSYSTEM_LINK_SW_RESET		BIT(28)
++
++#define PHYPARAM1_PCS_TXSWING_FULL		GENMASK(18, 12)
++#define PHYPARAM1_PCS_TXDEEMPH_3P5DB		GENMASK(5, 0)
++
++#define EXYNOS8895_DRD_PHYSELECTION		0x6c
++#define PHYSEL_PIPE_CLK				BIT(3)
++#define PHYSEL_PIPE				BIT(1)
++
+ /* Exynos850: USB DRD PHY registers */
+ #define EXYNOS850_DRD_LINKCTRL			0x04
+ #define LINKCTRL_FORCE_RXELECIDLE		BIT(18)
+@@ -509,6 +538,9 @@ struct exynos5_usbdrd_phy_drvdata {
+  * @regulators: regulators for phy
+  * @sw: TypeC orientation switch handle
+  * @orientation: TypeC connector orientation - normal or flipped
++ * @reg_phy2: Exynos8895 second PHY port (Type-C flip) register base
++ * @reg_refclk: Exynos8895 USBPHY reference clock select register base
++ * @exynos8895_mapped: Exynos8895 extra register windows are mapped
+  */
+ struct exynos5_usbdrd_phy {
+ 	struct device *dev;
+@@ -532,6 +564,11 @@ struct exynos5_usbdrd_phy {
+ 
+ 	struct typec_switch_dev *sw;
+ 	enum typec_orientation orientation;
++
++	/* Exynos8895: second (flipped Type-C) PHY port and refclk select */
++	void __iomem *reg_phy2;
++	void __iomem *reg_refclk;
++	bool exynos8895_mapped;
+ };
+ 
+ static inline
+@@ -1367,6 +1404,288 @@ static const struct phy_ops exynos7870_usbdrd_phy_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++/*
++ * Exynos8895 support.
++ *
++ * Register sequence follows Samsung's USB CAL v01_1_1 ("KC") for port 0
++ * in device mode, without the Type-C orientation mux (USB 2.0 always
++ * goes through port 0). SuperSpeed CR-port tuning is not done yet.
++ *
++ * Extra register windows (no reg-names in the DT):
++ *   index 1: second PHY port, index 2: USBPHY refclk select (sysreg).
++ */
++static int exynos8895_usbdrd_map(struct exynos5_usbdrd_phy *phy_drd)
++{
++	struct platform_device *pdev = to_platform_device(phy_drd->dev);
++	void __iomem *reg;
++	u32 ver;
++
++	if (phy_drd->exynos8895_mapped)
++		return 0;
++
++	reg = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(reg))
++		return dev_err_probe(phy_drd->dev, PTR_ERR(reg),
++				     "failed to map second PHY port\n");
++	phy_drd->reg_phy2 = reg;
++
++	reg = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(reg))
++		return dev_err_probe(phy_drd->dev, PTR_ERR(reg),
++				     "failed to map refclk register\n");
++	phy_drd->reg_refclk = reg;
++
++	/* Newer USBCON revisions put a version register at offset 0 */
++	ver = readl(phy_drd->reg_phy);
++	if (ver) {
++		phy_drd->reg_phy += 4;
++		phy_drd->reg_phy2 += 4;
++	}
++	dev_info(phy_drd->dev, "USBCON version 0x%08x, registers %sshifted\n",
++		 ver, ver ? "" : "not ");
++
++	phy_drd->exynos8895_mapped = true;
++	return 0;
++}
++
++static void exynos8895_usbdrd_q_ch(void __iomem *base)
++{
++	u32 reg;
++
++	/* Workaround: ignore q-channel requests from the USB link */
++	reg = readl(base + EXYNOS5_DRD_PHYRESUME);
++	reg |= PHYRESUME_DIS_ID0_QACT | PHYRESUME_DIS_VBUSVALID_QACT |
++	       PHYRESUME_DIS_BVALID_QACT | PHYRESUME_DIS_LINKGATE_QACT;
++	reg &= ~PHYRESUME_FORCE_QACT;
++	udelay(500);
++	writel(reg, base + EXYNOS5_DRD_PHYRESUME);
++	udelay(500);
++	reg = readl(base + EXYNOS5_DRD_PHYRESUME);
++	reg |= PHYRESUME_FORCE_QACT;
++	udelay(500);
++	writel(reg, base + EXYNOS5_DRD_PHYRESUME);
++
++	/* Reset the link */
++	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
++	reg |= LINKSYSTEM_LINK_SW_RESET;
++	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
++	udelay(10);
++	reg &= ~LINKSYSTEM_LINK_SW_RESET;
++	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
++}
++
++static int exynos8895_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
++{
++	void __iomem *base, *base2;
++	u32 reg, clkrst;
++	int ret;
++
++	ret = exynos8895_usbdrd_map(phy_drd);
++	if (ret)
++		return ret;
++	base = phy_drd->reg_phy;
++	base2 = phy_drd->reg_phy2;
++
++	/* Route the reference clock to the USB PHY (sysreg, offset 0xc) */
++	reg = readl(phy_drd->reg_refclk + 0xc);
++	reg |= BIT(24);
++	writel(reg, phy_drd->reg_refclk + 0xc);
++
++	exynos8895_usbdrd_q_ch(base);
++
++	/* PHY mux: PIPE3 from port 0 */
++	reg = readl(base + EXYNOS8895_DRD_PHYSELECTION);
++	reg &= ~(PHYSEL_PIPE | PHYSEL_PIPE_CLK);
++	writel(reg, base + EXYNOS8895_DRD_PHYSELECTION);
++
++	clkrst = readl(base + EXYNOS5_DRD_PHYCLKRST);
++	clkrst |= PHYCLKRST_PORTRESET;
++	/* 26 MHz reference from the clock core */
++	clkrst &= ~PHYCLKRST_REFCLKSEL;
++	clkrst |= FIELD_PREP(PHYCLKRST_REFCLKSEL, EXYNOS8895_REFCLKSEL_CLKCORE);
++	clkrst &= ~EXYNOS8895_DRD_PHYCLKRST_FSEL;
++	clkrst |= FIELD_PREP(EXYNOS8895_DRD_PHYCLKRST_FSEL,
++			     EXYNOS8895_FSEL_DIFF_26MHZ);
++	/* Keep the common block on in suspend */
++	clkrst &= ~PHYCLKRST_COMMONONN;
++	clkrst |= PHYCLKRST_RETENABLEN | PHYCLKRST_REF_SSP_EN;
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM0);
++	reg &= ~PHYPARAM0_REF_USE_PAD;
++	writel(reg, base + EXYNOS5_DRD_PHYPARAM0);
++
++	/* SuperSpeed MPLL and spread spectrum for 26 MHz */
++	clkrst &= ~PHYCLKRST_MPLL_MULTIPLIER;
++	clkrst |= FIELD_PREP(PHYCLKRST_MPLL_MULTIPLIER,
++			     EXYNOS8895_MPLL_MULTIPLIER_26MHZ);
++	clkrst &= ~PHYCLKRST_REF_CLKDIV2;
++	clkrst &= ~PHYCLKRST_SSC_REFCLKSEL;
++	clkrst |= FIELD_PREP(PHYCLKRST_SSC_REFCLKSEL,
++			     EXYNOS8895_SSC_REFCLKSEL_26MHZ);
++	/*
++	 * The vendor code writes SSC_REFCLKSEL = 0x108, whose bit 8 lands in
++	 * EN_UTMISUSPEND. Keep that bit set to match the known-good state.
++	 */
++	clkrst |= PHYCLKRST_EN_UTMISUSPEND;
++	clkrst |= PHYCLKRST_SSC_EN;
++	clkrst &= ~PHYCLKRST_SSC_RANGE;
++
++	/* UTMI clock from the PHY */
++	reg = readl(base + EXYNOS5_DRD_PHYPIPE);
++	reg |= EXYNOS8895_DRD_PHYPIPE_CLOCK_SEL;
++	writel(reg, base + EXYNOS5_DRD_PHYPIPE);
++
++	writel(clkrst, base + EXYNOS5_DRD_PHYCLKRST);
++	udelay(10);
++	clkrst &= ~PHYCLKRST_PORTRESET;
++	writel(clkrst, base + EXYNOS5_DRD_PHYCLKRST);
++
++	/* Power up both ports, then power down the unused second port */
++	reg = readl(base + EXYNOS5_DRD_PHYTEST);
++	reg &= ~(PHYTEST_POWERDOWN_HSP | PHYTEST_POWERDOWN_SSP);
++	writel(reg, base + EXYNOS5_DRD_PHYTEST);
++	reg = readl(base2 + EXYNOS5_DRD_PHYTEST);
++	reg &= ~(PHYTEST_POWERDOWN_HSP | PHYTEST_POWERDOWN_SSP);
++	writel(reg, base2 + EXYNOS5_DRD_PHYTEST);
++	udelay(1000);
++	reg |= PHYTEST_POWERDOWN_HSP | PHYTEST_POWERDOWN_SSP;
++	writel(reg, base2 + EXYNOS5_DRD_PHYTEST);
++	reg = readl(base2 + EXYNOS5_DRD_PHYUTMI);
++	reg |= PHYUTMI_FORCESLEEP | PHYUTMI_FORCESUSPEND;
++	writel(reg, base2 + EXYNOS5_DRD_PHYUTMI);
++	udelay(500);
++
++	/* The VBUS pad is not used: force VBUS valid */
++	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
++	reg |= LINKSYSTEM_FORCE_BVALID | LINKSYSTEM_FORCE_VBUSVALID;
++	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
++
++	reg = readl(base + EXYNOS5_DRD_PHYUTMI);
++	reg &= ~(PHYUTMI_FORCESLEEP | PHYUTMI_FORCESUSPEND);
++	reg &= ~(PHYUTMI_DMPULLDOWN | PHYUTMI_DPPULLDOWN);
++	reg |= PHYUTMI_VBUSVLDEXTSEL | PHYUTMI_VBUSVLDEXT;
++	reg &= ~PHYUTMI_DRVVBUS;
++	reg |= PHYUTMI_OTGDISABLE;
++	writel(reg, base + EXYNOS5_DRD_PHYUTMI);
++
++	/* Overcurrent from the PHY, not from an IO pin */
++	reg = readl(base + EXYNOS5_DRD_LINKPORT);
++	reg |= LINKPORT_HOST_PORT_OVCR_U3_SEL | LINKPORT_HOST_PORT_OVCR_U2_SEL;
++	reg &= ~LINKPORT_HOST_U3_PORT_DISABLE;
++	writel(reg, base + EXYNOS5_DRD_LINKPORT);
++
++	/* Device-mode tuning (vendor values for dreamlte/greatlte) */
++	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
++	reg &= ~LINKSYSTEM_FLADJ;
++	reg |= FIELD_PREP(LINKSYSTEM_FLADJ, 0x20);
++	reg |= LINKSYSTEM_XHCI_VERSION_CONTROL;
++	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM0);
++	reg &= ~(PHYPARAM0_TXVREFTUNE | PHYPARAM0_TXRISETUNE |
++		 PHYPARAM0_TXRESTUNE | PHYPARAM0_TXPREEMPPULSETUNE |
++		 PHYPARAM0_TXPREEMPAMPTUNE | PHYPARAM0_TXHSXVTUNE |
++		 PHYPARAM0_TXFSLSTUNE | PHYPARAM0_SQRXTUNE |
++		 PHYPARAM0_OTGTUNE | PHYPARAM0_COMPDISTUNE);
++	reg |= FIELD_PREP(PHYPARAM0_TXVREFTUNE, 0xc) |
++	       FIELD_PREP(PHYPARAM0_TXRISETUNE, 1) |
++	       FIELD_PREP(PHYPARAM0_TXRESTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_TXPREEMPAMPTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_TXHSXVTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_TXFSLSTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_SQRXTUNE, 4) |
++	       FIELD_PREP(PHYPARAM0_OTGTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_COMPDISTUNE, 2);
++	writel(reg, base + EXYNOS5_DRD_PHYPARAM0);
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM1);
++	reg &= ~(PHYPARAM1_PCS_TXSWING_FULL | PHYPARAM1_PCS_TXDEEMPH_3P5DB);
++	reg |= FIELD_PREP(PHYPARAM1_PCS_TXSWING_FULL, 0x7f) |
++	       FIELD_PREP(PHYPARAM1_PCS_TXDEEMPH_3P5DB, 0x16);
++	writel(reg, base + EXYNOS5_DRD_PHYPARAM1);
++
++	reg = readl(base + EXYNOS7870_DRD_PHYPARAM2);
++	reg &= ~(PHYPARAM2_TX_VBOOST_LVL | PHYPARAM2_LOS_BIAS);
++	reg |= FIELD_PREP(PHYPARAM2_TX_VBOOST_LVL, 6) |
++	       FIELD_PREP(PHYPARAM2_LOS_BIAS, 5);
++	writel(reg, base + EXYNOS7870_DRD_PHYPARAM2);
++
++	reg = readl(base + EXYNOS7870_DRD_PHYPCSVAL);
++	reg &= ~PHYPCSVAL_PCS_RX_LOS_MASK;
++	reg |= FIELD_PREP(PHYPCSVAL_PCS_RX_LOS_MASK, 0x104);
++	writel(reg, base + EXYNOS7870_DRD_PHYPCSVAL);
++
++	dev_info(phy_drd->dev,
++		 "init done: CLKRST=%08x UTMI=%08x LINKSYS=%08x TEST=%08x\n",
++		 readl(base + EXYNOS5_DRD_PHYCLKRST),
++		 readl(base + EXYNOS5_DRD_PHYUTMI),
++		 readl(base + EXYNOS5_DRD_LINKSYSTEM),
++		 readl(base + EXYNOS5_DRD_PHYTEST));
++
++	return 0;
++}
++
++static int exynos8895_usbdrd_phy_init(struct phy *phy)
++{
++	struct phy_usb_instance *inst = phy_get_drvdata(phy);
++	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
++	int ret;
++
++	/* The PHY clock stays on: the DWC3 core keeps using the PHY */
++	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
++	if (ret)
++		return ret;
++
++	/* Release PMU isolation before touching the PHY (power_on repeats it) */
++	inst->phy_cfg->phy_isol(inst, false);
++
++	ret = inst->phy_cfg->phy_init(phy_drd);
++	if (ret)
++		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks,
++					   phy_drd->clks);
++	return ret;
++}
++
++static int exynos8895_usbdrd_phy_exit(struct phy *phy)
++{
++	struct phy_usb_instance *inst = phy_get_drvdata(phy);
++	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
++	void __iomem *base = phy_drd->reg_phy;
++	u32 reg;
++
++	reg = readl(base + EXYNOS5_DRD_PHYCLKRST);
++	reg |= PHYCLKRST_EN_UTMISUSPEND | PHYCLKRST_COMMONONN |
++	       PHYCLKRST_RETENABLEN;
++	reg &= ~(PHYCLKRST_REF_SSP_EN | PHYCLKRST_SSC_EN);
++	writel(reg, base + EXYNOS5_DRD_PHYCLKRST);
++
++	reg = readl(base + EXYNOS5_DRD_PHYUTMI);
++	reg &= ~(PHYUTMI_IDPULLUP | PHYUTMI_DRVVBUS |
++		 PHYUTMI_VBUSVLDEXTSEL | PHYUTMI_VBUSVLDEXT);
++	reg |= PHYUTMI_FORCESUSPEND | PHYUTMI_FORCESLEEP;
++	writel(reg, base + EXYNOS5_DRD_PHYUTMI);
++
++	reg = readl(base + EXYNOS5_DRD_PHYTEST);
++	reg |= PHYTEST_POWERDOWN_HSP | PHYTEST_POWERDOWN_SSP;
++	writel(reg, base + EXYNOS5_DRD_PHYTEST);
++
++	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
++	reg &= ~(LINKSYSTEM_FORCE_BVALID | LINKSYSTEM_FORCE_VBUSVALID);
++	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
++
++	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
++
++	return 0;
++}
++
++static const struct phy_ops exynos8895_usbdrd_phy_ops = {
++	.init		= exynos8895_usbdrd_phy_init,
++	.exit		= exynos8895_usbdrd_phy_exit,
++	.power_on	= exynos5_usbdrd_phy_power_on,
++	.power_off	= exynos5_usbdrd_phy_power_off,
++	.owner		= THIS_MODULE,
++};
++
+ static int exynos2200_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
+ {
+ 	/* Configure non-Samsung IP PHY, responsible for UTMI */
+@@ -1970,6 +2289,14 @@ static const struct exynos5_usbdrd_phy_config phy_cfg_exynos7870[] = {
+ 	},
+ };
+ 
++static const struct exynos5_usbdrd_phy_config phy_cfg_exynos8895[] = {
++	{
++		.id		= EXYNOS5_DRDPHY_UTMI,
++		.phy_isol	= exynos5_usbdrd_phy_isol,
++		.phy_init	= exynos8895_usbdrd_utmi_init,
++	},
++};
++
+ static const struct exynos5_usbdrd_phy_config phy_cfg_exynos850[] = {
+ 	{
+ 		.id		= EXYNOS5_DRDPHY_UTMI,
+@@ -2101,6 +2428,19 @@ static const struct exynos5_usbdrd_phy_drvdata exynos7870_usbdrd_phy = {
+ 	.n_regulators		= ARRAY_SIZE(exynos5_regulator_names),
+ };
+ 
++static const struct exynos5_usbdrd_phy_drvdata exynos8895_usbdrd_phy = {
++	.phy_cfg		= phy_cfg_exynos8895,
++	.n_phy_cfg		= ARRAY_SIZE(phy_cfg_exynos8895),
++	.phy_ops		= &exynos8895_usbdrd_phy_ops,
++	.pmu_offset_usbdrd0_phy	= EXYNOS5_USBDRD_PHY_CONTROL,
++	.clk_names		= exynos5_clk_names,
++	.n_clks			= ARRAY_SIZE(exynos5_clk_names),
++	.core_clk_names		= exynos5_core_clk_names,
++	.n_core_clks		= ARRAY_SIZE(exynos5_core_clk_names),
++	.regulator_names	= exynos5_regulator_names,
++	.n_regulators		= ARRAY_SIZE(exynos5_regulator_names),
++};
++
+ static const struct exynos5_usbdrd_phy_drvdata exynos850_usbdrd_phy = {
+ 	.phy_cfg		= phy_cfg_exynos850,
+ 	.n_phy_cfg		= ARRAY_SIZE(phy_cfg_exynos850),
+@@ -2941,6 +3281,9 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7870-usbdrd-phy",
+ 		.data = &exynos7870_usbdrd_phy
++	}, {
++		.compatible = "samsung,exynos8895-usbdrd-phy",
++		.data = &exynos8895_usbdrd_phy
+ 	}, {
+ 		.compatible = "samsung,exynos850-usbdrd-phy",
+ 		.data = &exynos850_usbdrd_phy

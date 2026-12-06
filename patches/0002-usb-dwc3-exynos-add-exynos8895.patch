@@ -1,0 +1,34 @@
+usb: dwc3: exynos: add Exynos8895 glue data (work in progress)
+
+Clocks: bus_early (USB30DRD_ACLK), ref (USB30DRD_REF_CLK),
+susp_clk (USB30DRD_SUSPEND_CLK). Not tested on hardware yet.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/usb/dwc3/dwc3-exynos.c b/drivers/usb/dwc3/dwc3-exynos.c
+index a4dab9285874f..fe7343d720833 100644
+--- a/drivers/usb/dwc3/dwc3-exynos.c
++++ b/drivers/usb/dwc3/dwc3-exynos.c
+@@ -175,6 +175,12 @@ static const struct dwc3_exynos_driverdata exynos7870_drvdata = {
+ 	.suspend_clk_idx = -1,
+ };
+ 
++static const struct dwc3_exynos_driverdata exynos8895_drvdata = {
++	.clk_names = { "bus_early", "ref", "susp_clk" },
++	.num_clks = 3,
++	.suspend_clk_idx = -1,
++};
++
+ static const struct dwc3_exynos_driverdata exynos850_drvdata = {
+ 	.clk_names = { "bus_early", "ref" },
+ 	.num_clks = 2,
+@@ -209,6 +215,9 @@ static const struct of_device_id exynos_dwc3_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7870-dwusb3",
+ 		.data = &exynos7870_drvdata,
++	}, {
++		.compatible = "samsung,exynos8895-dwusb3",
++		.data = &exynos8895_drvdata,
+ 	}, {
+ 		.compatible = "samsung,exynos850-dwusb3",
+ 		.data = &exynos850_drvdata,

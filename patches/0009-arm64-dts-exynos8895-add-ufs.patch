@@ -1,0 +1,116 @@
+arm64: dts: exynos8895: add UFS host and PHY, enable on dreamlte
+
+Add the embedded UFS host controller (0x11120000) and its PHY
+(0x11124000) to the Exynos8895 dtsi, with the compatibles added to the
+bindings. On dreamlte enable both and describe the UFS VCC switch on
+gpg0-0, which S-Boot leaves on, as an always-on fixed regulator.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/Documentation/devicetree/bindings/phy/samsung,ufs-phy.yaml b/Documentation/devicetree/bindings/phy/samsung,ufs-phy.yaml
+index 2b20c0a5e5094..ca8d7c4e57d77 100644
+--- a/Documentation/devicetree/bindings/phy/samsung,ufs-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/samsung,ufs-phy.yaml
+@@ -17,6 +17,7 @@ properties:
+     enum:
+       - google,gs101-ufs-phy
+       - samsung,exynos7-ufs-phy
++      - samsung,exynos8895-ufs-phy
+       - samsung,exynosautov9-ufs-phy
+       - samsung,exynosautov920-ufs-phy
+       - tesla,fsd-ufs-phy
+diff --git a/Documentation/devicetree/bindings/ufs/samsung,exynos-ufs.yaml b/Documentation/devicetree/bindings/ufs/samsung,exynos-ufs.yaml
+index 710ce493f3b67..b4b49563a93bd 100644
+--- a/Documentation/devicetree/bindings/ufs/samsung,exynos-ufs.yaml
++++ b/Documentation/devicetree/bindings/ufs/samsung,exynos-ufs.yaml
+@@ -17,6 +17,7 @@ properties:
+     enum:
+       - google,gs101-ufs
+       - samsung,exynos7-ufs
++      - samsung,exynos8895-ufs
+       - samsung,exynosautov9-ufs
+       - samsung,exynosautov9-ufs-vh
+       - samsung,exynosautov920-ufs
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 0ea171b61746f..bd92fb0174679 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -129,6 +129,16 @@ vmmc_sd: regulator-vmmc-sd {
+ 		pinctrl-0 = <&sd2_pwr_en>;
+ 		pinctrl-names = "default";
+ 	};
++
++	/* internal UFS VCC, switched by gpg0-0; S-Boot leaves it on */
++	ufs_vcc: regulator-ufs-vcc {
++		compatible = "regulator-fixed";
++		regulator-name = "ufs_vcc";
++		gpio = <&gpg0 0 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		regulator-always-on;
++	};
+ };
+ 
+ &hsi2c_23 {
+@@ -251,6 +261,16 @@ sd2_pwr_en: sd2-pwr-en-pins {
+ 	};
+ };
+ 
++&ufs_0 {
++	vcc-supply = <&ufs_vcc>;
++
++	status = "okay";
++};
++
++&ufs_0_phy {
++	status = "okay";
++};
++
+ &usi9 {
+ 	samsung,mode = <USI_MODE_I2C0_1>;
+ 
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 79e485f48c2eb..8a1d698f6d484 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1490,6 +1490,40 @@ pinctrl_fsys0: pinctrl@11050000 {
+ 			interrupts = <GIC_SPI 335 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		ufs_0: ufs@11120000 {
++			compatible = "samsung,exynos8895-ufs";
++			reg = <0x11120000 0x200>,
++			      <0x11121100 0x200>,
++			      <0x11110000 0x8000>,
++			      <0x11130000 0x100>;
++			reg-names = "hci", "vs_hci", "unipro", "ufsp";
++			interrupts = <GIC_SPI 334 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_UFS_EMBD_I_ACLK>,
++				 <&cmu_fsys0 CLK_GOUT_FSYS0_UFS_EMBD_I_CLK_UNIPRO>;
++			clock-names = "core_clk", "sclk_unipro_main";
++			freq-table-hz = <0 0>, <0 0>;
++			dma-coherent;
++			phys = <&ufs_0_phy>;
++			phy-names = "ufs-phy";
++			pinctrl-0 = <&ufs_rst_n &ufs_refclk_out>;
++			pinctrl-names = "default";
++			samsung,sysreg = <&syscon_fsys0 0x700>;
++
++			status = "disabled";
++		};
++
++		ufs_0_phy: phy@11124000 {
++			compatible = "samsung,exynos8895-ufs-phy";
++			reg = <0x11124000 0x800>;
++			reg-names = "phy-pma";
++			clocks = <&oscclk>;
++			clock-names = "ref_clk";
++			samsung,pmu-syscon = <&pmu_system_controller 0x724>;
++			#phy-cells = <0>;
++
++			status = "disabled";
++		};
++
+ 		cmu_fsys1: clock-controller@11400000 {
+ 			compatible = "samsung,exynos8895-cmu-fsys1";
+ 			reg = <0x11400000 0x8000>;
