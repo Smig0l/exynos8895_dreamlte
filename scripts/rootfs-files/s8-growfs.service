@@ -1,0 +1,13 @@
+[Unit]
+Description=Grow the root filesystem to the whole USERDATA partition (once)
+# Created by scripts/make-ufs-image.sh: the flashed image is smaller than
+# USERDATA. resize2fs grows a mounted ext4 online; the flag is removed after.
+ConditionPathExists=/etc/s8-growfs
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'resize2fs "$(findmnt -n -o SOURCE /)" && rm -f /etc/s8-growfs'
+
+[Install]
+WantedBy=multi-user.target
