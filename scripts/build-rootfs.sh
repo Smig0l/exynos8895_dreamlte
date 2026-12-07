@@ -13,6 +13,15 @@ aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-displayd $P/scripts/rootfs-
 # Notification LED daemon (battery state colours, like Android)
 aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-files/s8-ledd.c
 
+# GPU userspace (HANDOFF-GPU.md §0.2): the Exynos8895 G71 reports product
+# ID 0x60a0, which Mesa <= 25.2 (trixie has 25.0) does not match: take Mesa
+# from trixie-backports. mesa-vulkan-drivers = PanVK (experimental on G71).
+MESA="libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers"
+
+# Desktop (HANDOFF-GPU.md §0.2e): sway on simpledrm, rendered by Panfrost,
+# started by hand with s8-desktop or systemctl start s8-desktop (not enabled).
+DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-tools"
+
 mmdebstrap --arch=arm64 --variant=minbase \
 	--include=systemd-sysv,udev,dbus,kmod,iproute2,iputils-ping,procps,openssh-server,nano,less,e2fsprogs,dosfstools,parted,ca-certificates,apt-utils,iw,wpasupplicant,pciutils,wireless-regdb,systemd-resolved,systemd-timesyncd \
 	--customize-hook='echo dreamlte > "$1/etc/hostname"' \
@@ -33,6 +42,10 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
 	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules \"\$1/etc/udev/rules.d/\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
-	trixie "$OUT" http://deb.debian.org/debian
+	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
+	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \
+	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-desktop $P/scripts/rootfs-files/s8-bar \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-sway.conf \"\$1/etc/s8/sway.conf\" && cp $P/scripts/rootfs-files/s8-desktop.service \"\$1/etc/systemd/system/\"" \
+	trixie "$OUT" "deb http://deb.debian.org/debian trixie main" \
+	"deb http://deb.debian.org/debian trixie-backports main"
 
 ls -la "$OUT"

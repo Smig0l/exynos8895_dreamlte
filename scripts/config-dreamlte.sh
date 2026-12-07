@@ -29,7 +29,7 @@ $C -d INFINIBAND -d ATA -d MTD -d NVME_CORE -d BLK_DEV_NVME -d MD
 $C -d STAGING -d CHROME_PLATFORMS -d SURFACE_PLATFORMS -d REMOTEPROC -d RPMSG
 $C -d IIO -d PWM -d SPMI -d SOUNDWIRE -d SLIMBUS -d INTERCONNECT
 $C -d TYPEC -d HID -d INPUT_JOYSTICK -d INPUT_TABLET -d INPUT_MISC
-$C -d DRM_NOUVEAU -d DRM_AMDGPU -d DRM_RADEON -d DRM_MSM -d DRM_PANFROST -d DRM_LIMA
+$C -d DRM_NOUVEAU -d DRM_AMDGPU -d DRM_RADEON -d DRM_MSM -d DRM_LIMA
 $C -d DRM_ETNAVIV -d DRM_EXYNOS -d DRM_PANEL -d DRM_BRIDGE -d DRM_I2C_NXP_TDA998X
 $C -d DRM_V3D -d DRM_VC4 -d DRM_TEGRA -d DRM_ROCKCHIP -d DRM_SUN4I -d DRM_MESON
 $C -d DRM_IMX -d DRM_HISI_HIBMC -d DRM_HISI_KIRIN -d DRM_MXSFB -d DRM_RCAR_DU
@@ -122,6 +122,10 @@ $C -e CPU_IDLE -e CPU_IDLE_GOV_MENU -e CPU_IDLE_GOV_TEO -e DT_IDLE_STATES -e ARM
 # it to start with idle disabled and enable it in sysfs). Short test only:
 # a long test run (hours, overnight idle) is still needed.
 $C -e EXYNOS8895_CPUPM
+# GPU (patches 0036-0037): Panfrost on the Mali-G71 MP20, devfreq
+# (simple_ondemand, already on) 260-546 MHz through ACPM g3d. No power
+# domain yet (S-Boot leaves pd_g3d on). See HANDOFF-GPU.md §0.
+$C -e DRM_PANFROST
 # Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
 $C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
 $C -e PARTITION_ADVANCED -e EFI_PARTITION

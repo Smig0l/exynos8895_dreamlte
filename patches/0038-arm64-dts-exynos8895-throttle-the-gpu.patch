@@ -1,0 +1,50 @@
+arm64: dts: exynos8895: throttle the GPU
+
+Bind the Mali-G71 devfreq cooling device to the GPU thermal zone (TMU SUB
+probe 0) with a passive trip at 88 C, the vendor kernel's GPU throttling
+temperature, so step_wise walks the GPU down through its OPPs
+(546-455-385-338-260 MHz, the vendor gpu_temp_throttling levels) before
+the 110 C critical trip.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -2131,19 +2131,35 @@
+ 			};
+ 		};
+ 
+-		/* No GPU driver yet: only a critical trip */
++		/*
++		 * Mali-G71. The vendor kernel throttles the GPU at 88 C on this
++		 * probe (its passive trip), through 546-455-385-338-260 MHz.
++		 */
+ 		gpu-thermal {
+ 			polling-delay-passive = <100>;
+ 			polling-delay = <1000>;
+ 			thermal-sensors = <&tmu_sub 0>;
+ 
+ 			trips {
++				gpu_alert: gpu-alert {
++					temperature = <88000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
+ 				gpu-critical {
+ 					temperature = <110000>;
+ 					hysteresis = <0>;
+ 					type = "critical";
+ 				};
+ 			};
++
++			cooling-maps {
++				map0 {
++					trip = <&gpu_alert>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
+ 		};
+ 
+ 		isp0-thermal {

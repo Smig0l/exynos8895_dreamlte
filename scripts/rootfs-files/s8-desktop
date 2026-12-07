@@ -1,0 +1,31 @@
+#!/bin/sh
+# Galaxy S8: start the sway desktop on the internal panel (simpledrm) and,
+# once a DP KMS driver exists, on the external monitor too.
+#
+# Rendering: Panfrost (Mali-G71) through GLES when /dev/dri/renderD128 is
+# there, else pixman (CPU). WLR_DRM_DEVICES is left unset on purpose: wlroots
+# then opens every KMS device (simpledrm today, the DP driver later) and
+# skips panfrost's card, which has no connectors.
+#
+# Start from a root shell (ssh/serial): s8-desktop   or: systemctl start s8-desktop
+# S8_RENDERER=pixman forces CPU rendering.
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+
+# seatd gives sway the DRM and input devices (there is no logind session
+# when sway is started over ssh or by systemd).
+export LIBSEAT_BACKEND=seatd
+
+if [ "${S8_RENDERER:-gles2}" = gles2 ] && [ -c /dev/dri/renderD128 ]; then
+	export WLR_RENDERER=gles2
+	export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+else
+	export WLR_RENDERER=pixman
+fi
+
+export XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=1 QT_QPA_PLATFORM=wayland
+export LANG=${LANG:-C.UTF-8}
+
+exec sway -c /etc/s8/sway.conf "$@"

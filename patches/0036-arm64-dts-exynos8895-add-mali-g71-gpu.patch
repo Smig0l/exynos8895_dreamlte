@@ -1,0 +1,49 @@
+arm64: dts: exynos8895: add the Mali-G71 GPU
+
+Add the Mali-G71 MP20 (Bifrost, r0p0) at 0x13900000 for Panfrost, and an
+exynos8895 compatible to the Bifrost binding.
+
+Read on the phone (HANDOFF-GPU.md §0): GPU_ID 0x60a00001, SHADER_PRESENT
+0x17771777 (20 cores, no dead cores in the fuse at 0x1000a024),
+L2_PRESENT 0x1 (one core group), COHERENCY_FEATURES 0 (not coherent).
+S-Boot leaves the G3D power domain on and PLL_G3D at 260 MHz, so this
+first step has no power domain and no OPP table.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1855,6 +1855,21 @@
+ 			status = "disabled";
+ 		};
+ 
++		gpu: gpu@13900000 {
++			compatible = "samsung,exynos8895-mali", "arm,mali-bifrost";
++			reg = <0x13900000 0x5000>;
++			interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "job", "mmu", "gpu";
++			/*
++			 * G3D is clocked by PLL_G3D, which the APM firmware owns
++			 * (ACPM DVFS domain g3d). S-Boot leaves pd_g3d on and the
++			 * PLL at 260 MHz; no OPP table yet, so devfreq stays off.
++			 */
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_G3D>;
++		};
++
+ 		pinctrl_abox: pinctrl@13e60000 {
+ 			compatible = "samsung,exynos8895-pinctrl";
+ 			reg = <0x13e60000 0x1000>;
+diff --git a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+--- a/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
++++ b/Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml
+@@ -35,6 +35,7 @@
+               - rockchip,rk3568-mali
+               - rockchip,rk3576-mali
+               - samsung,exynos850-mali
++              - samsung,exynos8895-mali
+           - const: arm,mali-bifrost # Mali Bifrost GPU model/revision is fully discoverable
+       - items:
+           - enum:

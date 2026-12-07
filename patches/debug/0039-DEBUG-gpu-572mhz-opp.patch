@@ -1,0 +1,23 @@
+DEBUG: arm64: dts: exynos8895: GPU 572 MHz test OPP
+
+Test only: 572 MHz is in the APM fvmap (737.5 mV on this chip, ECT table 7
+group 1) but disabled in the ECT (level_en 0) and above the vendor cap.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -391,6 +391,12 @@
+ 			opp-hz = /bits/ 64 <546000000>;
+ 			opp-microvolt = <712500>;
+ 		};
++
++		/* DEBUG overclock test: ECT level_en = 0, fvmap/ASV voltage exists */
++		opp-572000000 {
++			opp-hz = /bits/ 64 <572000000>;
++			opp-microvolt = <737500>;
++		};
+ 	};
+ 
+ 	oscclk: osc-clock {

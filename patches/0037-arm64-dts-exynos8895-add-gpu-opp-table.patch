@@ -1,0 +1,72 @@
+arm64: dts: exynos8895: add the GPU OPP table
+
+Let Panfrost scale the Mali-G71 with devfreq (simple_ondemand) through the
+ACPM g3d DVFS domain: 260, 338, 385, 455 and 546 MHz, the vendor levels up
+to its gpu_max_clock. The APM firmware sets PLL_G3D and the G3D voltage;
+the voltages here are this phone's fvmap values, for the energy model.
+Also make the GPU a cooling device for the thermal zones.
+
+The firmware answers FREQ_GET with 0, so clk-acpm reports the last rate
+set; devfreq starts at the lowest level.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -359,6 +359,40 @@
+ 		};
+ 	};
+ 
++	/*
++	 * Mali-G71 levels of the vendor DT (gpu_dvfs_table, capped at 546 MHz
++	 * like gpu_max_clock); voltages are this phone's fvmap (APM SRAM),
++	 * only for the energy model: the APM sets the voltage itself.
++	 */
++	gpu_opp_table: opp-table-2 {
++		compatible = "operating-points-v2";
++
++		opp-260000000 {
++			opp-hz = /bits/ 64 <260000000>;
++			opp-microvolt = <706250>;
++		};
++
++		opp-338000000 {
++			opp-hz = /bits/ 64 <338000000>;
++			opp-microvolt = <706250>;
++		};
++
++		opp-385000000 {
++			opp-hz = /bits/ 64 <385000000>;
++			opp-microvolt = <706250>;
++		};
++
++		opp-455000000 {
++			opp-hz = /bits/ 64 <455000000>;
++			opp-microvolt = <706250>;
++		};
++
++		opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++			opp-microvolt = <712500>;
++		};
++	};
++
+ 	oscclk: osc-clock {
+ 		compatible = "fixed-clock";
+ 		#clock-cells = <0>;
+@@ -1864,10 +1898,12 @@
+ 			interrupt-names = "job", "mmu", "gpu";
+ 			/*
+ 			 * G3D is clocked by PLL_G3D, which the APM firmware owns
+-			 * (ACPM DVFS domain g3d). S-Boot leaves pd_g3d on and the
+-			 * PLL at 260 MHz; no OPP table yet, so devfreq stays off.
++			 * (ACPM DVFS domain g3d); it also sets the G3D voltage.
++			 * S-Boot leaves pd_g3d on.
+ 			 */
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_G3D>;
++			operating-points-v2 = <&gpu_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		pinctrl_abox: pinctrl@13e60000 {
