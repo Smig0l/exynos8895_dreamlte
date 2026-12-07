@@ -43,6 +43,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: vendor references, driver choices (patches 0007–0010), bring-up history, read-only setup, Debian on USERDATA |
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
+| [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
 
 ## Next goals
 
@@ -62,40 +63,20 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    colours (`s8-ledd`). See [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md).
    Still open: battery temperature (thermistor on an AP ADC), interrupts
    instead of polling, cable type detection.
-3. **USB-C dock / multiport adapter: USB host, keyboard + mouse, Ethernet,
-   PD charging, HDMI.** None of this works today. The USB port is
-   peripheral-only (`dr_mode = "peripheral"`, high-speed, used for the NCM
-   link to the PC). The kernel has no xHCI host, `CONFIG_HID` and
-   `CONFIG_TYPEC` are off, there are no USB Ethernet drivers, and there is no
-   Type-C/PD driver.
-   - Hardware: **S2MM005** Type-C/PD controller ("CCIC", I2C, IRQ gpa1-7,
-     runs its own PD firmware). USB 2.0 lines go through the **MAX77865**
-     MUIC. SuperSpeed lines go to the USB3/DP combo PHY. The DisplayPort
-     AUX channel uses the SBU pins. Mainline only has the
-     `usb-connector.yaml` binding example for this layout, no driver.
-     Vendor references: `vendor-kernel/drivers/ccic/s2mm005.c`,
-     `ccic_alternate.c` (DP alt mode), `arch/arm64/boot/dts/exynos/ccic-s2mm005_01.dtsi`.
-   - Steps, cheapest first:
-     1. **Host mode, USB 2.0:** dwc3 host/OTG + `USB_XHCI_HCD`, `HID`,
-        `USB_HID`, `HID_GENERIC`, `USB_STORAGE`, hub support. Ethernet:
-        `USB_NET_CDCETHER`/`CDC_NCM`, `USB_RTL8152`, `USB_NET_AX88179_178A`
-        (cover most adapters). First test with `dr_mode = "host"` set by
-        hand, at the cost of losing the NCM gadget link while testing (use
-        Wi-Fi ssh).
-     2. **Power and roles:** a plain OTG adapter needs the phone to supply
-        VBUS (MAX77865 OTG boost, needs that driver; see goal 2). A **PD**
-        dock powers the phone, but then the phone has to be sink + host
-        (data role swap). That needs an S2MM005 driver that hooks into
-        `typec` and `usb-role-switch` (and switches between gadget and host
-        automatically). Charging from the dock depends on goal 2.
-     3. **USB 3 (5 Gbit/s):** enable the SuperSpeed part of the PHY (the
-        skipped `late_enable` CR-port writes, see docs/HANDOFF-USB.md). Needed
-        for gigabit Ethernet at full speed.
-     4. **HDMI (DisplayPort alt mode): large job.** It needs DP alt mode
-        entry through the S2MM005, the 8895 DisplayPort controller + PHY
-        (`vendor-kernel/drivers/video/fbdev/exynos/dpu/displayport*`), and
-        a DECON output to drive it, so it mostly depends on the full
-        display driver from goal 1. simpledrm can't drive it.
+3. ~~**USB-C dock / multiport adapter: USB host, keyboard + mouse, Ethernet,
+   PD charging.**~~ Done 2026-12-07 (without HDMI): the S2MM005 Type-C/PD
+   chip has a mainline-style driver that switches dwc3 between gadget (NCM to
+   the PC) and xHCI host, gives 5 V from the MAX77865 boost to OTG devices,
+   and follows the PD power/data role swaps of a powered hub. Tested with a
+   USB 3.1 PD hub: hub and card reader at 5 Gbit/s, wireless keyboard +
+   mouse, charging from the hub while in host mode. See
+   [HANDOFF-USBC.md](docs/HANDOFF-USBC.md).
+   Still open: USB 3 in the flipped plug orientation (lane mux), USB
+   Ethernet untested (drivers for CDC ECM/NCM, r8152, AX88179 are in), PD
+   above 5 V, and **HDMI (DisplayPort alt mode)**: needs DP alt mode entry
+   through the S2MM005, the 8895 DisplayPort controller + PHY
+   (`vendor-kernel/drivers/video/fbdev/exynos/dpu/displayport*`) and a DECON
+   output, so it mostly depends on the full display driver from goal 1.
 4. **Later: on-screen keyboard / touch UI.** Touch already works at the evdev
    level. Plan: a minimal Wayland session (cage or sway with
    `WLR_RENDERER=pixman`, foot, wvkbd) with a black theme. For the text
@@ -174,6 +155,10 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0017-power-supply-add-max77865-charger.patch` | `max77865-charger` + `max77865-battery` power supplies; charge limit via `charge_control_{start,end}_threshold` and `charge_behaviour` |
 | `0018-leds-rgb-add-max77865.patch` | Notification LED as multicolor `rgb:status`, hardware blink for the `timer` trigger |
 | `0019-arm64-dts-exynos8895-dreamlte-add-max77865.patch` | USI13 in I2C1 mode, `hsi2c_32`, `pmic@66` |
+| `0020-phy-exynos5-usbdrd-exynos8895-host-mode.patch` | USB PHY `.set_mode`: D+/D- pull-downs and vendor host tuning in host mode |
+| `0021-power-supply-max77865-add-otg-vbus-regulator.patch` | Charger boost as the `usb-otg-vbus` regulator (5 V for OTG devices) |
+| `0022-usb-typec-add-s2mm005.patch` | S2MM005 Type-C/PD driver: USB role switch, VBUS, typec port; power negotiation start |
+| `0023-arm64-dts-exynos8895-dreamlte-usb-c-dual-role.patch` | USI12 I2C1 + `hsi2c_30` + `typec@33` with a `usb-c-connector`, dwc3 dual role, OTG regulator |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 

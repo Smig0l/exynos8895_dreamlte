@@ -1,0 +1,158 @@
+phy: exynos5-usbdrd: exynos8895: support host mode
+
+Add .set_mode for the Exynos8895 UTMI PHY. In host mode the PHY pulls
+D+/D- down, stops reporting an external VBUS valid, and uses Samsung's
+host HS tuning (TXVREF 1, PREEMP 0, SQRX 3, COMPDIS 7); device mode keeps
+the device values. dwc3 calls it when the role switch changes the role.
+Values from the vendor CAL (samsung_exynos_cal_usb3phy_config_host_mode,
+exynos_usbdrd_set_hstune).
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/phy/samsung/phy-exynos5-usbdrd.c | 99 ++++++++++++++++++++++++++------
+ 1 file changed, 80 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index 3c76fbe8c8875..6acb323355cc8 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -1474,6 +1474,48 @@ static void exynos8895_usbdrd_q_ch(void __iomem *base)
+ 	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
+ }
+ 
++/*
++ * USB 2.0 role setup, from the vendor CAL: in host mode the PHY pulls D+/D-
++ * down and stops reporting the external VBUS valid; the HS tuning differs.
++ */
++static void exynos8895_usbdrd_hs_mode(void __iomem *base, bool host)
++{
++	u32 reg;
++
++	reg = readl(base + EXYNOS5_DRD_PHYUTMI);
++	if (host) {
++		reg |= PHYUTMI_DMPULLDOWN | PHYUTMI_DPPULLDOWN;
++		reg &= ~(PHYUTMI_VBUSVLDEXTSEL | PHYUTMI_VBUSVLDEXT);
++	} else {
++		reg &= ~(PHYUTMI_DMPULLDOWN | PHYUTMI_DPPULLDOWN);
++		reg |= PHYUTMI_VBUSVLDEXTSEL | PHYUTMI_VBUSVLDEXT;
++	}
++	writel(reg, base + EXYNOS5_DRD_PHYUTMI);
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM0);
++	reg &= ~(PHYPARAM0_TXVREFTUNE | PHYPARAM0_TXRISETUNE |
++		 PHYPARAM0_TXRESTUNE | PHYPARAM0_TXPREEMPPULSETUNE |
++		 PHYPARAM0_TXPREEMPAMPTUNE | PHYPARAM0_TXHSXVTUNE |
++		 PHYPARAM0_TXFSLSTUNE | PHYPARAM0_SQRXTUNE |
++		 PHYPARAM0_OTGTUNE | PHYPARAM0_COMPDISTUNE);
++	reg |= FIELD_PREP(PHYPARAM0_TXRISETUNE, 1) |
++	       FIELD_PREP(PHYPARAM0_TXRESTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_TXHSXVTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_TXFSLSTUNE, 3) |
++	       FIELD_PREP(PHYPARAM0_OTGTUNE, 3);
++	if (host)	/* vendor host tuning for dreamlte */
++		reg |= FIELD_PREP(PHYPARAM0_TXVREFTUNE, 0x1) |
++		       FIELD_PREP(PHYPARAM0_TXPREEMPAMPTUNE, 0) |
++		       FIELD_PREP(PHYPARAM0_SQRXTUNE, 3) |
++		       FIELD_PREP(PHYPARAM0_COMPDISTUNE, 7);
++	else		/* vendor device tuning */
++		reg |= FIELD_PREP(PHYPARAM0_TXVREFTUNE, 0xc) |
++		       FIELD_PREP(PHYPARAM0_TXPREEMPAMPTUNE, 3) |
++		       FIELD_PREP(PHYPARAM0_SQRXTUNE, 4) |
++		       FIELD_PREP(PHYPARAM0_COMPDISTUNE, 2);
++	writel(reg, base + EXYNOS5_DRD_PHYPARAM0);
++}
++
+ static int exynos8895_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
+ {
+ 	void __iomem *base, *base2;
+@@ -1574,29 +1616,14 @@ static int exynos8895_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
+ 	reg &= ~LINKPORT_HOST_U3_PORT_DISABLE;
+ 	writel(reg, base + EXYNOS5_DRD_LINKPORT);
+ 
+-	/* Device-mode tuning (vendor values for dreamlte/greatlte) */
++	/* Frame length adjust, xHCI version (vendor values) */
+ 	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
+ 	reg &= ~LINKSYSTEM_FLADJ;
+ 	reg |= FIELD_PREP(LINKSYSTEM_FLADJ, 0x20);
+ 	reg |= LINKSYSTEM_XHCI_VERSION_CONTROL;
+ 	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
+ 
+-	reg = readl(base + EXYNOS5_DRD_PHYPARAM0);
+-	reg &= ~(PHYPARAM0_TXVREFTUNE | PHYPARAM0_TXRISETUNE |
+-		 PHYPARAM0_TXRESTUNE | PHYPARAM0_TXPREEMPPULSETUNE |
+-		 PHYPARAM0_TXPREEMPAMPTUNE | PHYPARAM0_TXHSXVTUNE |
+-		 PHYPARAM0_TXFSLSTUNE | PHYPARAM0_SQRXTUNE |
+-		 PHYPARAM0_OTGTUNE | PHYPARAM0_COMPDISTUNE);
+-	reg |= FIELD_PREP(PHYPARAM0_TXVREFTUNE, 0xc) |
+-	       FIELD_PREP(PHYPARAM0_TXRISETUNE, 1) |
+-	       FIELD_PREP(PHYPARAM0_TXRESTUNE, 3) |
+-	       FIELD_PREP(PHYPARAM0_TXPREEMPAMPTUNE, 3) |
+-	       FIELD_PREP(PHYPARAM0_TXHSXVTUNE, 3) |
+-	       FIELD_PREP(PHYPARAM0_TXFSLSTUNE, 3) |
+-	       FIELD_PREP(PHYPARAM0_SQRXTUNE, 4) |
+-	       FIELD_PREP(PHYPARAM0_OTGTUNE, 3) |
+-	       FIELD_PREP(PHYPARAM0_COMPDISTUNE, 2);
+-	writel(reg, base + EXYNOS5_DRD_PHYPARAM0);
++	exynos8895_usbdrd_hs_mode(base, false);
+ 
+ 	reg = readl(base + EXYNOS5_DRD_PHYPARAM1);
+ 	reg &= ~(PHYPARAM1_PCS_TXSWING_FULL | PHYPARAM1_PCS_TXDEEMPH_3P5DB);
+@@ -1640,10 +1667,15 @@ static int exynos8895_usbdrd_phy_init(struct phy *phy)
+ 	inst->phy_cfg->phy_isol(inst, false);
+ 
+ 	ret = inst->phy_cfg->phy_init(phy_drd);
+-	if (ret)
++	if (ret) {
+ 		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks,
+ 					   phy_drd->clks);
+-	return ret;
++		return ret;
++	}
++	/* dwc3 may have picked host mode before the PHY was initialised */
++	if (phy_get_mode(phy) == PHY_MODE_USB_HOST)
++		exynos8895_usbdrd_hs_mode(phy_drd->reg_phy, true);
++	return 0;
+ }
+ 
+ static int exynos8895_usbdrd_phy_exit(struct phy *phy)
+@@ -1678,11 +1710,40 @@ static int exynos8895_usbdrd_phy_exit(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int exynos8895_usbdrd_set_mode(struct phy *phy, enum phy_mode mode,
++				      int submode)
++{
++	struct phy_usb_instance *inst = phy_get_drvdata(phy);
++	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
++	bool host;
++
++	switch (mode) {
++	case PHY_MODE_USB_HOST:
++		host = true;
++		break;
++	case PHY_MODE_USB_DEVICE:
++	case PHY_MODE_USB_OTG:
++		host = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (!phy_drd->exynos8895_mapped)	/* not initialised yet */
++		return 0;
++	exynos8895_usbdrd_hs_mode(phy_drd->reg_phy, host);
++	dev_info(phy_drd->dev, "%s mode: UTMI=%08x PARAM0=%08x\n",
++		 host ? "host" : "device",
++		 readl(phy_drd->reg_phy + EXYNOS5_DRD_PHYUTMI),
++		 readl(phy_drd->reg_phy + EXYNOS5_DRD_PHYPARAM0));
++	return 0;
++}
++
+ static const struct phy_ops exynos8895_usbdrd_phy_ops = {
+ 	.init		= exynos8895_usbdrd_phy_init,
+ 	.exit		= exynos8895_usbdrd_phy_exit,
+ 	.power_on	= exynos5_usbdrd_phy_power_on,
+ 	.power_off	= exynos5_usbdrd_phy_power_off,
++	.set_mode	= exynos8895_usbdrd_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+ 

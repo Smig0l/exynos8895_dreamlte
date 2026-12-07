@@ -1,0 +1,202 @@
+power: supply: max77865: add the USB OTG VBUS regulator
+
+The charger can boost the battery to 5 V on VBUS for USB OTG devices.
+Register it as the regulator pmic/regulators/usb-otg-vbus, with Samsung's
+max77865_set_otg() sequence: OTG current limit 1.5 A, CNFG_11 = 0x16
+(5.02 V), boost on, then OTG on. While it is on, the charge limit does not
+touch CNFG_00 and the charger reports itself offline.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/power/supply/Kconfig            |   4 +-
+ drivers/power/supply/max77865_charger.c | 108 ++++++++++++++++++++++++++++++++
+ 2 files changed, 111 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index cd374836d4050..34a1b1d0d9f05 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -645,10 +645,12 @@ config CHARGER_MAX77705
+ config CHARGER_MAX77865
+ 	tristate "Maxim MAX77865 charger and fuel gauge"
+ 	depends on MFD_MAX77865
++	depends on REGULATOR
+ 	help
+ 	  Say Y to enable the Maxim MAX77865 charger and fuel gauge: battery
+ 	  capacity, voltage and current, charger online state and limits, and
+-	  a charge limit (charge_control_{start,end}_threshold).
++	  a charge limit (charge_control_{start,end}_threshold). It also
++	  provides the USB OTG VBUS boost as a regulator.
+ 
+ config CHARGER_MAX77759
+ 	tristate "Maxim MAX77759 battery charger driver"
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index dfe0110184821..fab4f2688dfaa 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/mfd/max77865.h>
+ #include <linux/module.h>
+@@ -31,6 +32,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
+ #include <linux/workqueue.h>
+ 
+ #define POLL_INTERVAL		(5 * HZ)
+@@ -54,8 +56,15 @@
+ #define CHG_DTLS_DONE		0x4
+ /* CNFG_00 */
+ #define CNFG_00_CHG		BIT(0)
++/* CNFG_00 mode bits */
++#define CNFG_00_OTG		BIT(1)
++#define CNFG_00_BOOST		BIT(3)
+ /* CNFG_02 */
+ #define CNFG_02_CC_MASK		GENMASK(5, 0)
++#define CNFG_02_OTG_ILIM	GENMASK(7, 6)	/* 3: 1.5 A */
++/* CNFG_11: boost output voltage, 0x16 = 5.02 V */
++#define MAX77865_CHG_REG_CNFG_11	0xc2
++#define CNFG_11_VBYPSET_5V	0x16
+ #define CC_STEP_UA		50000
+ #define CC_MAX_UA		2150000		/* vendor 9V TA charging current */
+ /* CNFG_04 */
+@@ -90,6 +99,9 @@ struct max77865_charger {
+ 	int behaviour;
+ 	bool limited;		/* end threshold reached, waiting for start */
+ 
++	/* USB OTG: the charger boosts the battery to VBUS (5 V out) */
++	bool otg_on;
++
+ 	/* last reported state, to send uevents on changes */
+ 	int last_online;
+ 	int last_status;
+@@ -118,6 +130,8 @@ static int max77865_online(struct max77865_charger *c)
+ 	unsigned int val;
+ 	int ret;
+ 
++	if (c->otg_on)	/* VBUS is our own boost output */
++		return 0;
+ 	ret = regmap_read(c->chg, MAX77865_CHG_REG_DETAILS_00, &val);
+ 	if (ret)
+ 		return ret;
+@@ -191,6 +205,9 @@ static void max77865_apply_limit(struct max77865_charger *c)
+ 	bool want = true;
+ 	int cap, dtls;
+ 
++	if (c->otg_on)	/* leave the mode bits alone while boosting */
++		return;
++
+ 	cap = max77865_capacity(c);
+ 
+ 	if (c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
+@@ -593,6 +610,85 @@ static void max77865_dump(struct max77865_charger *c)
+ 		dev_info(c->dev, "fuel gauge RepSOC 0x%04x (%u%%)\n", v, v >> 8);
+ }
+ 
++/* ---------------- USB OTG VBUS (boost) ---------------- */
++
++/* Sequence from Samsung's max77865_set_otg(). */
++static int max77865_otg_enable(struct regulator_dev *rdev)
++{
++	struct max77865_charger *c = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&c->lock);
++	ret = regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_02,
++				 CNFG_02_OTG_ILIM, CNFG_02_OTG_ILIM);
++	if (!ret)
++		ret = regmap_write(c->chg, MAX77865_CHG_REG_CNFG_11,
++				   CNFG_11_VBYPSET_5V);
++	/* boost on first, then OTG */
++	if (!ret)
++		ret = regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_00,
++					 CNFG_00_OTG | CNFG_00_BOOST,
++					 CNFG_00_BOOST);
++	if (!ret) {
++		msleep(100);
++		ret = regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_00,
++					 CNFG_00_OTG | CNFG_00_BOOST,
++					 CNFG_00_OTG | CNFG_00_BOOST);
++	}
++	if (!ret)
++		c->otg_on = true;
++	mutex_unlock(&c->lock);
++	dev_info(c->dev, "OTG VBUS on: %d\n", ret);
++	return ret;
++}
++
++static int max77865_otg_disable(struct regulator_dev *rdev)
++{
++	struct max77865_charger *c = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&c->lock);
++	ret = regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_00,
++				 CNFG_00_OTG | CNFG_00_BOOST, 0);
++	if (!ret)
++		ret = regmap_write(c->chg, MAX77865_CHG_REG_CNFG_11, 0);
++	mdelay(50);
++	c->otg_on = false;
++	mutex_unlock(&c->lock);
++	dev_info(c->dev, "OTG VBUS off: %d\n", ret);
++	return ret;
++}
++
++static int max77865_otg_is_enabled(struct regulator_dev *rdev)
++{
++	struct max77865_charger *c = rdev_get_drvdata(rdev);
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_00, &val);
++	if (ret)
++		return ret;
++	return (val & (CNFG_00_OTG | CNFG_00_BOOST)) ==
++	       (CNFG_00_OTG | CNFG_00_BOOST);
++}
++
++static const struct regulator_ops max77865_otg_ops = {
++	.enable = max77865_otg_enable,
++	.disable = max77865_otg_disable,
++	.is_enabled = max77865_otg_is_enabled,
++};
++
++static const struct regulator_desc max77865_otg_desc = {
++	.name = "usb-otg-vbus",
++	.of_match = "usb-otg-vbus",
++	.regulators_node = "regulators",
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &max77865_otg_ops,
++	.fixed_uV = 5020000,
++	.n_voltages = 1,
++};
++
+ static int max77865_charger_probe(struct platform_device *pdev)
+ {
+ 	struct max77865 *max = dev_get_drvdata(pdev->dev.parent);
+@@ -631,6 +727,18 @@ static int max77865_charger_probe(struct platform_device *pdev)
+ 	if (IS_ERR(c->psy_bat))
+ 		return dev_err_probe(dev, PTR_ERR(c->psy_bat), "battery supply\n");
+ 
++	/* VBUS boost, as a regulator for the Type-C controller (DT optional) */
++	if (pdev->dev.parent->of_node) {
++		struct regulator_config rcfg = { };
++		struct regulator_dev *rdev;
++
++		rcfg.dev = pdev->dev.parent;	/* finds pmic/regulators/usb-otg-vbus */
++		rcfg.driver_data = c;
++		rdev = devm_regulator_register(dev, &max77865_otg_desc, &rcfg);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev), "OTG regulator\n");
++	}
++
+ 	ret = devm_delayed_work_autocancel(dev, &c->work, max77865_work);
+ 	if (ret)
+ 		return ret;

@@ -1,0 +1,13 @@
+# USB Ethernet adapters (dock / multiport hub): DHCP, preferred over Wi-Fi.
+# The USB gadget link to the PC is usb0 and has its own file (50-usb0.network).
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+RouteMetric=100
+
+[IPv6AcceptRA]
+RouteMetric=100

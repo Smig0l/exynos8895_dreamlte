@@ -1,0 +1,116 @@
+arm64: dts: exynos8895-dreamlte: USB-C dual role with the S2MM005
+
+Put USI12 in I2C1 mode and add the S2MM005 at 0x33 on hsi2c_30 (IRQ
+gpa1-7), with a usb-c-connector linked to dwc3 by a graph and VBUS from
+the new MAX77865 OTG regulator. dwc3 becomes dual role with a role switch,
+default peripheral (the NCM gadget link).
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 71 +++++++++++++++++++++-
+ 1 file changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 86a5634822372..129fb62190ebf 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -177,6 +177,52 @@ &hsi2c_32 {
+ 	pmic@66 {
+ 		compatible = "maxim,max77865";
+ 		reg = <0x66>;
++
++		regulators {
++			/* Charger boost: 5 V on VBUS for OTG devices */
++			usb_otg_vbus: usb-otg-vbus {
++				regulator-name = "usb-otg-vbus";
++				regulator-min-microvolt = <5020000>;
++				regulator-max-microvolt = <5020000>;
++			};
++		};
++	};
++};
++
++&hsi2c_30 {
++	clock-frequency = <400000>;
++
++	status = "okay";
++
++	/* USB Type-C / PD controller, runs its own PD firmware */
++	typec@33 {
++		compatible = "samsung,s2mm005";
++		reg = <0x33>;
++		interrupts-extended = <&gpa1 7 IRQ_TYPE_EDGE_FALLING>;
++		pinctrl-0 = <&usbpd_irq>;
++		pinctrl-names = "default";
++
++		connector {
++			compatible = "usb-c-connector";
++			label = "USB-C";
++			data-role = "dual";
++			power-role = "dual";
++			try-power-role = "sink";
++			vbus-supply = <&usb_otg_vbus>;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					typec_hs_ep: endpoint {
++						remote-endpoint = <&dwc3_role_ep>;
++					};
++				};
++			};
++		};
+ 	};
+ };
+ 
+@@ -223,8 +269,17 @@ &usbdrd_phy {
+ };
+ 
+ &usbdrd_dwc3 {
+-	dr_mode = "peripheral";
++	/* Role from the S2MM005; gadget (NCM) when nothing says otherwise */
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	maximum-speed = "high-speed";
++
++	port {
++		dwc3_role_ep: endpoint {
++			remote-endpoint = <&typec_hs_ep>;
++		};
++	};
+ };
+ 
+ &pcie0 {
+@@ -234,6 +289,13 @@ &pcie0 {
+ };
+ 
+ &pinctrl_alive {
++	usbpd_irq: usbpd-irq-pins {
++		samsung,pins = "gpa1-7";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++	};
++
+ 	key_power: key-power-pins {
+ 		samsung,pins = "gpa2-4";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+@@ -302,6 +364,13 @@ &usi9 {
+ 	status = "okay";
+ };
+ 
++&usi12 {
++	/* Second I2C channel: hsi2c_30 (S2MM005) */
++	samsung,mode = <USI_MODE_I2C1>;
++
++	status = "okay";
++};
++
+ &usi13 {
+ 	samsung,mode = <USI_MODE_I2C1>;
+ 

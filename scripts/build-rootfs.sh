@@ -32,6 +32,7 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="mkdir -p \"\$1/etc/systemd/logind.conf.d\" && cp $P/scripts/rootfs-files/10-s8-powerkey.conf \"\$1/etc/systemd/logind.conf.d/\"" \
 	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
 	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules \"\$1/etc/udev/rules.d/\"" \
+	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
 	trixie "$OUT" http://deb.debian.org/debian
 
 ls -la "$OUT"
