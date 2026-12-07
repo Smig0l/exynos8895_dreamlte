@@ -205,13 +205,76 @@ MHz.
   `patches/debug/0039` (+3 % FPS for +3.5 % voltage, above Samsung's cap).
   Look at it again once GPU throttling (G5) exists.
 
+### 0.2d Step G5: GPU throttling (`out/new-boot-gpu-thermal.img`, md5 a94991e5…)
+
+- Vendor (`exynos8895.dtsi` `tmuctrl_2: GPU@10084000`, zone `GPU`): the GPU
+  zone reads TMU SUB probe 0 (`sensors = <1>`, a bit mask), which is the probe
+  our `gpu-thermal` zone already uses. The vendor uses power_allocator with
+  an "active" trip at 78 °C (IPA control temperature), a **passive trip at
+  88 °C**, and a 115 °C hot trip. Its throttle levels (`gpu_cooling_table`,
+  `gpu_temp_throttling`) are 546 → 455 → 385 → 338 → 260 MHz, which are
+  exactly our OPPs.
+- Patch **0038** (`arm64: dts: exynos8895: throttle the GPU`): `gpu-alert`
+  passive trip at 88 °C (hysteresis 5 °C) with a cooling map to `&gpu` (the
+  Panfrost devfreq cooling device, which got `#cooling-cells` in 0037).
+  step_wise, as for the CPU zones; the 110 °C critical trip is kept. No
+  power_allocator: it would need `sustainable-power` and a calibrated GPU
+  power coefficient (vendor `gpu_power_coeff = 625` is in kbase units).
+- Built from 0001-0038 (normal build, not the debug one): **no 572 MHz
+  OPP**. The kernel only changes the DT. The image is on the SD as
+  `/mnt/sdlogs/new-boot-gpu-thermal.img`. Fallback: `new-boot-gpu-devfreq.img`.
+- Name clash: `patches/debug/0038-DEBUG-acpm-debugfs-pmic-read.patch` has the
+  same number. Both apply together (different hunks), and the debug one
+  sorts first.
+
+Test plan:
+
+```sh
+G=/sys/class/devfreq/13900000.gpu
+for z in /sys/class/thermal/thermal_zone*; do echo $z $(cat $z/type) $(cat $z/temp); done
+Z=$(grep -l '^gpu-thermal$' /sys/class/thermal/thermal_zone*/type | xargs dirname)
+grep . $Z/trip_point_*_type $Z/trip_point_*_temp      # passive 88000, critical 110000
+ls -l $Z | grep cdev; cat $Z/cdev0/type               # devfreq-13900000.gpu
+cat $G/max_freq                                       # 546000000
+# 1) emulation, with GPU load (step_wise only steps while the trend rises, so raise it in steps)
+glmark2-es2-drm --off-screen -b build:duration=60 >/dev/null & 
+sleep 3; for t in 89000 91000 93000 95000 97000; do echo $t > $Z/emul_temp; sleep 1; echo "$t: state $(cat $Z/cdev0/cur_state) max $(cat $G/max_freq) cur $(cat $G/cur_freq)"; done
+echo 0 > $Z/emul_temp; sleep 2; echo "off: state $(cat $Z/cdev0/cur_state) max $(cat $G/max_freq)"
+wait
+# 2) real heat: GPU + 4 big-core busy loops for a few minutes, log temp/state/freq every 2 s
+for c in 1 2 3 4; do taskset -c $c sh -c 'while :; do :; done' & done
+glmark2-es2-drm --off-screen -b build:duration=300 >/dev/null &
+for i in $(seq 150); do echo "$(cat $Z/temp) $(cat $Z/cdev0/cur_state) $(cat $G/cur_freq)"; sleep 2; done
+pkill -x glmark2-es2-drm; kill %1 %2 %3 %4
+```
+
+Expected: with emulation the cooling state rises 1 → 4 (max_freq 455 → 260
+MHz), then goes back to 0 / 546 MHz. Do not emulate ≥ 110000 (critical
+trip, the phone powers off). The real-heat run may never reach 88 °C while
+docked (60 s of GPU load only reached 47 °C).
+
+**Result (kernel #41, 2026-12-07): passed.**
+
+- `gpu-thermal` = thermal_zone6: trip 0 passive 88000, trip 1 critical
+  110000, step_wise, `cdev0` = `devfreq-13900000.gpu` (max_state 4) on trip
+  0. All 9 zones 40-43 °C at idle. max_freq 546 MHz.
+- Emulation under `glmark2 build`: 89 °C → state 1 / 455 MHz, 91 → 2 / 385,
+  93 → 3 / 338, 95 → 4 / 260 (it stays at 4 for 97 and 99). Falling: 92 → 3,
+  85 → 2, 82 (below 88 − 5 hysteresis) → 0 / 546 MHz. emul_temp 0 → 546 MHz.
+  The GPU's own frequency followed the cap each time. No faults, 476 FPS
+  average over the 40 s run.
+- Real heat (GPU + 4 big-core busy loops): the user stopped it after a few
+  minutes. Afterwards the GPU zone read 62 °C with no throttling (state 0), so
+  88 °C was not reached while docked. The per-step log was lost (output
+  buffering). No faults in dmesg.
+
 ### 0.3 Next steps
 
 | Step | What |
 |---|---|
 | G3b | OPP table 260-546 MHz on ACPM g3d (tests G3D DVFS through the APM), `simple_ondemand` devfreq; check the PLL_G3D readback (+0x140) per OPP; add a CMU readback for g3d to clk-acpm like the CPU one |
 | G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle |
-| G5 | GPU thermal zone (TMU probe 0? check the vendor zone) + devfreq cooling |
+| G5 | done: patch 0038, passed on hardware (§0.2d) |
 | G6 | Vulkan (Mesa main), G7 compositor with `WLR_RENDER_DRM_DEVICE` |
 
 ## 1. Where we are today (original study, see §0)
