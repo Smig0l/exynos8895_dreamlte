@@ -69,6 +69,10 @@ $C -e UNIX98_PTYS -e DEVMEM
 
 # Early display and logs (SYSFB_SIMPLEFB needs EFI/x86; simpledrm reads the DT node directly)
 $C -e DRM -e DRM_SIMPLEDRM -e FB -e FRAMEBUFFER_CONSOLE -e DRM_FBDEV_EMULATION
+# Terminus 16x32 console font: fbcon picks it by itself at 1440x2960 (90x92
+# characters; 8x16 gave 180x185). fbcon=font:VGA8x16 on the cmdline restores
+# 8x16. -k: scripts/config upper-cases symbol names otherwise.
+$C -e FONTS -e FONT_8x8 -e FONT_8x16 -k -e FONT_TER16x32
 $C -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG
 # Board pieces present in mainline's dreamlte dts
 $C -e PINCTRL_EXYNOS -e PINCTRL_EXYNOS_ARM64 -e EXYNOS_USI -e EXYNOS_CHIPID

@@ -26,7 +26,8 @@ top of clean upstream checkouts.
 | Debian on SD | ✅ boots (fallback) | SD partition 2; used when the UFS root is missing/broken, or with `s8.root=sd` |
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
-| Bluetooth, audio, modem, camera, GPU, sensors | ❌ not started | |
+| Bluetooth, audio, modem, camera, GPU | ❌ not started | |
+| Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
 | **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
 | **Notification LED** | ✅ works | MAX77865 RGB LED (patch 0018), `s8-ledd`: red = charging, green = full/limit, blinking red = low battery |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
@@ -80,8 +81,24 @@ The phone is mostly used **docked** (on external power), in **portrait only**
 4. **Later: on-screen keyboard / touch UI.** Touch already works at the evdev
    level. Plan: a minimal Wayland session (cage or sway with
    `WLR_RENDERER=pixman`, foot, wvkbd) with a black theme. For the text
-   console: `INPUT_MISC` + `INPUT_UINPUT` and `FONT_TER16x32` in
-   `config-dreamlte.sh`. Depends on goal 1 for burn-in protection.
+   console: `INPUT_MISC` + `INPUT_UINPUT` in `config-dreamlte.sh` (the
+   Terminus 16x32 console font is already in, 90x92 characters). Depends
+   on goal 1 for burn-in protection.
+5. **Later: sensor hub (accelerometer → automatic screen rotation).** The
+   accelerometer, gyro, compass, light and proximity sensors are not
+   reachable from the AP: they hang off the BCM4774 GPS chip, which is also
+   the sensor hub, on SPI (vendor DT node `ssp,BCM4773`). In the vendor
+   kernel `drivers/sensorhub/brcm/bbdpl/` (BBD) is only a pipe: Android's
+   closed `lhd` daemon downloads the chip firmware (embedded in the vendor
+   source as `bbd_patch_file_dream*.h`) and runs the link, and `ssp_*`
+   decodes the sensor packets. Needed: an 8895 SPI controller + the chip's
+   power/wake GPIOs under mainline, a port of `bcm_gps_spi.c` and the SSP
+   protocol, and a replacement for `lhd` (its firmware download protocol)
+   or the Android binary in an Android runtime. Rotation itself is then
+   small: `FRAMEBUFFER_CONSOLE_ROTATION` + `/sys/class/graphics/fbcon/rotate_all`
+   (re-applied after VT switches: new VTs start unrotated), or the output
+   transform in a Wayland session. No button toggle: rotation should follow
+   the sensor only.
 
 ## How it boots
 
