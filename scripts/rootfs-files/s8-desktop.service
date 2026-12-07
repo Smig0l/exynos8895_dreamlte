@@ -5,14 +5,25 @@ Wants=seatd.service
 Conflicts=getty@tty1.service
 
 [Service]
+# A real logind session (pam_systemd): logind creates /run/user/0 and the
+# session D-Bus for it and keeps them while the desktop runs. Without one,
+# every root ssh login mounts a fresh /run/user/0 over sway's sockets.
+User=root
+PAMName=login
+UtmpIdentifier=tty1
+UtmpMode=user
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user
 ExecStart=/usr/local/bin/s8-desktop
 TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
 StandardInput=tty-fail
 StandardOutput=journal
 StandardError=journal
 Restart=no
-# Bring the text console back when the desktop exits.
-ExecStopPost=/bin/systemctl --no-block start getty@tty1.service
+# Bring the text console back when the desktop exits, but not on a restart:
+# a getty start now would conflict with (and cancel) the queued start.
+ExecStopPost=/usr/bin/systemd-run --quiet --on-active=2 /bin/sh -c "systemctl is-active -q s8-desktop || systemctl start getty@tty1"
 
 [Install]
 WantedBy=multi-user.target

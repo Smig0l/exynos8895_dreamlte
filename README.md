@@ -738,9 +738,20 @@ systemctl enable s8-desktop      # start it at every boot
 The bar at the top has two buttons: **term** opens a terminal (foot), **kbd**
 shows or hides the on-screen keyboard (wvkbd). A USB keyboard and mouse work
 through a hub. Super+Enter opens a terminal, Super+Shift+q closes a window,
-Super+Shift+e exits. The config is `/etc/s8/sway.conf`. The session runs as
-root through seatd. Screenshot over ssh:
-`XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-1 grim /root/shot.png`.
+Super+Shift+e exits. The config is `/etc/s8/sway.conf`.
+
+The unit runs sway as root in a logind session on tty1 (`PAMName=login`), so
+`/run/user/0` and the session D-Bus belong to the desktop and ssh logins share
+them; seatd hands sway the DRM and input devices. Start apps from ssh:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/0 SWAYSOCK=$(ls /run/user/0/sway-ipc.*.sock)
+swaymsg exec firefox-esr                      # renders on the GPU
+WAYLAND_DISPLAY=wayland-1 grim /root/shot.png  # screenshot
+```
+
+Only Wayland apps work (no Xwayland installed). Firefox ESR is tested
+(`apt install firefox-esr`, not in the rootfs build).
 
 ## Known issues and limits
 

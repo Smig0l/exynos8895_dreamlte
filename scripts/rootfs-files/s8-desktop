@@ -13,8 +13,11 @@
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
 
-# seatd gives sway the DRM and input devices (there is no logind session
-# when sway is started over ssh or by systemd).
+# Session D-Bus from logind's user manager, when there is one.
+[ -S "$XDG_RUNTIME_DIR/bus" ] && export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+
+# seatd gives sway the DRM and input devices. It works the same whether
+# sway runs in a logind session (s8-desktop.service) or from a shell.
 export LIBSEAT_BACKEND=seatd
 
 if [ "${S8_RENDERER:-gles2}" = gles2 ] && [ -c /dev/dri/renderD128 ]; then
