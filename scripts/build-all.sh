@@ -34,6 +34,18 @@ mkdir -p $P/out
 apply_dir $P/linux $P/patches
 apply_dir $P/uniLoader $P/patches/uniloader
 
+# ACPM DVFS plugin, built into the kernel (CONFIG_EXTRA_FIRMWARE): the APM
+# firmware only scales CPU clocks once Linux loads it (HANDOFF-CPU.md §0.3).
+# It ships in Samsung's kernel source as Intel hex.
+FW=$P/out/firmware/exynos8895_acpm_dvfs.fw
+IHEX=$P/vendor-kernel/firmware/exynos8895_acpm_dvfs.fw.ihex
+if [ ! -f $FW ]; then
+	[ -f $IHEX ] || { echo "$IHEX missing: run scripts/fetch-sources.sh --with-vendor"; exit 1; }
+	mkdir -p $P/out/firmware
+	${CROSS_COMPILE}objcopy -I ihex -O binary $IHEX $FW
+fi
+echo "6b9c7bb8f0eff924d71a151d1562ea31  $FW" | md5sum -c - >/dev/null || { echo "$FW: unexpected checksum"; rm -f $FW; exit 1; }
+
 cd $P/linux
 [ -f out/.config ] || sh $P/scripts/config-dreamlte.sh
 make O=out -j$J Image dtbs

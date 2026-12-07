@@ -14,7 +14,11 @@ top of clean upstream checkouts.
 | Area | Status | Notes |
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
-| CPUs / RAM | ✅ works | 8 cores, 4 GB |
+| CPUs / RAM | ✅ works | 8 cores (4× A53 = logical cpu0,5,6,7; 4× Mongoose M2 = cpu1-4), 4 GB |
+| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.8. With thermal (patch 0033) the full range is on: little 455–1690 MHz, big 741–2314 MHz |
+| CPU idle | ✅ on (short test) | PSCI core power down (0x10000) for both clusters, MCT broadcast timer (patch 0034). The firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). All 8 CPUs idled 140 s without problems; earlier versions froze intermittently. **Still needs a long test run** (hours, overnight idle); if it freezes, drop the cmdline option and idle starts disabled | Cluster power down not done. HANDOFF-CPU.md §0.9 |
+| Thermal (TMU) | ✅ works | New multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise CPU throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §0.9 |
+| Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
 | Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no GPU/DRM driver) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761 |
@@ -26,13 +30,15 @@ top of clean upstream checkouts.
 | Debian on SD | ✅ boots (fallback) | SD partition 2; used when the UFS root is missing/broken, or with `s8.root=sd` |
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
-| Bluetooth, audio, modem, camera, GPU | ❌ not started | |
+| Bluetooth, audio, modem, camera | ❌ not started | |
+| GPU (Mali-G71 MP20) | ❌ not started, studied | Panfrost knows G71; needs DT node, G3D power domain, ACPM clock, fused-core mask. Mesa: GLES 3.1 / GL 3.1, Vulkan experimental. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
+| Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; register map follows mainline s5p-mfc v8/v10, firmware `mfc_fw.bin` from stock |
 | Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
 | **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
 | **Notification LED** | ✅ works | MAX77865 RGB LED (patch 0018), `s8-ledd`: red = charging, green = full/limit, blinking red = low battery |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
-| Suspend / runtime PM | ❌ none | |
+| Suspend / runtime PM | ❌ none | s2idle possible once cpuidle is in; suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §7) |
 
 Detailed engineering notes per subsystem are in the handoff files:
 
@@ -45,6 +51,8 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
+| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results |
+| [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Study (not implemented): Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
 
 ## Next goals
 
@@ -105,13 +113,31 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    (re-applied after VT switches: new VTs start unrotated), or the output
    transform in a Wayland session. No button toggle: rotation should follow
    the sensor only.
-6. **Later: GPU (Mali-G71 MP20) and CPU/GPU frequency scaling.** Mainline
-   panfrost knows the G71; missing are the G3D power domain, its PMIC rail
-   and clock (set through Samsung's ACPM firmware), devfreq and thermal
-   protection. Mesa's panfrost would give OpenGL ES / GL; Vulkan (PanVK) is
-   unlikely on this first-generation Bifrost GPU. CPU frequency scaling and
-   thermal (`CPU_FREQ`, `THERMAL`) are also still off. Research is in
-   progress.
+6. **CPU power management: frequency, idle, thermal, scheduling.** Studied
+   2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). **CPU frequency
+   scaling is done** (patches 0027–0030, §0.8). EAS numbers, the TMU driver
+   with thermal zones (which removes the 1703/1456 MHz cap) work on the
+   phone (patches 0031–0033); core idle (0034–0035) is on and passed a
+   short test; it still needs a long test run (§0.9). Still
+   open: cluster power down, MIF devfreq, s2idle. All DVFS
+   domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
+   running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
+   "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
+   `exynos850-mbox` and `clk-acpm` match the 8895 except for the SRAM
+   initdata offset (0x2850), so the plan is ACPM 8895 variant → clk-acpm
+   table → OPP tables + cpufreq-dt + schedutil. Little 455–1690 MHz, big
+   741–2314 MHz; the OPP voltages come from the APM's fvmap in SRAM.
+   Note the vendor names are swapped: "CPUCL0" = big M2.
+7. **GPU and hardware video.** Studied 2026-12-07, see
+   [HANDOFF-GPU.md](docs/HANDOFF-GPU.md). Mali-G71 MP20 at 0x13900000
+   (SPI 60/61/59) with Panfrost + Mesa (GLES 3.1, GL 3.1, PanVK only with
+   `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`). Needs the ACPM work of goal 6
+   for its clock, the `pd_g3d` power domain (+ CMU_G3D steps), and a quirk
+   for the fused-off shader cores (vendor reads a fuse at 0x1000A024).
+   Mesa's kmsro does not pair with simpledrm, so on-screen 3D needs either
+   a GPU-render + copy compositor or the DECON driver of goal 1.
+   MFC v11 (0x13CE0000): new s5p-mfc variant based on v10, plus CMU_MFC
+   gates, `pd_mfc`, SysMMU and the stock `mfc_fw.bin`.
 
 ## How it boots
 
@@ -152,7 +178,8 @@ linux/          torvalds/linux @ d14d00a5fea1 (7.4-rc5+): clean upstream, never 
 uniLoader/      ivoszbg/uniLoader @ 667b7696e7fb: clean upstream
 busybox/        mirror/busybox @ 1a64f6a20aaf (1.36.1, static arm64 build)
 vendor-kernel/  8890q/android_kernel_samsung_universal8895 @ 75a068570871 (lineage-20.0),
-                Samsung 4.4 kernel, used only as a register/sequence reference
+                Samsung 4.4 kernel: register/sequence reference, and the
+                source of the ACPM DVFS plugin that build-all.sh builds in
                 (the four above are fetched by scripts/fetch-sources.sh)
 repack/         stock boot.img (from the official firmware or a TWRP backup),
                 stockfw/ (downloaded firmware), ufs-backup-*/; never commit
@@ -189,6 +216,15 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0021-power-supply-max77865-add-otg-vbus-regulator.patch` | Charger boost as the `usb-otg-vbus` regulator (5 V for OTG devices) |
 | `0022-usb-typec-add-s2mm005.patch` | S2MM005 Type-C/PD driver: USB role switch, VBUS, typec port; power negotiation start |
 | `0023-arm64-dts-exynos8895-dreamlte-usb-c-dual-role.patch` | USI12 I2C1 + `hsi2c_30` + `typec@33` with a `usb-c-connector`, dwc3 dual role, OTG regulator |
+| `0027-mailbox-exynos-add-exynos8895.patch` | AP→APM mailbox (`samsung,exynos8895-mbox`): Exynos850 layout, optional pclk |
+| `0028-firmware-samsung-acpm-add-exynos8895.patch` | ACPM IPC for the 8895 (initdata 0x2850) + loader for the DVFS plugin (`exynos8895_acpm_dvfs.fw`, built in) |
+| `0029-clk-samsung-acpm-add-exynos8895.patch` | ACPM DVFS clocks; CPU rates read back from the cluster PLLs (firmware FREQ_GET returns 0) |
+| `0030-arm64-dts-exynos8895-add-acpm-and-cpu-opp-tables.patch` | Mailbox, APM SRAM, ACPM node, CPU clocks + OPP tables (top levels turbo-mode) |
+| `0031-thermal-samsung-add-exynos8895-tmu.patch` | Multi-probe TMU driver (+ binding): one thermal sensor per probe, two-point trim, read-only, polled zones |
+| `0032-arm64-dts-exynos8895-add-cpu-capacity-and-energy-model.patch` | `capacity-dmips-mhz` (1024 / 601) and `dynamic-power-coefficient` (131 / 24) for EAS |
+| `0033-arm64-dts-exynos8895-add-tmu-and-thermal-zones.patch` | Both TMUs, 9 thermal zones with cpufreq cooling and critical trips; drops turbo-mode (full clock range) |
+| `0034-arm64-dts-exynos8895-add-cpu-idle-states.patch` | PSCI core power-down idle states (vendor latencies), `local-timer-stop` |
+| `0035-soc-samsung-add-exynos8895-cpu-power-down-handshake.patch` | CPU PM notifier: clears the PMU core configuration (and the big-core droop detector) around PSCI core power down, as the vendor does; without it idle hangs the boot |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -336,7 +372,7 @@ above:
 
 ```sh
 git clone <this repo> s8 && cd s8
-sh scripts/fetch-sources.sh                 # linux, uniLoader, busybox at pinned commits
+sh scripts/fetch-sources.sh --with-vendor   # linux, uniLoader, busybox, vendor kernel (ACPM DVFS plugin)
 mkdir -p out && sh scripts/build-all.sh 2>&1 | tee out/build.log
 sh scripts/fetch-stock-fw.sh                   # official firmware → repack/boot.img, Wi-Fi blobs
 sh scripts/repack.sh repack/boot.img           # → out/new-boot.img
@@ -351,7 +387,7 @@ Details: firmware (step 5), install routes (step 6), SD card (step 8).
 ## Getting the sources
 
 ```sh
-sh scripts/fetch-sources.sh                 # add --with-vendor for the Samsung reference kernel
+sh scripts/fetch-sources.sh --with-vendor   # the vendor kernel is needed: build-all.sh takes the ACPM DVFS plugin from it
 ```
 
 The commits are pinned in the script; it fetches each one with `--depth 1`.

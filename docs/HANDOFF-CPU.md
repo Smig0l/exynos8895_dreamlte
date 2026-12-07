@@ -1,0 +1,983 @@
+# Handoff: Galaxy S8 (dreamlte) mainline — CPU clocks, DVFS, idle, thermal, scheduling, PM
+
+Study file (2026-12-07), now also the work log: DVFS is done (§0.8), EAS,
+thermal and idle are built and wait for a test (§0.9). It first recorded what
+the current kernel does for the CPUs, what the vendor kernel does, what
+mainline (7.4-rc5, `linux/` @ d14d00a5fea1) already has that can be reused,
+and the work list to get there. It was first written from the sources only. The §8 runtime checks
+were then run on the phone (2026-12-07), and **§0 records the results. Where §0
+and the later sections disagree, §0 is right.**
+
+References used: `vendor-kernel/` (Samsung 4.4, lineage-20.0, fetched with
+`scripts/fetch-sources.sh --with-vendor`) and `linux/`.
+
+## 0. Runtime findings on the phone (2026-12-07)
+
+The phone was on kernel #29 (patches 0001-0026), with `clk_ignore_unused
+pd_ignore_unused`, over ssh. All of this was done with `busybox devmem`;
+no kernel change was needed. `dd`/`read()` on `/dev/mem` fail with EFAULT
+for MMIO, so SRAM was dumped word by word with `devmem` (45 KB in about 30 s).
+
+### 0.1 Boot clocks (§8 check 1)
+
+| PLL_CON0 | Raw | M/P/S | Rate | fvmap `init_lv` |
+|---|---|---|---|---|
+| 0x16800120 big (M2) | 0xA1EC0312 | 492/3/2 | **1066 MHz** | lv 14 = 1066000 ✅ |
+| 0x16900120 little (A53) | 0xA0F30311 | 243/3/1 | **1053 MHz** | lv 6 = 1053000 ✅ |
+
+Both PLLs are enabled and locked (bits 31 and 29). S-Boot leaves the CPUs at
+these mid levels, so without DVFS the big cluster runs at 46 % of 2314 MHz.
+
+### 0.2 ACPM framework (§8 check 2)
+
+`initdata` @ SRAM+0x2850 (`struct acpm_framework`): plugins 0x22F8,
+num_plugins 6, ipc_channels 0x2058, num_ipc_channels 9, **ipc_ap_max 7**
+(= mainline `num_chans` at +0x18 ✅), ipc_max 10, irq_max 0x17,
+log_buf 0x2CD8.., ipc_base 0x28D0, total_size 0x8450, fw_size 0x2850.
+
+Channels (72-byte `struct ipc_channel`, verified layout = mainline
+`acpm_chan_shmem`):
+
+| ch | type | qlen×mlen | ap_poll | Vendor user |
+|---|---|---|---|---|
+| 0 | 1 queue | 7×16 | 1 | `clock` node → cal-if → **all DVFS set_rate** |
+| 1 | 1 queue | 3×16 | 1 | devfreq (MIF/INT…) |
+| 2 | 1 queue | 3×16 | 1 | S2MPS17 PMIC over SPEEDY (= mainline `exynos-acpm-pmic`) |
+| 3 | 2 buffer | 1×16 | 0 | ? |
+| 4 | 1 queue | 3×16 | 1 | `acpm` core: plugin attach/detach |
+| 5 | 2 buffer | 1×16 | 0 | `acpm_dvfs`: MIF notification **from** the APM (callback only) |
+| 6 | 2 buffer | 1×16 | 0 | ? |
+
+The 5 the old §2/§3 named was wrong. Requests go on **channel 0**, a polled
+queue, so mainline's "polling only" transport is enough. The type-2 channels
+with qlen 1 cannot carry AP→APM requests anyway: `(front+1) % 1 == rear`
+always reads as full. All queues were at 0/0 after boot, so S-Boot never used
+the IPC.
+
+Mailbox 0x16440000 (the `exynos850-mbox` layout is right): doorbell
+`INTGR0 = (1 << ch) << 16`, and the APM answer sets `INTSR1` bit ch. The
+mailbox clock was on (with `clk_ignore_unused`).
+
+### 0.3 The DVFS plugin is NOT resident: Linux must load it
+
+The plugin table (`struct plugin`, 44 bytes: id, base_addr, acpm_ops,
+plugin_ops, extern_func_mask, timer{period,multiplier}, is_attached(u8,
+padded), size, stay_attached(u8, padded), fw_name):
+
+| id | base | attached | stay | size | fw_name |
+|---|---|---|---|---|---|
+| 0, 1, 4, 5 | resident | 1 | 1 | — | — |
+| 2 | 0x3801 | **1** | **0** | 0x5C00 | — (boot-time plugin in the shared slot) |
+| 3 | 0x3801 | **0** | **1** | 0x5C00 | SRAM+0x1ED9 = `"exynos8895_acpm_dvfs.fw"` |
+
+The vendor `plugins_init()` does this (`acpm.c`, `fs_initcall_sync`), in
+table order:
+
+1. Plugin 2 (attached, stay 0) → **detach** on ch 4.
+2. Plugin 3 (not attached, stay 1) → `request_firmware(fw_name)`, copy it
+   to SRAM + (base_addr & ~1) = **0x3800**, then **attach** on ch 4.
+
+The firmware is **not** on the stock SYSTEM/vendor partition. It ships in
+the kernel source: `vendor-kernel/firmware/exynos8895_acpm_dvfs.fw.ihex`
+(`objcopy -I ihex -O binary` → 23552 bytes = exactly 0x5C00, md5
+6b9c7bb8f0eff924d71a151d1562ea31). Lineage builds it into the kernel.
+
+Plugin attach/detach message on ch 4, with a response:
+`cmd[0] = (1<<25 attach | 1<<24 detach) | id << 26 | seq << 16`, cmd[1..3] = 0.
+The reply echoes the bits: detach 2 → `0x09010000`, attach 3 → `0x0E020000`.
+
+### 0.4 DVFS by hand: it works ✅
+
+After detach 2, copying the plugin to 0x16503800 and attach 3, these were
+sent on ch 0 (`cmd = {id | seq<<16, kHz, 0 FREQ_REQ, 0}`):
+
+| Request | Reply cmd[1] | PLL after |
+|---|---|---|
+| little (id 3) 1248000 | 0x130B00 = 1248000 | 0xA0900310 → 1248 MHz ✅ |
+| big (id 2) 1469000 | 0x166A48 = 1469000 | 0xA1530311 → 1469 MHz ✅ |
+| back to 1053000 / 1066000 | echoed | boot values ✅ |
+
+- The APM answers within the 100 ms the script waited; no hang, the system
+  stayed fine.
+- **FREQ_GET (cmd[2] = 1) returns 0**, before and after the attach. The
+  vendor never uses it: `cal_dfs_get_rate()` reads the CMU (`vclk_recalc_rate`).
+  So mainline `clk-acpm` needs an 8895 `get_rate` that does not use FREQ_GET.
+  Either decode PLL_CON0 of 0x16800000/0x16900000 (needs those regs; simple,
+  and it is the truth), or cache the last set rate and seed it from the
+  PLL at probe.
+- Before the attach, FREQ_GET also replied (rate 0): the framework itself
+  answers on ch 0 even with no DVFS plugin.
+
+### 0.5 fvmap: the per-chip voltages are already in SRAM
+
+S-Boot (or boot plugin 2) has already written the fvmap at **SRAM + 0x9400**
+(= 0x3800 + 0x5C00, where the vendor's `fvmap_init()` looks).
+`struct fvmap_header` is 24 bytes per domain, and `o_ratevolt` points to
+{kHz, µV} pairs. Values of **this** phone:
+
+| Domain (id) | levels kHz:µV (init level in bold) |
+|---|---|
+| big cpucl0 (2) | 2808000:1225000 2704000:1181250 2652000:1150000 2574000:1106250 2496000:1056250 2314000:981250 2158000:925000 2002000:881250 1937000:862500 1807000:825000 1703000:793750 1469000:743750 1261000:712500 1170000:693750 **1066000:675000** 962000:662500 858000:650000 741000:631250 |
+| little cpucl1 (3) | 2002000:1137500 1898000:1137500 1794000:1137500 1690000:1062500 1456000:937500 1248000:831250 **1053000:775000** 949000:743750 832000:712500 715000:675000 598000:643750 455000:618750 |
+| mif (0) | 2093000:0 2002000:0 **1794000:750000** 1540000:700000 1352000:668750 1014000:625000 845000:593750 676000:581250 546000:575000 421000:575000 286000:575000 208000:575000 |
+| int (1) | 667000:762500 533000:743750 **400000:631250** 333000:612500 267000:587500 178000:575000 107000:575000 |
+| g3d (4) | 839000:625000 764000:625000 683000:625000 572000:737500 546000:712500 455000:706250 385000:706250 338000:706250 **260000:706250** |
+| intcam (5) | 690000:806250 680000:681250 670000:631250 **640000:575000** |
+| cam (6) | 690000:781250 680000:781250 670000:743750 660000:681250 650000:681250 640000:575000 **630000:575000** |
+| disp (7) | 630000:737500 **533000:700000** 356000:625000 214000:581250 134000:575000 |
+| g3dm (8) | same rates as g3d, 718750-731250 µV, init 260000 |
+| cp (9) | 1500000:837500 **1066000:725000** 800000:725000 |
+
+The OPP voltages for the energy model come from here, so the ECT dump
+(§8 check 3) is **no longer needed** for the CPUs. Notes: the little
+1794-2002 MHz levels all sit at 1137.5 mV (not usable, and the vendor caps
+at 1690 MHz); g3d 683-839 MHz at 625 mV looks unfilled (GPU work, later);
+MIF 2093/2002 show 0 µV (not used).
+
+### 0.6 PSCI, timer, TMU (§8 checks 4-6)
+
+- **PSCI v0.1** ("Using PSCI v0.1 Function IDs from DT"): cpu_suspend
+  0xC4000001, cpu_off 0x84000002, cpu_on 0xC4000003 (the same as the vendor DT).
+  So there is no OSI, no SYSTEM_SUSPEND and no AFFINITY_INFO. The idle
+  `arm,psci-suspend-param` uses the original power_state format (0x00010000
+  = core power down).
+- **Hotplug: cpu_off works, cpu_on afterwards fails** (cpu7 and cpu3 tried:
+  `failed to come online`). The vendor uses plain PSCI too, so the cause is
+  not known yet (it might be EL3 state or the PMU CPU sequencer). **Risk for
+  idle C2**: core power down through cpu_suspend might also not come back.
+  Test idle carefully: first one state on one CPU type, with a reboot ready.
+- Broadcast clockevent: **`mct-comp` is the broadcast device** ✅ (needed for C2).
+- TMU 0x10080000: TRIMINFO 0x0082970B; CONTROL 0x00000403 (core enabled,
+  set up by S-Boot; also 0x10084020 = 0x403); CONTROL1 0x00050000
+  (probe count field = 5); STATUS 0x0003F0B0; AVG_CON 0x00010000;
+  CURRENT_TEMP 0x40=0x00022310 0x44=0x0446210F 0x48=0x00000110;
+  0x10084040 = 0x0002391B. Raw codes are about 0x10F-0x123 (≈ 271-291), so
+  trimming is needed to turn them into °C (TMU work, §5).
+
+### 0.7 What this changes in the plan (§3, §9)
+
+1. **ACPM patch (b)** needs more than an initdata offset: an 8895 hook that
+   detaches stay-0 plugins and loads and attaches the stay-1 plugin from
+   `request_firmware(<fw_name read from SRAM>)` over ch 4, before the clock
+   device is registered. The firmware must be **built in**
+   (`CONFIG_EXTRA_FIRMWARE="exynos8895_acpm_dvfs.fw"`, made from the
+   vendor ihex by the build script), because ACPM probes before the rootfs.
+2. **clk-acpm (c)**: an 8895 table with `mbox_chan_id = 0`; FREQ_GET does not
+   work → read back from the PLL registers or cache the last set rate.
+3. **Mailbox (a)**: no CMU_APM driver → the pclk must be optional for the 8895.
+4. **DT (e)**: OPP voltages from §0.5.
+5. Mainline `set_rate` puts `ktime_ms` in cmd[3] (the vendor sends 0). It was
+   not tested with a timestamp, so test it once in the kernel.
+
+### 0.8 Status: CPU DVFS works on hardware (2026-12-07)
+
+Patches 0027-0030 and the config are written and build cleanly. The image
+is `out/new-boot-cpufreq.img` (flashed and tested), also copied to the SD card as
+`/mnt/sdlogs/new-boot-cpufreq.img` (md5 120593d6d55ba4d2679f7694a9900fb9),
+ready to flash from TWRP.
+
+| Patch | What |
+|---|---|
+| 0027 mailbox | `samsung,exynos8895-mbox`: Exynos850 register layout, `pclk` optional (no CMU_APM driver) |
+| 0028 ACPM | `samsung,exynos8895-acpm-ipc` (initdata 0x2850, clk device `exynos8895-acpm-clk`). Plugin loader: request every "not attached, stay" plugin's file first (name read from SRAM), then detach the "attached, not stay" plugins on ch 4, copy into the slot, attach. A missing file leaves boot plugin 2 attached. A static flag stops a re-probe from reloading. Logs `plugin N detached/attached (reply 0x…)` |
+| 0029 clk-acpm | 10 domains on ch 0 + `dt-bindings/clock/samsung,exynos8895-acpm.h`. `recalc_rate` for CPUCL0/1 reads the CMU (PLL_CON0 M/P/S × 26 MHz, MUX_CLK_CPUCLx_PLL at 0x1000 must be 0 = PLL, DIV_CLK_CPUCLx_CPU at 0x180c/0x1814); other domains and the switch-mux case return the last rate set. `CLK_GET_RATE_NOCACHE` |
+| 0030 DT | mailbox@16440000 (SPI 39), sram@16500000 (0xb400), `firmware/power-management`, `clocks` + `operating-points-v2` on all CPUs, OPP tables with the §0.5 voltages, `clock-latency-ns` 500000 (as gs101; not measured) |
+
+Config: `MAILBOX EXYNOS_MBOX EXYNOS_ACPM_PROTOCOL EXYNOS_ACPM_CLK
+CPU_FREQ CPU_FREQ_STAT CPUFREQ_DT` + governors (schedutil default),
+`PM_OPP ENERGY_MODEL`, `EXTRA_FIRMWARE="exynos8895_acpm_dvfs.fw"` from
+`out/firmware/`. `build-all.sh` makes that file from the vendor ihex
+(md5-checked) and needs `fetch-sources.sh --with-vendor`. **After a config
+script change, move `linux/out/.config` aside** (build-all only runs the
+config script when it is missing).
+
+**Safety cap until thermal exists:** big 1807-2314 MHz and little 1690 MHz
+are `turbo-mode` OPPs, so they are not used unless
+`echo 1 > /sys/devices/system/cpu/cpufreq/boost`. Without boost the
+maximum is big 1703 MHz and little 1456 MHz.
+
+Not done yet: cmd[3] still carries mainline's ms timestamp (the vendor
+sends 0; to check in the first test); no `capacity-dmips-mhz` or
+`dynamic-power-coefficient` (EAS stays off); no idle states; no TMU.
+
+#### Test plan for new-boot-cpufreq.img
+
+1. `dmesg | grep -i "acpm\|plugin\|cpufreq\|mbox"`: expect `plugin 3: loading
+   exynos8895_acpm_dvfs.fw (23552 bytes at 0x3800)`, `plugin 2 detached
+   (reply 0x09…)`, `plugin 3 attached (reply 0x0E…)`, no timeouts.
+2. `cat /sys/kernel/debug/clk/cpucl{0,1}/clk_rate` and
+   `/sys/devices/system/cpu/cpufreq/policy{0,4}/{scaling_cur_freq,scaling_available_frequencies,scaling_governor}`.
+   Expect policy0 = little 455000…1456000, policy4 = big 741000…1703000, schedutil.
+3. Userspace governor on policy4, set 741000, 1469000, 1703000 and check
+   each with `busybox devmem 0x16800120 32` (and 0x16900120 for policy0).
+   If this works, the timestamp in cmd[3] is harmless.
+4. Under load (`taskset -c 4 sh -c 'while :; do :; done'`), schedutil
+   should go to 1703000 on policy4, then back down when idle.
+   `cat .../stats/time_in_state`.
+5. Boost: `echo 1 > /sys/devices/system/cpu/cpufreq/boost`, check that
+   2314000 appears and works (short test only; no thermal yet), then set it back to 0.
+6. If ACPM fails: the CPUs stay at the S-Boot clocks (1066/1053 MHz) and
+   the system should still boot. Send the dmesg.
+
+#### Test results (2026-12-07, kernel #30): all passed ✅
+
+1. Boot log: `plugin 3: loading exynos8895_acpm_dvfs.fw (23552 bytes at
+   0x3800)`, `plugin 2 detached (reply 0x09010000)`, `plugin 3 attached
+   (reply 0x0e020000)`, the same replies as the manual test. No timeouts. All 8 CPUs online.
+2. Two policies, schedutil, `cpuinfo_transition_latency` 500000. Boost
+   levels are listed in `scaling_boost_frequencies`; boost is 0 at boot.
+3. Userspace governor: little 455/832/1248/1456 MHz and big
+   741/1066/1469/1703 MHz all match exactly in `scaling_cur_freq`,
+   `cpuinfo_cur_freq`, debugfs `clk_rate` and the decoded PLL_CON0. So the
+   ms timestamp in cmd[3] is harmless.
+4. schedutil: idle little 455-949 / big 741-1170 MHz; one busy loop per
+   cluster → little 1456, big 1703 within 1 s, back down after. A shell
+   loop on a big core: 4.52 s at 741 MHz, 1.97 s at 1703 MHz (×2.29, clock
+   ratio ×2.30), 1.41 s at 2314 MHz. The CPU really runs at those clocks.
+5. Boost on: little 1690 and big 2314 MHz match the PLL. **Turning boost
+   off leaves `scaling_max_freq`/`cpuinfo_max_freq` showing the boost
+   values**, but the governor still stops at 1703 MHz (cpufreq skips the
+   boost entries). It's only the sysfs value; write the old max back
+   (`1456000` policy0, `1703000` policy1) or reboot.
+
+**CPU numbering (correction):** Linux's logical numbers are not the DT
+labels. The boot CPU (A53, MPIDR 0x100) is cpu0. The rest follow DT order,
+which lists the M2 cores first. So **policy0 = little = cpu0,5,6,7**
+(`CPU part 0xd03`) and **policy1 = big = cpu1-4** (`CPU part 0x001`). The
+DT labels `cpu0`…`cpu7` and "cpu4-7" in this document mean DT nodes, not
+logical CPUs. Use cpu1 (not cpu4) for big-core `taskset` tests.
+
+Next: EAS, TMU + thermal zones, idle states: done in §0.9 (to test).
+Then MIF devfreq.
+
+### 0.9 EAS, thermal and idle: patches 0031-0035 (2026-12-07; EAS + thermal ✅, idle on, short test only: long run TODO)
+
+#### EAS numbers (patch 0032), measured on the phone
+
+`capacity-dmips-mhz`: a static CoreMark (eembc/coremark, cross-built with
+`-O2 -static`, copied to `/tmp` on the phone) pinned to cpu5 (A53) and cpu2
+(M2), userspace governor, both clusters at fixed clocks:
+
+| Clocks | A53 it/s | per MHz | M2 it/s | per MHz |
+|---|---|---|---|---|
+| 1053 / 1066 MHz | 3488 | 3.31 | 5989 | 5.62 |
+| 1456 / 1703 MHz | 4820 | 3.31 | 9653 | 5.67 |
+
+The A53 is 0.587 of an M2 per MHz, so **M2 = 1024, A53 = 601**. Cross-checks
+at the same clocks: a shell loop gives 0.54 and gzip -6 gives 0.71 (gzip is
+partly memory-bound, which narrows the gap). Resulting capacities: big 1024
+at 2314 MHz, little 601 × 1690/2314 ≈ 439.
+
+`dynamic-power-coefficient`: P = I × V from the vendor DT `current` lists
+(µA per core per OPP, §2) and the fvmap voltages (§0.5), then a
+least-squares fit of P = C × f × V² (relative error): **A53 24, M2 131**
+µW/MHz/V². The per-OPP C goes from 21.5 to 33.5 (A53) and 122 to 157 (M2),
+because the vendor currents rise faster at the top than this chip's voltages.
+Check: at about equal capacity (A53 1456 MHz vs M2 858 MHz, both ≈ 380), the
+A53 uses 38 mW and the M2 45 mW, so EAS should prefer the little cores for
+small tasks.
+
+#### TMU (patch 0031): what S-Boot leaves and how the driver reads it
+
+Register dump at runtime (kernel #30):
+
+| | TMU_TOP 0x10080000 | TMU_SUB 0x10084000 |
+|---|---|---|
+| CONTROL1 NUM_PROBE | 5 → **6 probes** | 6 → **7 probes** |
+| TRIMINFO0 | 0x0082970B | 0x0082A516 |
+| bit 23 (calib type) | 1 = two-point | 1 = two-point |
+| error1 (25 °C) / error2 (85 °C) | 267-270 / 331 | 278-279 / 338-339 |
+| CONTROL | 0x403 (core on, slope 4, vref 0, trip mode 0, THERM_TRIP_EN 0) | 0x403 |
+| AVG_CON | 0x00010000 (TRIMINFO2 avg_sel = 1) | 0x00010016 (avg 4 + DEM) |
+| Threshold regs 0x50-0x6c | set by S-Boot (0x14F-0x177) | same |
+| INTEN | 0 | 0 |
+
+The vref and slope that S-Boot sets match the vendor `exynos8895_tmu_control()`
+values computed from the fuses. Only the noise-cancel trip mode, the interrupts
+and the hardware trip are off. So **the driver only reads**: it turns the core
+on (vref/slope from the fuses) only if CONTROL bit 0 is 0, and writes nothing
+otherwise. All probes read about 38-40 °C (docked, charging).
+
+- Codes: probe 0-1 in 0x40 (bits 0-8, 9-17), probes 2-4 in 0x44, 5-7 in 0x48.
+- T = 25 + (code − error1) × 60 / (error2 − error1) °C, using the probe's own
+  TRIMINFO (0x0 + 4 × probe). Fallbacks: error1 = 0 → 55, one-point;
+  error2 ≤ error1 → one-point.
+- One thermal sensor per probe (`#thermal-sensor-cells = <1>`); a probe
+  without a zone is skipped. The probe logs `probe N: trim e1/e2, code C = T mC`
+  for every probe, then `N probes, two-point trimming, K thermal zones`.
+- Not done: threshold interrupts (zones are polled: 1 s, 100 ms while
+  throttling) and the hardware trip (vendor: THERM_TRIP_EN with the 115 °C
+  "hot" trip in rising level 7, per probe). Thermal emulation works through
+  the core (`emul_temp`), with no driver support.
+
+#### Thermal zones (patch 0033)
+
+| Zone | Sensor | Passive (hyst 5 °C) | Critical | Cools |
+|---|---|---|---|---|
+| big0 | TOP probe 0 | 83 °C (vendor) | 110 °C | big (`&cpu4` = policy1) |
+| big1-big4 | TOP probes 2-5 | 103 °C | 115 °C | big |
+| little | TOP probe 1 | 86 °C | 110 °C | little (`&cpu0` = policy0) |
+| gpu | SUB probe 0 | — | 110 °C | (no GPU driver) |
+| isp0, isp1 | SUB probes 1, 2 | — | 110 °C | — |
+
+The big1-4 numbers follow the vendor "balance" mode, which subtracts 20 °C
+from every big probe except 0 before taking the max. If those probes really
+read the same as probe 0, big0 throttles first anyway. SUB probes 3-6 have no
+zone (unknown use). Governor step_wise. All CPU nodes have `#cooling-cells`.
+The `turbo-mode` flags are gone: **the full range (little 1690, big 2314
+MHz) is used by default**, and there is no `cpufreq/boost` file anymore.
+
+#### Idle (patch 0034)
+
+`idle-states` with `cpu-sleep-little` (entry/exit/residency 35/90/750 µs)
+and `cpu-sleep-big` (30/75/2000 µs), `arm,psci-suspend-param = 0x00010000`
+(core power down, original format, PSCI v0.1), `local-timer-stop` (the MCT
+is the broadcast device, §0.6). Config `CPU_IDLE`, menu + TEO governors,
+`ARM_PSCI_CPUIDLE`. Risk: §0.6 found that CPU_ON after CPU_OFF fails, and core
+power down comes back through a different path (the wake-up interrupt, not
+CPU_ON). The vendor uses this state, but it has never run under mainline.
+
+#### Images (both copied to `/mnt/sdlogs/` on the phone)
+
+| Image | md5 | Contents |
+|---|---|---|
+| `out/new-boot-cpu-a-thermal.img` | e0ef208c0f40705e3be7facbd2045113 | patches 0001-0034, `CPU_IDLE` off (DT idle nodes unused) |
+| `out/new-boot-cpu-b-idle.img` | 832294bd2b247c92ad803e9e69551824 | patches 0001-0034, full `config-dreamlte.sh` (idle on) |
+
+Flash **A first**. Go to B only if A passes, so an idle failure can't hide a
+thermal result.
+
+#### Test plan, image A (EAS + thermal)
+
+1. **Before any load:** `ls /sys/class/thermal/` must show 9 `thermal_zone*`
+   and 2 `cooling_device*` (type `cpufreq-cpu0`, `cpufreq-cpu1`).
+   **If the zones are missing, throttling is off while 2314 MHz is
+   allowed**: cap by hand right away
+   (`echo 1703000 > /sys/devices/system/cpu/cpufreq/policy1/scaling_max_freq`,
+   `echo 1456000 > .../policy0/scaling_max_freq`) and send the dmesg.
+2. `dmesg | grep -i "tmu\|thermal\|energy\|EAS\|sched_energy"`: 6 + 7
+   `probe N:` lines with sane values (30-45 °C), `6 probes ... 6 thermal
+   zones` (TOP) and `7 probes ... 3 thermal zones` (SUB).
+3. `for z in /sys/class/thermal/thermal_zone*; do echo $(cat $z/type) $(cat $z/temp); done`
+   - values in m°C, all close to each other at idle.
+4. EAS: `cat /sys/devices/system/cpu/cpu*/cpu_capacity` → cpu0,5,6,7 ≈ 439,
+   cpu1-4 = 1024. `cat /proc/sys/kernel/sched_energy_aware` = 1.
+   `ls /sys/kernel/debug/energy_model/` → cpu0 and cpu1 perf domains, with
+   the power per OPP.
+5. `cat /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq`: 1690000
+   and 2314000.
+6. Throttling without heat: `echo 90000 > /sys/class/thermal/thermal_zoneN/emul_temp`
+   on the big0 zone. The policy1 `scaling_max_freq` (or
+   `cooling_device*/cur_state`) should step down within about 1 s. With
+   `echo 0 > emul_temp` it should come back. Do the same with the little zone
+   at 90000. Don't emulate ≥ 110000: that is the critical trip and the phone
+   powers off.
+7. Real load: 4 busy loops on the big cores
+   (`for c in 1 2 3 4; do taskset -c $c sh -c 'while :; do :; done' & done`)
+   while watching the zone temperatures every second for 2-5 minutes. Watch
+   whether big1-4 read higher than big0 (this tests the "balance" assumption)
+   and whether the clock steps down at 83 °C. Then `kill %1 %2 %3 %4`.
+8. EAS placement: with one small periodic task the A53s should stay busy
+   and the M2 cores idle (`top`, or `/proc/stat` per CPU).
+
+#### Test results, image A (2026-12-07, kernel #32): all passed ✅
+
+1. 9 thermal zones (`big0`, `little`, `big1-4`, `gpu`, `isp0/1`), cooling
+   devices `cpufreq-cpu0` (9 states) and `cpufreq-cpu1` (13 states), all
+   zones 40-42 °C at idle. Max freq 1690000 / 2314000, step_wise.
+2. Boot log: TOP `6 probes, two-point trimming, 6 thermal zones`, SUB
+   `7 probes ... 3 thermal zones`, all probes 37.6-39.8 °C. (The only stack
+   trace in the log is the old brcmfmac first probe before the rootfs,
+   which the rebind service handles.)
+3. EAS: `cpu_capacity` little 438, big 1024; `sched_energy_aware` = 1;
+   energy model perf domains cpu0 (0,5-7) and cpu1 (1-4), none inefficient.
+   Little 1690 MHz = 45.7 mW, big 2314 MHz = 291.7 mW per core.
+4. Emulation: `emul_temp` 90 °C on big0 → cooling state 1 (max 2158 MHz)
+   within 0.5 s, back to 2314 MHz at once after `emul_temp` 0. Little at
+   90 °C → max 1456 MHz. big2 at 105 °C throttles the big cluster too. One
+   step only: step_wise adds a state only while the temperature rises, and
+   an emulated value is flat.
+5. **Real load, 4 busy loops on the big cores at 2314 MHz:**
+   - It heats very fast: 40 → 100 °C on the core probes in 20 s.
+   - **big1-4 read about 20 °C above big0** (101 vs 79 °C), which confirms
+     the vendor "balance" offset. So the **103 °C trip on the core probes
+     fires first**; big0 (83 °C) stays at about 80 °C.
+   - Over 3 minutes it settled at **2002-2158 MHz** (cooling state 1-2),
+     with the core probes at 93-98 °C and a peak of 105 °C. The critical
+     trips never fired. Docked, no case.
+   - After the load stopped: 54 °C after 15 s, cooling state 0.
+6. Placement: a light periodic shell task (unpinned) ran on cpu0 and cpu7
+   (little) in 40 of 40 samples, and a busy loop moved to cpu2 (big).
+
+Possible tuning later: interrupts instead of polling, power_allocator
+(the energy model exists now), the hardware trip.
+
+#### Image B result: hangs at boot ❌ → patch 0035, image B2
+
+`new-boot-cpu-b-idle.img` stops after uniLoader's "booting the kernel",
+before the screen console. Image A, with the same DT and only `CPU_IDLE`
+off, boots, so the idle state hangs the boot.
+
+Cause (vendor `exynos-powermode.c` + `cal-if/exynos8895/pmucal_cpu_exynos8895.h`):
+Samsung's EL3 does not power the core down in PSCI CPU_SUSPEND by itself.
+Before the call the vendor runs `cal_cpu_disable(phycpu)`, and after it
+`cal_cpu_enable(phycpu)`, with phycpu = MPIDR aff1 << 2 | aff0 (0-3 big,
+4-7 little):
+
+| Step | Register | Off (before PSCI) | On (after) |
+|---|---|---|---|
+| PMU core config | 0x16480000 + 0x2000 + 0x80 × n, bits [3:0] | 0 | 0xF |
+| Big droop detector (n < 4) | 0x16840000 + 0x400 × n, bit 0 | 0 (before the PMU write) | 1 (after) |
+
+Hotplug uses the same pair (CPU_DYING → disable, CPU_STARTING → enable),
+which most likely also explains §0.6: CPU_OFF never really powered the core
+off, so CPU_ON has nothing to power up.
+
+**Patch 0035** (`drivers/soc/samsung/exynos8895-cpupm.c`,
+`CONFIG_EXYNOS8895_CPUPM`, arch_initcall, only on `samsung,exynos8895`):
+a CPU PM notifier. CPU_PM_ENTER does the "off" column; CPU_PM_EXIT and
+CPU_PM_ENTER_FAILED do the "on" column. cpuidle-psci calls `cpu_pm_enter()`
+on the idling CPU with interrupts off, right before the PSCI call. At init
+it logs `exynos8895-cpupm: cpuN = core n, config 0x… status 0x…` for every
+CPU. Hotplug is not handled: it needs the write right before CPU_OFF,
+because a core whose config is 0 powers off at its next WFI.
+
+Image **`out/new-boot-cpu-b2-idle.img`** (md5 823b9de2df87cad3ffccd07cdeee95c7):
+patches 0001-0035, idle on. Before flashing it, boot A again and check
+on the phone that every online CPU reads config 0xF (devmem
+0x16482000 + 0x80 × n) and that the DD registers at 0x16840000 + 0x400 × n
+have bit 0 set. Then copy B2 to the SD card.
+
+#### Image B2 result: also hangs ❌ → B3
+
+B2 (0035 first version: PMU core config + big droop detectors) hung the
+same way. PMU registers read on image A:
+
+| Register | Value | Vendor running state |
+|---|---|---|
+| CPUn_CONFIGURATION 0x2000 + 0x80n, n = 0-7 | 0x8000000F (all) | 0xF ✅ addresses right |
+| CPUn_STATUS +4 | 0x0007000F / 0x1007000F | — |
+| DD_DA_INPUT_0 0x16840000 + 0x400n, n = 0-4 | **0** (all) | 1 (vendor `cpu_enable` sets it) |
+| CLUSTER0 (big) CPUSEQUENCER_OPTION 0x2488 | **0x1001: bit 0 = 1** | 0 (vendor `cluster_enable` at boot) |
+| CLUSTER1 (little) CPUSEQUENCER_OPTION 0x24A8 | 0 | 0 |
+| EMBEDDED_CMU_CPUCL0_SYS_PWR_REG 0x1438 | 0xFFFFFFF0 (= `cluster0_off` value) | — |
+| 0x1384 / 0x13F8 / 0x14B8 | 0xFFFFFFFF / 3 / 1 (= `cluster0_off` values) | — |
+| 0x3C20/24, 0x45C0/C4 (`cluster0_on`) | 1 / 1 | 1 |
+
+**S-Boot leaves the big cluster armed for cluster power down.** As soon as
+all four big cores power down in idle (early in boot, with little to do),
+the PMU most likely cut the whole cluster with its L2. The firmware had
+only been asked for a core-level suspend, so it hadn't cleaned the cache,
+which would explain the hang. The vendor clears the bit when the first core of a
+cluster comes online and sets it only around its own CPD sequence.
+
+**0035, second version (image B3, `out/new-boot-cpu-b3-idle.img`, md5
+99c2d644fb613f505cf5e5b40b06c8f1, on the SD card):**
+- At init, clear bit 0 of both CPUSEQUENCER_OPTION registers (logged:
+  `cluster N sequencer option 0x…, cluster power down off`).
+- CPU PM notifier: PMU core config only. No droop detector writes: S-Boot
+  leaves them at 0, which is already the vendor's "off" value.
+- **Bring-up safety:** a late initcall marks every idle state above WFI as
+  disabled by the user on every CPU (`idle states disabled on 8 CPUs`).
+  Until it has run, the notifier refuses the power down (NOTIFY_BAD), so
+  the boot cannot hang in idle. `exynos8895_cpupm.idle=1` on the cmdline
+  skips this once idle is known to work.
+
+#### Test plan, image B3
+
+1. Boot: `dmesg | grep cpupm` shows the 8 CPU lines, the 2 cluster lines
+   (big option 0x1001 before clearing) and `idle states disabled`.
+   `cat /sys/devices/system/cpu/cpu*/cpuidle/state1/disable` = all 1.
+2. Read 0x16482488 back: bit 0 = 0.
+3. Enable step by step, checking ssh and `state1/usage` after each:
+   one little core (cpu5), then all little cores (0,5,6,7), then one big
+   core (cpu1), then all big cores (1-4: this is the case that hung before).
+4. Then the stability test below.
+
+#### Image B3 results: boots, idle works, but freezes after a while ❌ → B4
+
+- Boot log as planned: big sequencer option 0x1001 cleared (now 0x1000),
+  little 0; `idle states disabled on 8 CPUs`; driver `psci_idle`, menu.
+- Enabling one CPU at a time: little cpu5, then all little, then all big,
+  then all 8. Every core enters and leaves the state (usage grows, time ≈
+  the whole sleep). One big core alone did > 100 round trips. Traced
+  while it idles: config 0x80000000, status 0x104C0000 (core off), back
+  to 0xF on wake.
+- 10 rounds of short pinned tasks on all 8 CPUs: OK, no RCU stall or oops.
+- **But the phone froze hard twice with idle on several CPUs**: once
+  right after enabling cpu1 with all little cores already on, once about
+  a minute after the test above while sitting idle. Nothing in pstore
+  (ramoops), ping dead. Intermittent: the same configuration worked
+  for a while.
+
+PMU registers on B3 against the vendor's one-time `pmucal_lpm_init`
+(pmucal_system_exynos8895.h):
+
+| Register | B3 (S-Boot) | Vendor init |
+|---|---|---|
+| CENTRAL_SEQ_CONFIGURATION 0x200 / MIF 0x240 | 0x00010000 / 0x00010000 (bit 16 = 1: not armed) | — (cleared only in its SICD enter) |
+| CLUSTERc_NONCPU_OPTION 0x2408 / 0x2428 [13:8] | 0x1F20 / 0x1F60 | 0x1F ✅ |
+| **CLUSTERc_L2_OPTION 0x2608 / 0x2628** | **0 / 0** | bit 17 = 0, **bit 16 = 1** |
+| **CPUn_OPTION 0x2008 + 0x80n** | **0x1001019F** (boot core 0x0101019F) | [5:0] = 0x1F, **bit 12 = 0**, bit 28 = 1 |
+| UP_SCHEDULER 0x120 | 0 | 3 (not CPU-related, not changed) |
+| TOP_PWR(_MIF)_OPTION 0x2C48/0x2CC8 | 1 | bits 31:30 = 3 (not changed) |
+
+**Image B4** (`out/new-boot-cpu-b4-idle.img`, md5
+6154b5522423730cb9a396ad62a8402a, on the SD card): 0035 also applies the
+CPU-related part of `pmucal_lpm_init` at init (CPUn_OPTION, NONCPU_OPTION,
+L2_OPTION), logging each register before → after
+(`exynos8895-cpupm: cpu option (0x2008): 0x1001019f -> 0x1000019f` …), and
+logs the central sequencers. Idle still starts disabled. Test: same
+step-by-step enabling, then the 5-minute soak with all CPUs on.
+
+#### Image B4 results (kernel #35): no freeze so far, not proven
+
+- Boot log: central and MIF sequencers 0x00010000 (not armed). Changed:
+  big cluster sequencer option 0x1001 → 0x1000, **L2_OPTION 0 → 0x10000
+  on both clusters**, boot core CPU option 0x0101019F → 0x1101019F. The
+  other CPU options were already 0x1001019F (bits 28/16 set, **bit 12 was
+  never set**: the B3 table above misread it). NONCPU options unchanged.
+- Step-by-step enabling (cpu5; 0,6,7; 1; 2-4) passed, including "all
+  little + cpu1", which froze B3.
+- Soak with all 8 CPUs idling: 140 s, about 15,000 idle entries, a burst of
+  pinned tasks on all CPUs and a 100 MB UFS read every 60 s (≈ 200 MB/s).
+  No freeze. B3 froze about 60 s into the same setup. The test was stopped
+  there, so this is an improvement, not proof.
+- **Idle is now on from boot**: `config-dreamlte.sh` puts
+  `exynos8895_cpupm.idle=1` in CONFIG_CMDLINE (2026-12-07, after the B4
+  test). The boot path with idle on from the start has not been booted
+  yet: the next image is the first.
+- **TODO: a long test run** (several hours, including overnight idle with
+  Wi-Fi up), plus a power measurement. If it freezes, remove
+  `exynos8895_cpupm.idle=1`: idle then starts disabled and can be enabled
+  per CPU at runtime
+  (`for f in /sys/devices/system/cpu/cpu*/cpuidle/state1/disable; do echo 0 > $f; done`).
+- If it freezes again: the remaining differences from the vendor's
+  `pmucal_lpm_init` are system-level (UP_SCHEDULER 0x120 = 0 vs 3, TOP_PWR
+  options bits 31:30, the HCHGEN clock muxes, the transition and duration
+  registers), not changed yet.
+
+#### Test plan, image B2/B3 (A + idle + 0035)
+
+1. Boot to login over Wi-Fi/USB. If it hangs, reflash A and report how
+   far it got.
+2. `cat /sys/devices/system/cpu/cpuidle/current_driver` = `psci_idle`;
+   `grep . /sys/devices/system/cpu/cpu*/cpuidle/state1/{name,usage,time}`:
+   usage and time grow on every CPU.
+3. Stability for about 30 min with Wi-Fi ssh traffic, USB NCM and a UFS
+   `dd` read, then a few minutes idle. No RCU stall or watchdog in dmesg.
+4. `cat /proc/timer_list | grep -A3 "Broadcast device"`: MCT with an
+   `event_handler` of `tick_handle_oneshot_broadcast`.
+5. If a CPU type misbehaves, disable its state at runtime
+   (`echo 1 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`) to see
+   which cluster it is.
+
+## 1. Where we are today
+
+| Item | State in our kernel | Notes |
+|---|---|---|
+| 8 CPUs online | ✅ | PSCI `cpu_on` (EL3 in S-Boot), `enable-method = "psci"` |
+| CPU topology | ✅ | `cpu-map`: cluster0 = 4× A53 (MPIDR 0x100-0x103, cpu0-3), cluster1 = 4× Mongoose M2 (MPIDR 0x0-0x3, cpu4-7). Boot CPU is an **A53** |
+| PMU (perf) | ✅ in DT | `arm,cortex-a53-pmu` (SPI 24-27), `samsung,mongoose-pmu` (SPI 40-43); mainline `arm_pmuv3` knows both |
+| Timer | ✅ | arch timer 26 MHz + MCT (`samsung,exynos8895-mct`) |
+| CPU frequency scaling | ❌ | `config-dreamlte.sh` does `-d CPU_FREQ`. CPUs stay at whatever S-Boot left (unknown, see §8) |
+| CPU idle (beyond WFI) | ❌ | `-d CPU_IDLE`, no `idle-states` in DT. Only WFI |
+| CPU hotplug | ⚠️ off only | `online=0` works, but `online=1` fails (`CPUn: failed to come online`, `failed in unknown state : 0x0`) for both clusters. The core stays offline until a reboot. See §0.6 |
+| Thermal (TMU) | ❌ | `-d THERMAL`. **No temperature reading and no throttling at all** |
+| Scheduler | generic CFS/EEVDF, no EAS | no `capacity-dmips-mhz`, no energy model, so the scheduler treats M2 and A53 as equal |
+| Suspend (s2idle / mem) | ❌ | `-d SUSPEND -d HIBERNATION` |
+| Memory bus (MIF) DVFS | ❌ | stays at the boot level set by S-Boot/APM |
+| Power domains | ❌ | no `power-domains` anywhere; `pd_ignore_unused clk_ignore_unused` on the cmdline |
+| PMIC (S2MPS17, SPEEDY bus) | ❌ | not needed for CPU DVFS: the APM firmware drives the buck voltages itself (§3) |
+
+What mainline knows about the 8895 clocks (`drivers/clk/samsung/clk-exynos8895.c`):
+CMU_TOP, PERIS, PERIC0/1, FSYS0/1 only. **No CMU_CPUCL0/CPUCL1, no CMU_G3D,
+MIF, MFC, DPU.** CMU_TOP exposes only the `*_CPUCL0_SWITCH` /
+`*_CPUCL1_SWITCH` clocks (the safe "switch" parent used while a cluster PLL
+relocks), not the cluster PLLs.
+
+## 2. Hardware facts (from the vendor DT and CAL)
+
+### Clusters and names (watch out)
+
+The vendor kernel names the clusters the **other way round** from the
+cpu-map:
+
+| Vendor name | CPUs (mainline numbering) | Core | CMU block | PLL | ACPM DVFS id |
+|---|---|---|---|---|---|
+| CPUCL0 / "MNGS" | cpu4-7 (MPIDR 0x0-0x3) | Mongoose M2 (big) | 0x16800000 | PLL_CPUCL0 (pll_1050x) | `dvfs_cpucl0` = index 2 (`ACPM_DVFS_CPUCL0` 0x0B040002) |
+| CPUCL1 / "APOLLO" | cpu0-3 (MPIDR 0x100-0x103) | Cortex-A53 (little) | 0x16900000 | PLL_CPUCL1 (pll_1051x) | `dvfs_cpucl1` = index 3 (`ACPM_DVFS_CPUCL1` 0x0B040003) |
+
+`PLL_CON0` is at offset 0x0120 of each CMU block: P = bits [13:8], M = bits
+[25:16], S = bits [2:0], ENABLE bit 31, STABLE bit 29;
+FOUT = M × 26 MHz / (P × 2^S). (Source:
+`vendor-kernel/drivers/soc/samsung/cal-if/exynos8895/cmucal-sfr.c`,
+`cmucal-node.c`.)
+
+### Frequency tables (vendor DT `exynos8895.dtsi`, `cpufreq` + `cpufreq-ufc`)
+
+Little (A53, cpu0-3), kHz: 1690000 1456000 1248000 1053000 949000 832000
+715000 598000 455000. (CAL lists 1794/1898/2002 MHz too, but the user
+max-limit table caps the little cluster at **1690 MHz**; min-freq 455 MHz.)
+
+Big (M2, cpu4-7), kHz: 2314000 2158000 2002000 1937000 1807000 1703000
+1469000 1261000 1170000 1066000 962000 858000 741000. Max 2314 MHz with all
+cores; the CAL/MIF table goes to 2808 MHz and the vendor `exynos-acme`
+reads a `BIGTURBO` table from the ECT (§2, ECT) that allows a higher clock
+when only 1-2 big cores are online. Treat >2314 MHz as "turbo, later".
+
+The DT also has a per-frequency `current = <...>` list for each CPU (µA,
+same order as the tables above, 9 entries little / 13 big). Together with
+the voltages these give the energy model (§6).
+
+**Voltages are not in the DT.** They come from the ASV group of the chip,
+stored in the **ECT** (Exynos Characteristic Table) and in the APM's
+"fvmap" (frequency/voltage map in APM SRAM). See §3.
+
+### DVFS is owned by the APM firmware (ACPM)
+
+On the 8895 every DVFS domain (MIF, INT, CPUCL0, CPUCL1, G3D, INTCAM, CAM,
+DISP, G3DM, CP) is changed by the **APM** (a Cortex-M core in the PMU
+block) running Samsung's **ACPM** firmware. Linux sends "set rate X kHz on
+domain N"; the APM relocks the PLL, sets the buck voltage over SPEEDY (it
+owns the S2MPS17 bucks) and applies ASV margins.
+
+`cal_dfs_set_rate()` → `IS_ACPM_VCLK(id)` → `exynos_acpm_set_rate()`
+(`vendor-kernel/drivers/soc/samsung/cal-if/{cal-if.c,acpm_dvfs.c}`):
+
+```
+cmd[0] = GET_IDX(id)      // 0 mif, 1 int, 2 cpucl0(big), 3 cpucl1(little), 4 g3d,
+                          // 5 intcam, 6 cam, 7 disp, 8 g3dm(dvs), 9 cp
+         | seq << 16      // 6-bit sequence number, added by the IPC layer
+cmd[1] = rate in kHz
+cmd[2] = 0 FREQ_REQ | 1 FREQ_GET | 2 MARGIN_REQ | 3 COLDTEMP_REQ | 4 POLICY_REQ ...
+cmd[3] = 0
+```
+
+ACPM hardware (vendor DT):
+
+| Block | Address | Notes |
+|---|---|---|
+| AP2APM mailbox | 0x16440000, SPI 39 | INTGR0 0x08 (AP→APM: `(1 << ch) << 16`), INTCR1 0x20, INTMR1 0x24, INTSR1 0x28 |
+| APM SRAM | 0x16500000, 0xB400 bytes | `initdata-base = 0x2850` (struct `acpm_framework`) |
+| PMU (APM reset/config) | 0x16488000 | `EXYNOS_PMU_CORTEX_APM_CONFIGURATION` |
+| IPC channels used by Linux | 0 clock/**CPU+all DVFS requests** (cal-if uses the `clock` node's channel), 1 devfreq, 2 S2MPS17 over SPEEDY, 4 acpm core (plugin attach/detach), 5 MIF notification APM→AP | see §0.2 |
+
+The ACPM framework image is loaded into SRAM **by the bootloader**; Linux
+only reads `initdata`. The vendor driver can additionally load "dynamic
+plugins" with `request_firmware()` when the SRAM plugin table says a plugin
+is not attached yet (`plugins_init()` in `acpm/acpm.c`), and only then calls
+`fvmap_init()` for the plugin whose name contains "dvfs". The 8895 DT has
+no `dynamic-plugins` node, so most likely everything is resident, but this
+**must be checked on the phone** (§8, check 2).
+
+### Mainline already has an ACPM stack
+
+`linux/drivers/firmware/samsung/exynos-acpm.c` (+ `-dvfs.c`, `-pmic.c`,
+`-tmu.c`), `drivers/mailbox/exynos-mailbox.c`, `drivers/clk/samsung/clk-acpm.c`,
+`drivers/thermal/samsung/acpm-tmu.c`. Users: gs101 (Pixel 6) and Exynos 850.
+
+| | mainline gs101 | 8895 vendor | Consequence |
+|---|---|---|---|
+| Mailbox register layout | gs101: INTGR1 0x40; **exynos850-mbox**: INTGR0 0x08 bits [31:16], INTMR1 0x24 | INTGR0 0x08, `(1<<ch)<<16` | `samsung,exynos850-mbox` layout matches. Add `samsung,exynos8895-mbox` falling back to it |
+| initdata offset | 0xa000 | 0x2850 | new `acpm_match_data` |
+| top-level shmem struct | `reserved[2], chans, reserved1[3], num_chans` (chans @0x08, num_chans @0x18) | `plugins @0x00, num_plugins @0x04, ipc_channels @0x08, num_ipc_channels @0x0C, pid_framework @0x10, pid_max @0x14, ipc_ap_max @0x18, ...` | **same**: mainline's `num_chans` is the vendor `ipc_ap_max` (number of AP channels) at the same offset. Verify on the phone that `ipc_ap_max` ≥ 6 (§8 check 2) |
+| per-channel struct | `id, reserved[3], rx_rear, rx_front, rx_base, reserved1[3], tx_rear, tx_front, tx_base, qlen, mlen, reserved2[2], poll_completion` | `id, field, owner, type, {rx_rear, rx_front, rx_base, rx_indr_buf, rx_indr_buf_base, rx_indr_buf_size, tx_rear, tx_front, tx_base, q_len, q_elem_size, credit, mbox_addr}, ap_poll` | **same layout** (72 bytes = 18 words, verified on the phone; rx_rear @0x10, tx_rear @0x28, qlen/mlen @0x34/0x38, poll flag @0x44); gs101's "reserved" words are the 8895's field/owner/type, indirection buffer and credit/mbox_addr. The AP uses the APM's `rx_*` as its TX queue and `tx_*` as its RX queue, exactly like mainline (`acpm_chans_shmem_init`) |
+| seq number | bits [21:16] | bits [21:16] (`ACPM_IPC_PROTOCOL_SEQ_NUM` 16) | same |
+| DVFS message | cmd[0]=id, cmd[1]=kHz, cmd[2]=0/1, cmd[3]=ms timestamp | cmd[0]=idx, cmd[1]=kHz, cmd[2]=0/1, cmd[3]=0 | same (timestamp probably ignored; verify) |
+| clocks list | gs101 / exynos850 tables | mif, int, cpucl0, cpucl1, g3d, intcam, cam, disp, g3dm, cp | new `exynos8895-acpm-clk` table |
+| CPU DT | `clocks = <&acpm_ipc GS101_CLK_ACPM_DVFS_CPUCL0>` + `operating-points-v2` → generic **cpufreq-dt** | — | same model for the 8895 |
+
+So CPU DVFS on mainline is: **ACPM IPC (8895 variant) + mailbox + clk-acpm
++ OPP tables + cpufreq-dt + schedutil**. No PLL or PMIC code in Linux.
+
+### ECT (Exynos Characteristic Table)
+
+S-Boot puts the ECT at **0xA0000000, size 0x19000** (vendor
+`exynos8895-dreamlte_common.dtsi`: `ect { parameter_address; parameter_size; }`)
+and the vendor kernel `memblock_reserve()`s it. Our dts does **not**
+reserve it: 0xA0000000 is inside the first memory bank, so Linux reuses
+that memory and the ECT is probably overwritten early. It holds the
+per-ASV-group voltage tables, `BIGTURBO`, margins, MIF/CPU constraint
+tables. Mainline does not parse the ECT (gs101 hardcodes OPPs and has an
+empty `ect {}` node); we only need it once, to read the voltages for our
+chip → add a `no-map` reserved-memory node for it and dump it (§8, check 3).
+The APM SRAM fvmap (after the DVFS plugin, see `cal-if/fvmap.c`,
+`struct fvmap_header` / `struct rate_volt`) is a second source for the
+same rate/voltage pairs.
+
+### CPU idle states (vendor)
+
+```
+BOOTCL_CPU_SLEEP (A53)    : arm,psci-suspend-param = 0x0010000, entry 35 us, exit 90 us, min-residency 750 us
+NONBOOTCL_CPU_SLEEP (M2)  : arm,psci-suspend-param = 0x0010000, entry 30 us, exit 75 us, min-residency 2000 us
+```
+
+Power state 0x00010000 = "power down, affinity level 0" (core power down,
+"C2"). This maps 1:1 onto mainline `arm,idle-state` +
+`ARM_PSCI_CPUIDLE`; nothing Exynos-specific is needed for the core level.
+
+Cluster power down ("CPD") and system idle ("SICD") are done by
+`exynos-powermode.c` **outside PSCI's normal state handling**:
+
+1. When the last CPU of a cluster goes idle with enough expected residency
+   (`cpd_residency` 3000 us), Linux writes `CLUSTERn_CPUSEQUENCER_OPTION`
+   bit 0 = 1 in the PMU (`0x16480000 + 0x2488` cluster0, `+0x24A8`
+   cluster1; vendor `pmucal_cpu_exynos8895.h`) and then calls PSCI
+   CPU_SUSPEND with power_state **0x01000000** (state id 0, type 0,
+   affinity level 1; `psci_suspend_customized_finisher()` in
+   `vendor-kernel/arch/arm64/kernel/psci.c`).
+2. On exit it clears the bit again.
+3. CPD is **only used for the non-boot (big) cluster**
+   (`is_cpu_boot_cluster()` blocks it for the A53 cluster).
+4. SICD (whole-SoC idle) uses power_state 0x00000001 (state id 1, type 0,
+   affinity 0) and needs every IP in the `idle-ip` list idle; skip it.
+
+Mainline has no hook for "write a PMU bit before cluster PSCI suspend".
+Options: (a) only core-level C2 at first (simple, most of the win on an
+always-plugged phone); (b) a small `cpuidle-exynos8895` driver or a PSCI
+domain with a genpd `power_off` callback that sets the sequencer bit, using
+`ARM_PSCI_CPUIDLE_DOMAIN` (PSCI OSI is unlikely to be supported by
+Samsung's EL3; check `psci: OSI mode supported` in dmesg).
+
+### Thermal (TMU)
+
+| Zone (vendor name) | TMU base | IRQ | Sensors bitmask | Mode | Cools |
+|---|---|---|---|---|---|
+| MNGS (big) | 0x10080000 | SPI 451 | 61 (0b111101: probes 0,2,3,4,5) | "balance" | cpu4 |
+| APOLLO (little) | 0x10080000 | SPI 451 | 2 (probe 1) | max | cpu0 |
+| GPU | 0x10084000 | SPI 452 | 1 (probe 0) | max | mali |
+| ISP | 0x10084000 | SPI 452 | 6 (probes 1,2) | max | — |
+
+Two TMU instances (0x10080000 "TMU_TOP"-like with 6 probes, 0x10084000 with
+3). Sensor `TEM1002X`, one-point trimming, defaults: efuse 55, first point
+25 °C, second 85 °C, `noise_cancel_mode 4`. Registers (vendor
+`drivers/thermal/samsung/exynos_tmu.c`, `exynos8895_*` functions):
+TRIMINFO 0x0 + 4×probe, CONTROL 0x20, CONTROL1 0x24 (NUM_PROBE), STATUS
+0x28, CURRENT_TEMP1_0 0x40 / 4_2 0x44 / 7_5 0x48 (9-bit codes, probe 0-1 in
+0x40, then 3 per register), AVG_CON 0x38, COUNTER_VALUE0/1 0x30/0x34,
+INTEN0 0x110 (+0x10 per probe, probes ≥5 at 0x310), INTPEND 0x118 / 0x318,
+EMUL_CON 0x160, thresholds RISE 0x50-0x5c / FALL 0x60-0x6c (8 levels).
+The temperature conversion is the usual Exynos one (`code - error1 + 25`).
+
+Trips (vendor): big passive 83 °C, hot 115 °C; little active steps
+76/81/86/91/96/101 °C, hot 115 °C; GPU passive 88 °C. Thermal governor
+`power_allocator`, sustainable power 2000 mW. Big-cluster CPU hotplug-out at
+96 °C, in at 91 °C (`hotplug_out_threshold`).
+
+Mainline `exynos_tmu.c` supports up to Exynos7/5433 (single probe per
+instance). The 8895 TMU is the multi-probe generation (like 9810/gs101's
+TMU_TOP, which gs101 now reaches through ACPM `acpm-tmu.c`). **On the 8895
+the AP owns the TMU directly (plain MMIO, no ACPM call)**, so the work is a
+new variant in `exynos_tmu.c` (or a small new driver): trim read per probe,
+CONTROL/CONTROL1/AVG_CON setup, multi-probe read with max/"balance",
+rising/falling threshold registers, IRQs. Note: the vendor also has
+`earlytmu@10080000`, which just enables the TMU early in boot.
+
+### Scheduler (vendor)
+
+Vendor uses Samsung HMP (`CONFIG_SCHED_HMP`, up/down thresholds 524/214),
+`schedtune` boost tables, the `interactive` / `blu_active` cpufreq
+governors and a user cpufreq QoS driver (`exynos-ufc`). None of that is
+upstream or wanted. Mainline equivalent: **EAS** (Energy Aware Scheduling)
+with `schedutil`.
+
+### Suspend (vendor)
+
+`exynos-pm.c`: system sleep = PSCI CPU_SUSPEND with **power_state
+0x03000000** (state id 0, affinity level 3; `PSCI_SYSTEM_SLEEP` = index 133),
+after programming PMU wakeup masks (`0x16480000 + 0x610/0x614/0x618/0x644`,
+values in the vendor DT `wakeup-masks`) and saving the EINT/GIC pending
+state. It does **not** use PSCI `SYSTEM_SUSPEND`. The APM also takes part
+(MIF/INT down to `suspend_freq`).
+
+### Memory/bus DVFS (vendor)
+
+devfreq MIF (421..2093 MHz, boot 1794 MHz), INT (107..667 MHz), INTCAM,
+DISP, CAM — all through ACPM. CPU frequency pulls a minimum MIF frequency
+(`mif-perf` tables in the vendor `cpufreq` node, e.g. big 2314 MHz → MIF
+1794 MHz, little 1690 MHz → MIF 1014 MHz).
+
+## 3. What needs to be done — CPU clocks and frequency
+
+Ordered; each step is testable on its own.
+
+1. **ACPM transport for the 8895** (`drivers/firmware/samsung/exynos-acpm.c`)
+   - `samsung,exynos8895-acpm-ipc` match data: initdata 0x2850 and clock
+     device name `exynos8895-acpm-clk`. The shared-memory layout is the same
+     as gs101 (§2 table), so this should be a small patch.
+   - Mailbox: `samsung,exynos8895-mbox`, `samsung,exynos850-mbox` fallback
+     (or reuse that compatible), reg 0x16440000, SPI 39. The 850 needs a
+     `pclk`; on the 8895 the APM mailbox clock is in CMU_APM (0x16400000),
+     which mainline does not have → make the clock optional or rely on it
+     being on (`clk_ignore_unused`).
+   - SRAM node `0x16500000` size 0xB400 (`samsung,exynos8895-acpm-sram`,
+     like `exynos850-acpm-sram`).
+   - First test: `acpm_dvfs_get_rate()` for indexes 2 and 3 → current big /
+     little frequency, compare with the PLL registers (§8, check 1).
+2. **clk-acpm table** for the 8895: mif, int, cpucl0, cpucl1, g3d, intcam,
+   cam, disp, g3dm, cp (index = order). New
+   `dt-bindings/clock/samsung,exynos8895-acpm.h` (e.g.
+   `EXYNOS8895_CLK_ACPM_DVFS_CPUCL0 2` = big, `..._CPUCL1 3` = little).
+   Decide whether to rename for clarity (big/little) in the binding comments.
+3. **DT**: `clocks = <&acpm_ipc ..._CPUCL1>` on cpu0-3 and `..._CPUCL0` on
+   cpu4-7, two `operating-points-v2` tables (`opp-shared`) with the
+   frequencies of §2, `clock-latency-ns` (gs101 uses 500000; measure the
+   ACPM round trip), `opp-microvolt` from the ECT/fvmap of this phone
+   (needed for the energy model only; the APM sets the real voltage).
+4. **Kernel config**: `CPU_FREQ`, `CPU_FREQ_STAT`, `CPUFREQ_DT`
+   (+ `CPUFREQ_DT_PLATDEV`), `CPU_FREQ_GOV_SCHEDUTIL` (default),
+   `CPU_FREQ_GOV_PERFORMANCE`, `CPU_FREQ_GOV_POWERSAVE`,
+   `CPU_FREQ_GOV_USERSPACE`, `MAILBOX`, `EXYNOS_MBOX`,
+   `EXYNOS_ACPM_PROTOCOL`, `EXYNOS_ACPM_CLK`, `PM_OPP`, `ENERGY_MODEL`.
+   Remove `-d CPU_FREQ` from `scripts/config-dreamlte.sh`.
+5. **Limits**: keep the little max at 1690 MHz and big at 2314 MHz. Big
+   turbo (BIGTURBO table: higher clock with ≤2 big cores online) later, as
+   `opp-suspend`/boost OPPs (`turbo-mode`) once the ECT values are known.
+   Never request rates outside the vendor tables: the APM looks the level up
+   in its own table and the behaviour for unknown rates is not known
+   (probably rounds; verify with FREQ_GET).
+6. **Later**: MIF devfreq through ACPM (`mif` clock) with the devfreq
+   **passive** governor following cpufreq (reproduces the vendor
+   `mif-perf` CPU→MIF tables). Also the INT and DISP domains.
+
+## 4. What needs to be done — CPU idle
+
+1. DT `idle-states` with the two vendor states (§2), `cpu-idle-states` on
+   each CPU, `entry-method = "psci"`.
+2. Config: `CPU_IDLE`, `CPU_IDLE_GOV_MENU` (or `TEO`), `ARM_PSCI_CPUIDLE`,
+   `DT_IDLE_STATES`; remove `-d CPU_IDLE`.
+3. Test: `/sys/devices/system/cpu/cpu*/cpuidle/state1/{usage,time}`
+   increasing; no hangs with USB gadget, UFS, Wi-Fi traffic; check the MCT
+   or arch timer still wakes CPUs (the arch timer is per-core and is lost in
+   core power down → the broadcast timer must be the MCT; mainline
+   `exynos_mct` registers as a clockevent, verify `timer_list` shows a
+   broadcast device).
+4. Cluster power down for the big cluster (§2): only after step 3 is solid.
+
+## 5. What needs to be done — thermal
+
+1. TMU driver variant for the 8895 (§2): probe 0x10080000 (SPI 451) and
+   0x10084000 (SPI 452), sensors via a per-zone probe mask. A clean design
+   is one thermal sensor per TMU instance with `#thermal-sensor-cells = <1>`
+   (probe index), then zones that pick probes, rather than the vendor's
+   duplicated nodes at the same address.
+2. Thermal zones in DT: big, little, GPU, ISP with the vendor trips; cooling
+   maps to the cpufreq cooling devices (`#cooling-cells = <2>` on cpu0 and
+   cpu4) and later to the GPU devfreq.
+3. Config: `THERMAL`, `THERMAL_OF`, `CPU_THERMAL`, `CPU_FREQ_THERMAL`,
+   `THERMAL_GOV_STEP_WISE`, `THERMAL_GOV_POWER_ALLOCATOR`,
+   `EXYNOS_THERMAL`, `THERMAL_EMULATION` (testing). Remove `-d THERMAL`.
+4. A critical trip (e.g. 110 °C, `type = "critical"`) → orderly power off.
+5. Until this exists, avoid long full loads on all big cores (no
+   software throttling at all; whatever hardware trip S-Boot configured is
+   the only protection — check TMU CONTROL bit THERM_TRIP_EN at runtime).
+
+## 6. What needs to be done — scheduling (EAS)
+
+EAS turns on by itself when all of these are present:
+
+- asymmetric capacities: `capacity-dmips-mhz` on every CPU. Vendor gives no
+  DMIPS numbers. Measure: same single-threaded benchmark (e.g. `coremark`,
+  or `sysbench cpu`) on cpu0 and cpu4 at a fixed frequency each, scale to
+  M2 = 1024. Expect roughly A53 ≈ 400-450 at equal MHz (to be measured).
+- an energy model: `dev_pm_opp_of_register_em()` (done by cpufreq-dt) from
+  `dynamic-power-coefficient` + OPP voltages. Fit the coefficient from the
+  vendor `current` lists: P = I × V per OPP, and
+  P = C × V² × f → C = P / (V² × f) in µW/MHz/V² (needs the voltages first).
+- `schedutil` governor, `SCHED_MC`, `ENERGY_MODEL`, frequency invariance
+  (arm64 uses cpufreq's `arch_set_freq_scale`; there are no AMUs on these
+  cores).
+- Check: `cat /sys/kernel/debug/energy_model/*/` and
+  `/proc/sys/kernel/sched_energy_aware` = 1; `dmesg | grep -i "EAS\|energy"`.
+
+Without EAS but with capacities, the scheduler still does misfit-task
+migration (big tasks to M2), which already helps.
+
+## 7. What needs to be done — power management
+
+1. **s2idle** first (no platform code): `SUSPEND`, `PM_SLEEP`, with the
+   cpuidle states above. Wakeup sources: power key (gpio-keys,
+   `wakeup-source` already set), USB-C (S2MM005 IRQ), charger IRQ. Saves
+   only what the drivers suspend; the SoC stays at idle levels.
+2. **Suspend-to-RAM**: needs a vendor-like platform suspend: PMU wakeup
+   masks, EINT wakeup configuration (pinctrl alive), then PSCI CPU_SUSPEND
+   with 0x03000000 from the last CPU (mainline `psci_system_suspend()` uses
+   PSCI SYSTEM_SUSPEND, which S-Boot's EL3 may not implement: check
+   `dmesg | grep psci` for the version and features). Big job; low priority
+   for a docked phone.
+3. **Power domains**: `samsung,exynos5433-pd` in mainline matches the 8895
+   PD register pattern (`CONFIGURATION` write 0xF, wait on `STATUS` at +4;
+   PD registers at `0x16484000 + 0x20 × n`, see
+   `vendor-kernel/arch/arm64/boot/dts/exynos/exynos8895-pm-domains.dtsi`).
+   Some domains need extra CMU steps around power on/off (e.g. G3D PLL, see
+   HANDOFF-GPU.md). Only relevant for GPU/MFC/DPU/CAM, not the CPUs.
+4. **CPU hotplug policy**: vendor hot-unplugs big cores under heat; on
+   mainline let the thermal framework cap frequency instead; manual
+   `online=0` for testing power.
+
+## 8. Runtime checks to do on the phone first
+
+Use `busybox devmem` (MMIO is allowed by `STRICT_DEVMEM`; `DEVMEM` is on).
+
+1. **Current CPU clocks** (what S-Boot left):
+   ```sh
+   busybox devmem 0x16800120 32   # PLL_CON0_PLL_CPUCL0 (big M2)
+   busybox devmem 0x16900120 32   # PLL_CON0_PLL_CPUCL1 (little A53)
+   # FOUT = M*26/(P*2^S): M=(v>>16)&0x3ff P=(v>>8)&0x3f S=v&7, check bit31/29
+   ```
+   Cross-check with the cycle counter: `perf stat -e cycles -C 4 -- sleep 1`
+   while a busy loop is pinned on cpu4 (`taskset -c 4 sh -c 'while :; do :; done'`).
+2. **ACPM alive and layout**:
+   ```sh
+   for o in 0 4 8 c 10 14 18 1c; do busybox devmem $((0x16502850+0x$o)) 32; done
+   ```
+   Expect small offsets / counts (plugins, num_plugins, ipc_channels,
+   num_ipc_channels, pid_framework, pid_max, ipc_ap_max, ...). Then dump the channel array at
+   `0x16500000 + ipc_channels` and the plugin table: are all plugins
+   `is_attached`? Is there a "dvfs" plugin with a firmware name the kernel
+   would have to load?
+3. **ECT**: add to the dts
+   `ect@a0000000 { reg = <0 0xa0000000 0x19000>; no-map; };` under
+   `reserved-memory`, boot, then
+   `dd if=/dev/mem of=ect.bin bs=4096 skip=$((0xa0000)) count=25`
+   (or `busybox devmem` loops). Header magic should be "PARA" / "ECT0";
+   parse with the vendor `ect_parser.c` layout (DVFS blocks `dvfs_cpucl0`,
+   `dvfs_cpucl1`, `dvfs_g3d`, `dvfs_mif`, GEN params `BIGTURBO`, ASV
+   tables). Keep the file: it gives the OPP voltages for this chip.
+4. **PSCI**: `dmesg | grep -i psci` (version, `OSI`, `SYSTEM_SUSPEND`).
+5. **TMU state**: `busybox devmem 0x10080020 32` (CONTROL: core enable bit,
+   THERM_TRIP_EN), `0x10080040` (current codes) and `0x10080000` (TRIMINFO).
+6. **Idle**: is the MCT registered as broadcast clockevent
+   (`cat /proc/timer_list | grep -A3 "Broadcast device"`)?
+
+## 9. Suggested patch series (to fit the existing numbering)
+
+| # | Patch | Depends on |
+|---|---|---|
+| a | `mailbox: exynos: add exynos8895 compatible` (+ binding) | — |
+| b | `firmware: samsung: acpm: add exynos8895 support` (initdata 0x2850) (+ binding) | a |
+| c | `clk: samsung: acpm: add exynos8895 clocks` (+ dt-bindings header) | b |
+| d | `arm64: dts: exynos8895: add APM mailbox, SRAM, ACPM, ECT reservation` | a-c |
+| e | `arm64: dts: exynos8895: CPU OPP tables and clocks` | d, voltages from §8.3 |
+| f | `arm64: dts: exynos8895: PSCI idle states` | — (can go first) |
+| g | `thermal: samsung: exynos_tmu: add exynos8895 multi-probe TMU` (+ binding) | — |
+| h | `arm64: dts: exynos8895: TMU + thermal zones + cooling maps` | e, g |
+| i | `arm64: dts: exynos8895: capacity-dmips-mhz, dynamic-power-coefficient` | e, measurements |
+| j | `config-dreamlte.sh`: CPU_FREQ/CPU_IDLE/THERMAL/EAS options | each step |
+
+Low risk to start with: **f** (idle) and **g** (TMU readout without
+trips), then the ACPM chain a-e.
+
+## 10. Vendor source map
+
+| Topic | File |
+|---|---|
+| CPU/idle/cpufreq/thermal DT | `vendor-kernel/arch/arm64/boot/dts/exynos/exynos8895.dtsi` (cpus ~L190-310, cpufreq ~L492, acpm ~L2436, devfreq ~L2484, TMU ~L4552, cpufreq-ufc ~L5071), `exynos8895-tmu-sensor-conf.dtsi`, `exynos8895-pm-domains.dtsi` |
+| cpufreq | `drivers/cpufreq/exynos-acme.c`, `exynos-ufc.c` |
+| ACPM | `drivers/soc/samsung/acpm/{acpm.c,acpm_ipc.c,acpm_ipc.h,fw_header/framework.h}`, `include/soc/samsung/acpm_ipc_ctrl.h` |
+| CAL / DVFS / fvmap / ECT | `drivers/soc/samsung/cal-if/{cal-if.c,acpm_dvfs.c,fvmap.c,vclk.c}`, `cal-if/exynos8895/*`, `drivers/soc/samsung/ect_parser.c`, `include/dt-bindings/clock/exynos8895.h` (ACPM_DVFS_* ids) |
+| idle / CPD / SICD | `drivers/cpuidle/cpuidle-exynos64.c`, `drivers/soc/samsung/exynos-powermode.c`, `cal-if/exynos8895/pmucal_cpu_exynos8895.h`, `arch/arm64/kernel/psci.c` (custom power states) |
+| suspend | `drivers/soc/samsung/exynos-pm.c` |
+| thermal | `drivers/thermal/samsung/exynos_tmu.c` (`exynos8895_tmu_*`) |
+| Mainline reuse | `linux/drivers/firmware/samsung/`, `drivers/mailbox/exynos-mailbox.c`, `drivers/clk/samsung/clk-acpm.c`, `arch/arm64/boot/dts/exynos/google/gs101.dtsi` (CPU OPP + ACPM pattern), `exynos850.dtsi` (mbox/SRAM nodes), `drivers/thermal/samsung/exynos_tmu.c`, `drivers/pmdomain/samsung/exynos-pm-domains.c` |

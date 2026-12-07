@@ -1,0 +1,111 @@
+mailbox: exynos: add exynos8895
+
+The Exynos8895 AP-to-APM mailbox (0x16440000) has the Exynos850 register
+layout: doorbell in INTGR0 bits [31:16], mask in INTMR1. Its bus clock
+comes from CMU_APM, which has no mainline driver; the bootloader leaves
+it running. Add a samsung,exynos8895-mbox compatible with the 850 layout
+and an optional pclk.
+
+Assisted-by: Claude (Anthropic)
+---
+ .../bindings/mailbox/google,gs101-mbox.yaml        | 15 +++++++++++++--
+ drivers/mailbox/exynos-mailbox.c                   | 22 +++++++++++++++++++++-
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/mailbox/google,gs101-mbox.yaml b/Documentation/devicetree/bindings/mailbox/google,gs101-mbox.yaml
+index c109c1f..952d848 100644
+--- a/Documentation/devicetree/bindings/mailbox/google,gs101-mbox.yaml
++++ b/Documentation/devicetree/bindings/mailbox/google,gs101-mbox.yaml
+@@ -23,6 +23,7 @@ properties:
+     enum:
+       - google,gs101-mbox
+       - samsung,exynos850-mbox
++      - samsung,exynos8895-mbox
+ 
+   reg:
+     maxItems: 1
+@@ -44,11 +45,21 @@ properties:
+ required:
+   - compatible
+   - reg
+-  - clocks
+-  - clock-names
+   - interrupts
+   - '#mbox-cells'
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          not:
++            contains:
++              const: samsung,exynos8895-mbox
++    then:
++      required:
++        - clocks
++        - clock-names
++
+ additionalProperties: false
+ 
+ examples:
+diff --git a/drivers/mailbox/exynos-mailbox.c b/drivers/mailbox/exynos-mailbox.c
+index bad1182..c42a5bf 100644
+--- a/drivers/mailbox/exynos-mailbox.c
++++ b/drivers/mailbox/exynos-mailbox.c
+@@ -43,6 +43,9 @@
+  *			interrupts.
+  * @num_chans:		number of channels the mailbox can support (hardware
+  *			capability).
++ * @pclk_optional:	the bus clock may be absent from the device tree, for
++ *			SoCs whose APM clock controller has no driver; the
++ *			bootloader leaves that clock running.
+  */
+ struct exynos_mbox_driver_data {
+ 	u32 intgr;
+@@ -50,6 +53,7 @@ struct exynos_mbox_driver_data {
+ 	u32 intmr;
+ 	u32 intmr_mask;
+ 	int num_chans;
++	bool pclk_optional;
+ };
+ 
+ /**
+@@ -72,6 +76,15 @@ static const struct exynos_mbox_driver_data exynos850_mbox_data = {
+ 	.num_chans = EXYNOS850_MBOX_CHAN_COUNT,
+ };
+ 
++static const struct exynos_mbox_driver_data exynos8895_mbox_data = {
++	.intgr = EXYNOS850_MBOX_INTGR0,
++	.intgr_shift = 16,
++	.intmr = EXYNOS850_MBOX_INTMR1,
++	.intmr_mask = EXYNOS850_MBOX_INTMR1_MASK,
++	.num_chans = EXYNOS850_MBOX_CHAN_COUNT,
++	.pclk_optional = true,
++};
++
+ static const struct exynos_mbox_driver_data exynos_gs101_mbox_data = {
+ 	.intgr = EXYNOS_MBOX_INTGR1,
+ 	.intgr_shift = 0,
+@@ -136,6 +149,10 @@ static const struct of_device_id exynos_mbox_match[] = {
+ 		.compatible = "samsung,exynos850-mbox",
+ 		.data = &exynos850_mbox_data
+ 	},
++	{
++		.compatible = "samsung,exynos8895-mbox",
++		.data = &exynos8895_mbox_data
++	},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, exynos_mbox_match);
+@@ -169,7 +186,10 @@ static int exynos_mbox_probe(struct platform_device *pdev)
+ 	if (IS_ERR(exynos_mbox->regs))
+ 		return PTR_ERR(exynos_mbox->regs);
+ 
+-	pclk = devm_clk_get_enabled(dev, "pclk");
++	if (data->pclk_optional)
++		pclk = devm_clk_get_optional_enabled(dev, "pclk");
++	else
++		pclk = devm_clk_get_enabled(dev, "pclk");
+ 	if (IS_ERR(pclk))
+ 		return dev_err_probe(dev, PTR_ERR(pclk),
+ 				     "Failed to enable clock.\n");

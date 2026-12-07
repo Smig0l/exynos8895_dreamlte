@@ -1,0 +1,330 @@
+thermal: samsung: add Exynos8895 TMU driver
+
+The Exynos8895 has two multi-probe TMU blocks: 6 probes at 0x10080000
+(big and little CPU clusters) and 7 at 0x10084000 (GPU, ISP, ...). Each
+probe has its own trim value (two-point, 25/85 C, on this SoC), and the
+9-bit codes of all probes are packed into the CURRENT_TEMP registers.
+The mainline exynos_tmu driver only knows single-probe TMUs.
+
+Register every probe as a thermal sensor (#thermal-sensor-cells = <1>,
+cell = probe index) for the DT thermal zones. The bootloader already
+enables the TMU with the vendor settings (vref and slope from the fuses),
+so the driver only reads it; it turns the sensing core on only if it was
+left off. Zones are polled: no threshold interrupts and no hardware trip.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/thermal/samsung/exynos8895-tmu.c           |  219 ++++++++++++++++++++
+ drivers/thermal/samsung/Kconfig                    |   11 +
+ drivers/thermal/samsung/Makefile                   |    1 
+ .../bindings/thermal/samsung,exynos8895-tmu.yaml   |   49 ++++
+ 4 files changed, 280 insertions(+)
+
+diff --git a/drivers/thermal/samsung/exynos8895-tmu.c b/drivers/thermal/samsung/exynos8895-tmu.c
+new file mode 100644
+index 0000000..10e3748
+--- /dev/null
++++ b/drivers/thermal/samsung/exynos8895-tmu.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Exynos8895 thermal management unit (TMU)
++ *
++ * The Exynos8895 has two TMU blocks, each with several temperature probes:
++ * 6 at 0x10080000 (CPU clusters) and 7 at 0x10084000 (GPU, ISP, ...).
++ * Every probe has its own trim value in a TRIMINFO register, and the
++ * current codes of all probes are packed, 9 bits each, into the
++ * CURRENT_TEMP registers.
++ *
++ * Each probe is one thermal sensor (#thermal-sensor-cells = <1>, the cell
++ * is the probe index), so the thermal zones choose the probes they use.
++ * The bootloader already enables the TMU; this driver only reads it, and
++ * turns the sensing core on only if it was left off. Thermal zones are
++ * polled: no threshold interrupts or hardware trip are set up.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#include "../thermal_hwmon.h"
++
++#define TMU_TRIMINFO(p)			(0x00 + 4 * (p))
++#define TRIMINFO_ERROR1			GENMASK(8, 0)	/* code at 25 C */
++#define TRIMINFO_ERROR2			GENMASK(17, 9)	/* code at 85 C */
++#define TRIMINFO0_VREF_SEL		GENMASK(22, 18)
++#define TRIMINFO0_TWO_POINT		BIT(23)
++#define TRIMINFO1_SLOPE_SEL		GENMASK(21, 18)
++
++#define TMU_CONTROL			0x20
++#define CONTROL_CORE_EN			BIT(0)
++#define CONTROL_BUF_SLOPE_SEL		GENMASK(11, 8)
++#define CONTROL_REF_VOLTAGE		GENMASK(28, 24)
++
++#define TMU_CONTROL1			0x24
++#define CONTROL1_NUM_PROBE		GENMASK(18, 16)	/* probes - 1 */
++
++#define TMU_CURRENT_TEMP		0x40
++#define TEMP_CODE_BITS			9
++#define TEMP_CODE_MASK			GENMASK(8, 0)
++
++#define TMU_MAX_PROBES			8
++#define FIRST_POINT_MC			25000
++#define SECOND_POINT_MC			85000
++#define DEFAULT_ERROR1			55	/* vendor efuse default */
++
++struct exynos8895_tmu;
++
++struct exynos8895_tmu_probe {
++	struct exynos8895_tmu *tmu;
++	unsigned int id;
++	int error1;
++	int error2;		/* 0: one-point trimming */
++};
++
++struct exynos8895_tmu {
++	void __iomem *base;
++	unsigned int num_probes;
++	struct exynos8895_tmu_probe probes[TMU_MAX_PROBES];
++};
++
++static u32 exynos8895_tmu_read_code(struct exynos8895_tmu_probe *p)
++{
++	unsigned int reg, shift;
++
++	/* Probes 0-1 are in the first register, then three per register. */
++	if (p->id < 2) {
++		reg = TMU_CURRENT_TEMP;
++		shift = TEMP_CODE_BITS * p->id;
++	} else {
++		reg = TMU_CURRENT_TEMP + 4 * ((p->id - 2) / 3 + 1);
++		shift = TEMP_CODE_BITS * ((p->id - 2) % 3);
++	}
++
++	return (readl(p->tmu->base + reg) >> shift) & TEMP_CODE_MASK;
++}
++
++static int exynos8895_tmu_code_to_mc(struct exynos8895_tmu_probe *p, u32 code)
++{
++	int delta = (int)code - p->error1;
++
++	if (p->error2)
++		return delta * (SECOND_POINT_MC - FIRST_POINT_MC) /
++		       (p->error2 - p->error1) + FIRST_POINT_MC;
++
++	return delta * 1000 + FIRST_POINT_MC;
++}
++
++static int exynos8895_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct exynos8895_tmu_probe *p = thermal_zone_device_priv(tz);
++
++	*temp = exynos8895_tmu_code_to_mc(p, exynos8895_tmu_read_code(p));
++
++	return 0;
++}
++
++static const struct thermal_zone_device_ops exynos8895_tmu_ops = {
++	.get_temp = exynos8895_tmu_get_temp,
++};
++
++static void exynos8895_tmu_enable(struct device *dev,
++				  struct exynos8895_tmu *tmu)
++{
++	u32 trim0, trim1, con;
++
++	con = readl(tmu->base + TMU_CONTROL);
++	if (con & CONTROL_CORE_EN)
++		return;
++
++	/* Reference voltage and buffer slope come from the fuses. */
++	trim0 = readl(tmu->base + TMU_TRIMINFO(0));
++	trim1 = readl(tmu->base + TMU_TRIMINFO(1));
++	con &= ~(CONTROL_REF_VOLTAGE | CONTROL_BUF_SLOPE_SEL);
++	con |= FIELD_PREP(CONTROL_REF_VOLTAGE,
++			  FIELD_GET(TRIMINFO0_VREF_SEL, trim0));
++	con |= FIELD_PREP(CONTROL_BUF_SLOPE_SEL,
++			  FIELD_GET(TRIMINFO1_SLOPE_SEL, trim1));
++	con |= CONTROL_CORE_EN;
++	writel(con, tmu->base + TMU_CONTROL);
++
++	/* Give every probe time for a first conversion. */
++	usleep_range(1000, 2000);
++	dev_info(dev, "sensing core was off, enabled it (control 0x%08x)\n",
++		 con);
++}
++
++static int exynos8895_tmu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct exynos8895_tmu *tmu;
++	bool two_point;
++	unsigned int i;
++	int zones = 0;
++
++	tmu = devm_kzalloc(dev, sizeof(*tmu), GFP_KERNEL);
++	if (!tmu)
++		return -ENOMEM;
++
++	tmu->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(tmu->base))
++		return PTR_ERR(tmu->base);
++
++	tmu->num_probes = FIELD_GET(CONTROL1_NUM_PROBE,
++				    readl(tmu->base + TMU_CONTROL1)) + 1;
++	two_point = readl(tmu->base + TMU_TRIMINFO(0)) & TRIMINFO0_TWO_POINT;
++
++	exynos8895_tmu_enable(dev, tmu);
++
++	for (i = 0; i < tmu->num_probes; i++) {
++		struct exynos8895_tmu_probe *p = &tmu->probes[i];
++		u32 trim = readl(tmu->base + TMU_TRIMINFO(i));
++
++		p->tmu = tmu;
++		p->id = i;
++		p->error1 = FIELD_GET(TRIMINFO_ERROR1, trim);
++		if (two_point)
++			p->error2 = FIELD_GET(TRIMINFO_ERROR2, trim);
++		if (!p->error1) {
++			/* Unfused probe: one-point with the default value. */
++			p->error1 = DEFAULT_ERROR1;
++			p->error2 = 0;
++		} else if (p->error2 && p->error2 <= p->error1) {
++			p->error2 = 0;
++		}
++	}
++
++	for (i = 0; i < tmu->num_probes; i++) {
++		struct exynos8895_tmu_probe *p = &tmu->probes[i];
++		struct thermal_zone_device *tzd;
++		u32 code = exynos8895_tmu_read_code(p);
++
++		dev_info(dev, "probe %u: trim %d/%d, code %u = %d mC\n", i,
++			 p->error1, p->error2, code,
++			 exynos8895_tmu_code_to_mc(p, code));
++
++		tzd = devm_thermal_of_zone_register(dev, i, p,
++						    &exynos8895_tmu_ops);
++		if (IS_ERR(tzd)) {
++			if (PTR_ERR(tzd) == -ENODEV)
++				continue;	/* no thermal zone uses it */
++			return dev_err_probe(dev, PTR_ERR(tzd),
++					     "probe %u: zone register failed\n",
++					     i);
++		}
++
++		if (devm_thermal_add_hwmon_sysfs(dev, tzd))
++			dev_warn(dev, "probe %u: no hwmon sysfs\n", i);
++		zones++;
++	}
++
++	dev_info(dev, "%u probes, %s trimming, %d thermal zones\n",
++		 tmu->num_probes, two_point ? "two-point" : "one-point", zones);
++
++	return 0;
++}
++
++static const struct of_device_id exynos8895_tmu_match[] = {
++	{ .compatible = "samsung,exynos8895-tmu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos8895_tmu_match);
++
++static struct platform_driver exynos8895_tmu_driver = {
++	.driver = {
++		.name = "exynos8895-tmu",
++		.of_match_table = exynos8895_tmu_match,
++	},
++	.probe = exynos8895_tmu_probe,
++};
++module_platform_driver(exynos8895_tmu_driver);
++
++MODULE_DESCRIPTION("Samsung Exynos8895 TMU driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/thermal/samsung/Kconfig b/drivers/thermal/samsung/Kconfig
+index f63eeae..321bb3e 100644
+--- a/drivers/thermal/samsung/Kconfig
++++ b/drivers/thermal/samsung/Kconfig
+@@ -29,3 +29,14 @@ config EXYNOS_ACPM_THERMAL
+ 
+ 	  Select this if you want to monitor device temperature and enable
+ 	  thermal mitigation on Samsung Exynos ACPM based devices.
++
++config EXYNOS8895_THERMAL
++	tristate "Exynos8895 thermal management unit driver"
++	depends on THERMAL_OF
++	depends on HAS_IOMEM
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	help
++	  Support for the two multi-probe TMU blocks of the Samsung Exynos8895
++	  SoC. Each probe is a thermal sensor; the thermal zones in the device
++	  tree choose the probes they use. The bootloader sets the TMU up and
++	  the driver only reads the temperatures, which the thermal zones poll.
+diff --git a/drivers/thermal/samsung/Makefile b/drivers/thermal/samsung/Makefile
+index daed806..096250d 100644
+--- a/drivers/thermal/samsung/Makefile
++++ b/drivers/thermal/samsung/Makefile
+@@ -6,3 +6,4 @@ obj-$(CONFIG_EXYNOS_THERMAL)			+= exynos_thermal.o
+ exynos_thermal-y				:= exynos_tmu.o
+ obj-$(CONFIG_EXYNOS_ACPM_THERMAL)		+= exynos_acpm_thermal.o
+ exynos_acpm_thermal-y				:= acpm-tmu.o
++obj-$(CONFIG_EXYNOS8895_THERMAL)		+= exynos8895-tmu.o
+diff --git a/Documentation/devicetree/bindings/thermal/samsung,exynos8895-tmu.yaml b/Documentation/devicetree/bindings/thermal/samsung,exynos8895-tmu.yaml
+new file mode 100644
+index 0000000..c1e0c81
+--- /dev/null
++++ b/Documentation/devicetree/bindings/thermal/samsung,exynos8895-tmu.yaml
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/thermal/samsung,exynos8895-tmu.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Samsung Exynos8895 Thermal Management Unit (TMU)
++
++maintainers:
++  - Krzysztof Kozlowski <krzk@kernel.org>
++
++description: |
++  The Exynos8895 has two TMU blocks with several temperature probes each.
++  Every probe has its own trimming value. The sensor cell is the probe
++  index, so a thermal zone uses one probe.
++
++allOf:
++  - $ref: thermal-sensor.yaml#
++
++properties:
++  compatible:
++    const: samsung,exynos8895-tmu
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  "#thermal-sensor-cells":
++    const: 1
++
++required:
++  - compatible
++  - reg
++  - "#thermal-sensor-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++
++    thermal-sensor@10080000 {
++        compatible = "samsung,exynos8895-tmu";
++        reg = <0x10080000 0x400>;
++        interrupts = <GIC_SPI 451 IRQ_TYPE_LEVEL_HIGH>;
++        #thermal-sensor-cells = <1>;
++    };

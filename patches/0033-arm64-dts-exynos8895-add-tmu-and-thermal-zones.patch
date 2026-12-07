@@ -1,0 +1,397 @@
+arm64: dts: exynos8895: add TMU and thermal zones
+
+Add the two TMU blocks and thermal zones for the probes the vendor kernel
+uses: big cluster (probe 0, throttle at 83 C; probes 2-5, which the vendor
+reads 20 C lower, at 103 C), little cluster (86 C), GPU and ISP (critical
+only, no cooling device yet). Every zone has a critical trip (110 C, 115 C
+for the big core probes as the vendor hardware trip). The cluster zones
+throttle their cpufreq cooling device with step_wise.
+
+With throttling in place, the top big (1807-2314 MHz) and little
+(1690 MHz) OPPs no longer need to be turbo-mode.
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi |  247 +++++++++++++++++++++++++++-
+ 1 file changed, 237 insertions(+), 10 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index e0902eb..e5e659f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -8,6 +8,7 @@
+ #include <dt-bindings/clock/samsung,exynos8895.h>
+ #include <dt-bindings/clock/samsung,exynos8895-acpm.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/thermal/thermal.h>
+ 
+ / {
+ 	compatible = "samsung,exynos8895";
+@@ -78,6 +79,7 @@
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu5: cpu@1 {
+@@ -89,6 +91,7 @@
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu6: cpu@2 {
+@@ -100,6 +103,7 @@
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu7: cpu@3 {
+@@ -111,6 +115,7 @@
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu0: cpu@100 {
+@@ -122,6 +127,7 @@
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu1: cpu@101 {
+@@ -133,6 +139,7 @@
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu2: cpu@102 {
+@@ -144,6 +151,7 @@
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu3: cpu@103 {
+@@ -155,6 +163,7 @@
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			#cooling-cells = <2>;
+ 		};
+ 	};
+ 
+@@ -171,8 +180,6 @@
+ 	 * Big cluster (Mongoose M2, cpu4-7), ACPM DVFS domain CPUCL0.
+ 	 * The APM firmware sets the real voltage (per-chip ASV). These are the
+ 	 * values one SM-G950F reported in its fvmap, for the energy model only.
+-	 * Until thermal throttling exists, the top levels are turbo-mode: off
+-	 * unless /sys/devices/system/cpu/cpufreq/boost is 1.
+ 	 */
+ 	cpucl0_opp_table: opp-table-0 {
+ 		compatible = "operating-points-v2";
+@@ -230,35 +237,30 @@
+ 			opp-hz = /bits/ 64 <1807000000>;
+ 			opp-microvolt = <825000>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 
+ 		opp-1937000000 {
+ 			opp-hz = /bits/ 64 <1937000000>;
+ 			opp-microvolt = <862500>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 
+ 		opp-2002000000 {
+ 			opp-hz = /bits/ 64 <2002000000>;
+ 			opp-microvolt = <881250>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 
+ 		opp-2158000000 {
+ 			opp-hz = /bits/ 64 <2158000000>;
+ 			opp-microvolt = <925000>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 
+ 		opp-2314000000 {
+ 			opp-hz = /bits/ 64 <2314000000>;
+ 			opp-microvolt = <981250>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 	};
+ 
+@@ -266,8 +268,6 @@
+ 	 * Little cluster (Cortex-A53, cpu0-3), ACPM DVFS domain CPUCL1.
+ 	 * The APM firmware sets the real voltage (per-chip ASV). These are the
+ 	 * values one SM-G950F reported in its fvmap, for the energy model only.
+-	 * Until thermal throttling exists, the top levels are turbo-mode: off
+-	 * unless /sys/devices/system/cpu/cpufreq/boost is 1.
+ 	 */
+ 	cpucl1_opp_table: opp-table-1 {
+ 		compatible = "operating-points-v2";
+@@ -325,7 +325,6 @@
+ 			opp-hz = /bits/ 64 <1690000000>;
+ 			opp-microvolt = <1062500>;
+ 			clock-latency-ns = <500000>;
+-			turbo-mode;
+ 		};
+ 	};
+ 
+@@ -409,6 +408,20 @@
+ 				     <GIC_SPI 466 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		tmu_top: thermal-sensor@10080000 {
++			compatible = "samsung,exynos8895-tmu";
++			reg = <0x10080000 0x400>;
++			interrupts = <GIC_SPI 451 IRQ_TYPE_LEVEL_HIGH>;
++			#thermal-sensor-cells = <1>;
++		};
++
++		tmu_sub: thermal-sensor@10084000 {
++			compatible = "samsung,exynos8895-tmu";
++			reg = <0x10084000 0x400>;
++			interrupts = <GIC_SPI 452 IRQ_TYPE_LEVEL_HIGH>;
++			#thermal-sensor-cells = <1>;
++		};
++
+ 		gic: interrupt-controller@10201000 {
+ 			compatible = "arm,gic-400";
+ 			reg = <0x10201000 0x1000>,
+@@ -1866,6 +1879,220 @@
+ 		};
+ 	};
+ 
++	thermal-zones {
++		/* Big cluster (M2), main probe. The vendor kernel throttles at 83 C. */
++		big0-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 0>;
++
++			trips {
++				big0_alert: big0-alert {
++					temperature = <83000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				big0-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&big0_alert>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		/*
++		 * Other big cluster probes: the vendor kernel counts them 20 C
++		 * lower ("balance" mode), so they throttle at 103 C. 115 C is
++		 * its hardware trip.
++		 */
++		big1-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 2>;
++
++			trips {
++				big1_alert: big1-alert {
++					temperature = <103000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				big1-critical {
++					temperature = <115000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&big1_alert>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		big2-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 3>;
++
++			trips {
++				big2_alert: big2-alert {
++					temperature = <103000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				big2-critical {
++					temperature = <115000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&big2_alert>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		big3-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 4>;
++
++			trips {
++				big3_alert: big3-alert {
++					temperature = <103000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				big3-critical {
++					temperature = <115000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&big3_alert>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		big4-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 5>;
++
++			trips {
++				big4_alert: big4-alert {
++					temperature = <103000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				big4-critical {
++					temperature = <115000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&big4_alert>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		/* Little cluster (A53) */
++		little-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_top 1>;
++
++			trips {
++				little_alert: little-alert {
++					temperature = <86000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++
++				little-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&little_alert>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		/* No GPU driver yet: only a critical trip */
++		gpu-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_sub 0>;
++
++			trips {
++				gpu-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++		};
++
++		isp0-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_sub 1>;
++
++			trips {
++				isp0-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++		};
++
++		isp1-thermal {
++			polling-delay-passive = <100>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_sub 2>;
++
++			trips {
++				isp1-critical {
++					temperature = <110000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++		};
++	};
++
+ 	timer {
+ 		compatible = "arm,armv8-timer";
+ 		/* Hypervisor Virtual Timer interrupt is not wired to GIC */

@@ -1,0 +1,320 @@
+arm64: dts: exynos8895: add ACPM and CPU frequency tables
+
+Add the AP-to-APM mailbox, the APM SRAM and the ACPM node, and give
+every CPU its ACPM DVFS clock (CPUCL0 = big M2 cpu4-7, CPUCL1 = A53
+cpu0-3) and an OPP table, for cpufreq-dt.
+
+The frequencies are the vendor kernel's cpufreq tables (little 455-1690
+MHz, big 741-2314 MHz). The firmware sets the real per-chip voltage; the
+opp-microvolt values are one phone's fvmap (APM SRAM 0x9400), for the
+energy model. Without thermal throttling, the big levels above 1703 MHz
+and little 1690 MHz are turbo-mode, used only with cpufreq boost on.
+
+Assisted-by: Claude (Anthropic)
+---
+ Documentation/devicetree/bindings/sram/sram.yaml |   2 +
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi       | 200 +++++++++++++++++++++++
+ 2 files changed, 202 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sram/sram.yaml b/Documentation/devicetree/bindings/sram/sram.yaml
+index 6ee0b14..5ac3ebf 100644
+--- a/Documentation/devicetree/bindings/sram/sram.yaml
++++ b/Documentation/devicetree/bindings/sram/sram.yaml
+@@ -45,6 +45,7 @@ properties:
+         - qcom,shikra-imem
+         - rockchip,rk3288-pmu-sram
+         - samsung,exynos850-acpm-sram
++        - samsung,exynos8895-acpm-sram
+ 
+   reg:
+     maxItems: 1
+@@ -162,6 +163,7 @@ if:
+             - qcom,rpm-msg-ram
+             - rockchip,rk3288-pmu-sram
+             - samsung,exynos850-acpm-sram
++        - samsung,exynos8895-acpm-sram
+ then:
+   required:
+     - "#address-cells"
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 2fee056..5956742 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <dt-bindings/clock/samsung,exynos8895.h>
++#include <dt-bindings/clock/samsung,exynos8895-acpm.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ 
+ / {
+@@ -72,56 +73,243 @@
+ 			device_type = "cpu";
+ 			compatible = "samsung,mongoose-m2";
+ 			reg = <0x0>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl0_opp_table>;
+ 		};
+ 
+ 		cpu5: cpu@1 {
+ 			device_type = "cpu";
+ 			compatible = "samsung,mongoose-m2";
+ 			reg = <0x1>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl0_opp_table>;
+ 		};
+ 
+ 		cpu6: cpu@2 {
+ 			device_type = "cpu";
+ 			compatible = "samsung,mongoose-m2";
+ 			reg = <0x2>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl0_opp_table>;
+ 		};
+ 
+ 		cpu7: cpu@3 {
+ 			device_type = "cpu";
+ 			compatible = "samsung,mongoose-m2";
+ 			reg = <0x3>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl0_opp_table>;
+ 		};
+ 
+ 		cpu0: cpu@100 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a53";
+ 			reg = <0x100>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl1_opp_table>;
+ 		};
+ 
+ 		cpu1: cpu@101 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a53";
+ 			reg = <0x101>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl1_opp_table>;
+ 		};
+ 
+ 		cpu2: cpu@102 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a53";
+ 			reg = <0x102>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl1_opp_table>;
+ 		};
+ 
+ 		cpu3: cpu@103 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a53";
+ 			reg = <0x103>;
++			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
+ 			enable-method = "psci";
++			operating-points-v2 = <&cpucl1_opp_table>;
++		};
++	};
++
++	firmware {
++		acpm_ipc: power-management {
++			compatible = "samsung,exynos8895-acpm-ipc";
++			#clock-cells = <1>;
++			mboxes = <&ap2apm_mailbox>;
++			shmem = <&apm_sram>;
++		};
++	};
++
++	/*
++	 * Big cluster (Mongoose M2, cpu4-7), ACPM DVFS domain CPUCL0.
++	 * The APM firmware sets the real voltage (per-chip ASV). These are the
++	 * values one SM-G950F reported in its fvmap, for the energy model only.
++	 * Until thermal throttling exists, the top levels are turbo-mode: off
++	 * unless /sys/devices/system/cpu/cpufreq/boost is 1.
++	 */
++	cpucl0_opp_table: opp-table-0 {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-741000000 {
++			opp-hz = /bits/ 64 <741000000>;
++			opp-microvolt = <631250>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-858000000 {
++			opp-hz = /bits/ 64 <858000000>;
++			opp-microvolt = <650000>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-962000000 {
++			opp-hz = /bits/ 64 <962000000>;
++			opp-microvolt = <662500>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1066000000 {
++			opp-hz = /bits/ 64 <1066000000>;
++			opp-microvolt = <675000>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1170000000 {
++			opp-hz = /bits/ 64 <1170000000>;
++			opp-microvolt = <693750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1261000000 {
++			opp-hz = /bits/ 64 <1261000000>;
++			opp-microvolt = <712500>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1469000000 {
++			opp-hz = /bits/ 64 <1469000000>;
++			opp-microvolt = <743750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1703000000 {
++			opp-hz = /bits/ 64 <1703000000>;
++			opp-microvolt = <793750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1807000000 {
++			opp-hz = /bits/ 64 <1807000000>;
++			opp-microvolt = <825000>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
++		};
++
++		opp-1937000000 {
++			opp-hz = /bits/ 64 <1937000000>;
++			opp-microvolt = <862500>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
++		};
++
++		opp-2002000000 {
++			opp-hz = /bits/ 64 <2002000000>;
++			opp-microvolt = <881250>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
++		};
++
++		opp-2158000000 {
++			opp-hz = /bits/ 64 <2158000000>;
++			opp-microvolt = <925000>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
++		};
++
++		opp-2314000000 {
++			opp-hz = /bits/ 64 <2314000000>;
++			opp-microvolt = <981250>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
++		};
++	};
++
++	/*
++	 * Little cluster (Cortex-A53, cpu0-3), ACPM DVFS domain CPUCL1.
++	 * The APM firmware sets the real voltage (per-chip ASV). These are the
++	 * values one SM-G950F reported in its fvmap, for the energy model only.
++	 * Until thermal throttling exists, the top levels are turbo-mode: off
++	 * unless /sys/devices/system/cpu/cpufreq/boost is 1.
++	 */
++	cpucl1_opp_table: opp-table-1 {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-455000000 {
++			opp-hz = /bits/ 64 <455000000>;
++			opp-microvolt = <618750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-598000000 {
++			opp-hz = /bits/ 64 <598000000>;
++			opp-microvolt = <643750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-715000000 {
++			opp-hz = /bits/ 64 <715000000>;
++			opp-microvolt = <675000>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-832000000 {
++			opp-hz = /bits/ 64 <832000000>;
++			opp-microvolt = <712500>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-949000000 {
++			opp-hz = /bits/ 64 <949000000>;
++			opp-microvolt = <743750>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1053000000 {
++			opp-hz = /bits/ 64 <1053000000>;
++			opp-microvolt = <775000>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1248000000 {
++			opp-hz = /bits/ 64 <1248000000>;
++			opp-microvolt = <831250>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1456000000 {
++			opp-hz = /bits/ 64 <1456000000>;
++			opp-microvolt = <937500>;
++			clock-latency-ns = <500000>;
++		};
++
++		opp-1690000000 {
++			opp-hz = /bits/ 64 <1690000000>;
++			opp-microvolt = <1062500>;
++			clock-latency-ns = <500000>;
++			turbo-mode;
+ 		};
+ 	};
+ 
+@@ -1631,6 +1819,13 @@
+ 			clock-names = "oscclk";
+ 		};
+ 
++		ap2apm_mailbox: mailbox@16440000 {
++			compatible = "samsung,exynos8895-mbox";
++			reg = <0x16440000 0x1000>;
++			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
++			#mbox-cells = <0>;
++		};
++
+ 		pmu_system_controller: system-controller@16480000 {
+ 			compatible = "samsung,exynos8895-pmu",
+ 				     "samsung,exynos7-pmu", "syscon";
+@@ -1648,6 +1843,11 @@
+ 				interrupts = <GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>;
+ 			};
+ 		};
++
++		apm_sram: sram@16500000 {
++			compatible = "samsung,exynos8895-acpm-sram";
++			reg = <0x16500000 0xb400>;
++		};
+ 	};
+ 
+ 	timer {
