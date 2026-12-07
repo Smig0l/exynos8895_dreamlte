@@ -21,7 +21,7 @@ top of clean upstream checkouts.
 | Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
 | Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no DECON/DSIM KMS driver); the GPU renders into it |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
-| Touchscreen | ✅ works | s6sy761 |
+| Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event and was absent; patch 0039 resets it then (tested by emptying the event queue and binding again) |
 | Buttons | ✅ works | Power: short = display on/off, 2 s hold = power off. Volume = brightness (`s8-displayd`) |
 | Power off / reboot | ✅ works | Power off waits for the key release and stays halted while a charger is plugged in (patches 0013–0015) |
 | USB gadget | ✅ works | CDC NCM network (always on) + CDC ACM serial (optional, off by default) |
@@ -230,6 +230,7 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0036-arm64-dts-exynos8895-add-mali-g71-gpu.patch` | `gpu@13900000` (Mali-G71, Panfrost), IRQs, ACPM `DVFS_G3D` clock |
 | `0037-arm64-dts-exynos8895-add-gpu-opp-table.patch` | GPU OPPs 260–546 MHz (devfreq), `#cooling-cells` |
 | `0038-arm64-dts-exynos8895-throttle-the-gpu.patch` | Passive trip at 88 °C on the GPU zone, cooling map to the GPU devfreq |
+| `0039-input-s6sy761-reset-the-controller-if-it-missed-the-boot-event.patch` | Touch: software reset + wait when the boot-complete event is missing (warm reboot, placeholder supplies), as the vendor driver does |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 

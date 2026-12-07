@@ -1,0 +1,108 @@
+Input: s6sy761 - reset the controller if it missed the boot event
+
+On boards whose touch supplies are placeholders (exynos8895-dreamlte:
+the LDOs are set up before Linux and never switched), the controller is
+not power cycled by the driver. After a warm reboot it has been running
+all along, its event stack is empty, and the "boot complete" check in
+s6sy761_power_on() fails with -ENODEV, so the touchscreen is missing on
+some boots.
+
+When the first event is not "boot complete", send the software reset
+command (0x12) and poll for the event again (100 ms, then up to 25 reads
+20 ms apart), as the vendor sec_ts driver does after a reset.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -18,6 +18,7 @@
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
+ #define S6SY761_SENSE_OFF		0x11
++#define S6SY761_SW_RESET		0x12
+ #define S6SY761_TOUCH_FUNCTION		0x30 /* R/W for get/set */
+ #define S6SY761_FIRMWARE_INTEGRITY	0x21
+ #define S6SY761_PANEL_INFO		0x23
+@@ -288,12 +289,41 @@
+ };
+ ATTRIBUTE_GROUPS(s6sy761_sysfs);
+ 
+-static int s6sy761_power_on(struct s6sy761_data *sdata)
++/*
++ * Pop events until the "boot complete" info event shows up, at most
++ * @tries reads 20 ms apart.
++ */
++static int s6sy761_wait_boot_complete(struct s6sy761_data *sdata, int tries)
+ {
+ 	u8 buffer[S6SY761_EVENT_SIZE];
+ 	u8 event;
+ 	int ret;
+ 
++	for (;;) {
++		ret = i2c_smbus_read_i2c_block_data(sdata->client,
++						    S6SY761_READ_ONE_EVENT,
++						    S6SY761_EVENT_SIZE,
++						    buffer);
++		if (ret < 0)
++			return ret;
++
++		event = (buffer[0] >> 2) & 0xf;
++		if ((event == S6SY761_EVENT_INFO ||
++		     event == S6SY761_EVENT_VENDOR_INFO) &&
++		    buffer[1] == S6SY761_INFO_BOOT_COMPLETE)
++			return 0;
++
++		if (--tries <= 0)
++			return -ENODEV;
++
++		msleep(20);
++	}
++}
++
++static int s6sy761_power_on(struct s6sy761_data *sdata)
++{
++	int ret;
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+ 	if (ret)
+@@ -302,20 +332,26 @@
+ 	msleep(140);
+ 
+ 	/* double check whether the touch is functional */
+-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+-					    S6SY761_READ_ONE_EVENT,
+-					    S6SY761_EVENT_SIZE,
+-					    buffer);
+-	if (ret < 0)
+-		return ret;
+-
+-	event = (buffer[0] >> 2) & 0xf;
++	ret = s6sy761_wait_boot_complete(sdata, 1);
++	if (ret == -ENODEV) {
++		/*
++		 * Without real supplies (the regulators are placeholders on
++		 * some boards) the controller is not power cycled: after a
++		 * warm reboot it has been running all along and its event
++		 * stack no longer holds the boot complete event. A software
++		 * reset brings it back, as the vendor driver does.
++		 */
++		dev_info(&sdata->client->dev,
++			 "no boot complete event, resetting the controller\n");
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SW_RESET);
++		if (ret < 0)
++			return ret;
+ 
+-	if ((event != S6SY761_EVENT_INFO &&
+-	     event != S6SY761_EVENT_VENDOR_INFO) ||
+-	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++		msleep(100);
++		ret = s6sy761_wait_boot_complete(sdata, 25);
+ 	}
++	if (ret)
++		return ret;
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+ 	if (ret < 0)
