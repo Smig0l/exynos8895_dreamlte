@@ -327,3 +327,46 @@ What the driver must provide for GPU rendering on the monitor:
 
 While waiting for M7, the pixman path (`S8_RENDERER=pixman s8-desktop`) is
 the fallback if the GPU-to-DP import turns out to be a problem.
+
+## Decision (2026-12-07): DP driver next, panel later on the same code
+
+The panel stays on simpledrm, which copies every frame on the CPU (about one
+core while scrolling, HANDOFF-DISPLAY.md "Limits and next steps"). The user
+chose the DP/DECON2 driver over the quick DT fix for simpledrm. Write the
+DECON and DPP parts so that DECON0 + DPP G0 (the panel path S-Boot set up)
+can use them later: a zero-copy panel CRTC that only repoints the DPP base
+address and uses the DECON0 vblank, leaving S-Boot's DSIM/panel setup alone.
+Start: milestone M0 (register reads, phone only).
+
+## M0 result (2026-12-07): register reads, phone only
+
+`scripts/dpu-m0-read.sh` (run on the phone, read-only, `busybox devmem`;
+it checks each power domain and clock gate before reading a block). Kernel
+#42 with sway running on simpledrm. Nothing hung.
+
+| block | reads | meaning |
+|---|---|---|
+| PMU | pd_dpu0 0x16484064 = 0x3000F, pd_dpu1 0x16484084 = 0x3000F, PMU+0x72C = 0 | both DPU domains **on**; the DP PHY is still **isolated** (bit 0 = 0) |
+| CMU_DPU0 | gates 0x2000-0x2100 all 0x00200000, QCH 0x003F0003 | everything on (CG_VAL), automatic Q-channels |
+| DECON0 (0x12860000) | GLOBAL_CONTROL 0x113, SRAM_SHARE 0x30 = 0x01001000, BG 0x200 = 0x0B9005A0 (1440×2960), WIN_EN 0x214 = 0x00100000, CHMAP 0x218 = 0x00500000 | running; **only window 5** is on, fed by DECON channel 5 |
+| DECON0 win5 | CTRL0 0x102, CTRL1 0, END 0x0B8F059F | **WIN_FUNC 1 = PD_FUNC_COPY** (no blending: alpha ignored), alpha-mult src 2. Windows 0-4: CTRL0 0x300, off |
+| DPU DMA (0x128B0000) | CH_MAP 0x99; ch1 (0x128B1000 = vendor `idma_g0`): EN 0x4, IN_CON 0x02000000 (format 0 = ARGB8888), SRC/IMG 0x0B9005A0, **BASE_Y 0xCC000000**; ch2-6 off | the panel scans out of **G0**; G1 (ch2) is free for DP |
+| SysMMU DPU0/1/2 (0x12900000/10000/20000) | CTRL 0x4, CFG 0x20000, PT_BASE 0, VERSION 0x70000011 | **all bypassed** (CTRL bit 0 = 0), v7.0: the DP plane can scan physical CMA addresses |
+| CMU_DPU1 (0x12A00000) | +0x0 0xFFF, PLL_CON0_PLL_DPU (+0x140) **0**, MUX BUSD/BUSP_USER (+0x100/+0x120) 0, DIV_DECON2 (+0x1800) 0, gates 0x00200000, QCH 0x003F0003 | **PLL_DPU off**, the DPU1 bus muxes on OSCCLK: the driver must set up PLL_DPU, the user muxes and the DECON2 divider |
+| DECON2 (0x12A40000) | GLOBAL_CONTROL 0x20, DISPIF 0x140 = 7, sizes 0x160/0x164 = 0x10001/1, IRQ 0x40 = 0, SRAM_SHARE 0x30 = 0 | idle at reset values; readable |
+| FSYS0 DP_LINK gates | 0x1100202C/0x11002030 = 0x00300000 (manual, on), QCH 0x3008 0x003F0003 | S-Boot leaves them on. Mainline clk-exynos8895 has these gates: the driver must claim them, or they go off once `clk_ignore_unused` is dropped |
+| DP TX (0x11090000) | 0x0/0x4/0x8/0x100 = 0, 0x104 = 1, 0x608 = 0, 0x900/0x904 = 0, 0x9A0 = 0x154 | readable, at reset |
+
+Consequences:
+
+- **Risk 1/2 (shared windows, SRAM_SHARE):** DECON0 SRAM_SHARE = 0x01001000.
+  Decode it against `SRAM_SHARE_ENABLE` bits before writing DECON2's 0x30.
+  Use window 3 + DPP G1 (ch2) for DP, as the vendor does, and never touch
+  window 5 or ch1.
+- **Risk 5:** confirmed, PLL_DPU is off. M1 has to add CMU_DPU1 (PLL_DPU,
+  `MUX_CLKCMU_DPU1_BUSD/BUSP_USER`, `DIV_CLKCMU_DPU1_DECON2`, the DECON2
+  ACLK/VCLK gates 0x2020/0x2024) to clk-exynos8895, plus CMU_TOP's
+  `CLKCMU_DPU1` source if it is not running.
+- **IOMMU:** none needed while the sysmmus stay in bypass.
+- **simpledrm quick fix** (HANDOFF-DISPLAY.md): `format = "x8r8g8b8"` is safe,
+  because window 5 copies without blending.

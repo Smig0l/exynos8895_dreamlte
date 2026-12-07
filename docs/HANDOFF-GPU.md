@@ -342,9 +342,21 @@ copied to the phone by hand for now):
 Tested: `systemctl start s8-desktop` → bar + foot + wvkbd shown, keyboard
 toggle works, `systemctl stop` brings getty back. Not tested yet: typing on
 wvkbd by touch, a USB keyboard/mouse in the session, s8-displayd blanking
-while sway runs. Next for the desktop: a browser (Firefox ESR on GLES), a
-non-root user, and the DP output (HANDOFF-HDMI.md part 3, requirements
-below).
+while sway runs. Next for the desktop: a non-root user and the DP output
+(HANDOFF-HDMI.md part 3, requirements below).
+
+**Later results (2026-12-07):** touch, wvkbd typing, the bar buttons (after
+the s8-bar stdin fix) and a reboot straight into the desktop all work.
+`s8-desktop.service` is a logind session now (`PAMName=login`): before
+that, every root ssh login mounted a fresh `/run/user/0` over sway's
+sockets. **Firefox ESR 153** runs with "Compositing: WebRender" (hardware)
+and WebGL on the Mali-G71. A scripted scroll page (`window.scrollBy`
+every rAF) holds **60 fps**, the GPU stays at 260 MHz, and Firefox uses
+~30 % CPU. Scrolling still feels slow: the bottleneck is **simpledrm's CPU
+copy** (about one core of kworker time, xrgb→argb conversion + memcpy_toio,
+details in HANDOFF-DISPLAY.md "Limits and next steps"), not the GPU.
+vkmark FIFO through sway shows the same: 19 fps on screen for a 1440×2955
+window, 57 fps for 720×1476.
 
 **What the DP KMS driver needs for this to work on the monitor** (also in
 HANDOFF-HDMI.md):

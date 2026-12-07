@@ -169,12 +169,37 @@ shutdown. ramoops did not survive the forced reset.
   levels, which need the vendor gamma computation from MTP.
 - Brightness 0 is the dimmest level (AOR 0x0B80), not off; use `bl_power`.
 - No suspend: "display off" saves the panel's power only.
-- **GPU rendering needs a KMS driver too**: Mesa's kmsro (which pairs the
-  render-only Mali/Panfrost with a display driver) lists `exynos` but not
-  `simpledrm`. A DECON driver that extends `drivers/gpu/drm/exynos` gets
-  GPU-accelerated scanout for free; a new driver name needs one line in
-  Mesa's kmsro list. Until then: offscreen GPU tests, or a compositor that
-  renders on the GPU and copies to simpledrm. See
-  [HANDOFF-GPU.md](HANDOFF-GPU.md) §4.
+- **simpledrm copies every frame on the CPU** (measured 2026-12-07).
+  GPU rendering works without kmsro: sway renders on Panfrost into
+  simpledrm's dumb buffers (HANDOFF-GPU.md §0.2f). simpledrm then copies the
+  damaged area into the S-Boot framebuffer at 0xcc000000 in its atomic
+  commit (a kworker). When scrolling, the whole screen is damaged:
+  1440×2960×4 = 17 MB per frame. Sampling `/proc/<kworker>/stack` during a
+  60 fps Firefox scroll put every sample in
+  `drm_sysfb_plane_helper_atomic_update` → `drm_fb_xrgb8888_to_argb8888`
+  (`_line` + `memcpy_toio`). That costs about **one CPU core**, and
+  scrolling feels slow even though Firefox reaches 60 rAF/s with the GPU
+  at 260 MHz. Two reasons:
+  - the DT declares the framebuffer as `a8r8g8b8`, while wlroots renders
+    XRGB8888. So simpledrm converts every pixel (sets alpha) instead of a
+    plain `drm_fb_memcpy`.
+  - the framebuffer node uses `reg`, so simpledrm maps it as I/O memory
+    (`devm_ioremap_wc`) and writes with `memcpy_toio`. With `memory-region =
+    <&cont_splash_mem>` (the reserved, no-map node at the same address,
+    already in the DT) it would use `devm_memremap(MEMREMAP_WC)` and a
+    normal memcpy.
+
+  **Quick fix (not done; the user chose the DP/DECON driver instead):** add
+  `memory-region = <&cont_splash_mem>` and, if the DECON ignores the alpha
+  byte, `format = "x8r8g8b8"`. Check first: DECON0 is at 0x12860000.
+  `WIN_CONTROL_0(win)` = +0x1000 + win×0x30, bits 11:8 = blend function
+  (`WIN_FUNC`), and alpha select is in `WIN_CONTROL_1`. The DPP IDMA
+  `IN_CON` (+0x8) bits 15:11 = format (0 = ARGB8888, 4 = XRGB8888). S-Boot
+  drives the panel from DPP G0 / window 5 (HANDOFF-HDMI.md step 1). If the
+  window blends per pixel, alpha 0 makes the screen transparent. Expected
+  gain: roughly half the copy cost. The copy itself stays.
+  **Real fix:** a DECON0 KMS path that points the DPP at the GPU's buffer
+  (zero copy, real vblank). It shares DECON/DPP code with the DP driver
+  (HANDOFF-HDMI.md part 3).
 - The halted "off" state while charging busy-waits on one CPU (the others
   are stopped).
