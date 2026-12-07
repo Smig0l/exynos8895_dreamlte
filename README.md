@@ -195,7 +195,7 @@ adds a Signed-off-by.
 | `scripts/build-rootfs.sh` | Builds `out/debian-rootfs.tar` (Debian trixie arm64 minbase) with mmdebstrap |
 | `scripts/install-wifi-firmware.sh` | Installs the phone's BCM4361 firmware under brcmfmac's file names (`NVRAM=<file>` if the CID is unknown) |
 | `scripts/fetch-stock-fw.sh` | Downloads the official SM-G950F firmware with samloader and runs `extract-stock-fw.sh` on its AP file. See [Inputs from the official firmware](#inputs-from-the-official-firmware) |
-| `scripts/extract-stock-fw.sh` | Takes `boot.img` and the Wi-Fi blobs out of an official `AP_*.tar.md5` (no root, no phone). Untested on a real package |
+| `scripts/extract-stock-fw.sh` | Takes `boot.img` and the Wi-Fi blobs out of an official `AP_*.tar.md5` (no root, no phone). Tested with G950FXXUCDZE7 |
 | `scripts/build-heimdall.sh` | Builds heimdall v2.2.2 (Grimler's fork, command line only) → `out/tools/heimdall` |
 | `scripts/rootfs-files/brcmfmac-bind.service` | Re-binds brcmfmac once the rootfs (and firmware) is mounted |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
@@ -222,7 +222,7 @@ sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
 ```
 
 - `gcc-aarch64-linux-gnu`: cross compiler for kernel, busybox and uniLoader
-  (tested with GCC 14.2).
+  (tested with GCC 14.2 and 13.3).
 - `mmdebstrap qemu-user-static binfmt-support`: only for building the
   Debian rootfs.
 - `adb` (Android platform-tools): only for pulling the Wi-Fi firmware from
@@ -238,6 +238,14 @@ sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
   cargo install samloader --version 2.0.0 --locked    # → ~/.cargo/bin/samloader
   sudo ~/.cargo/bin/samloader fix-usb                 # udev rule: Download mode without root
   ```
+  samloader 2.0.0 asks Samsung's server for the firmware over HTTPS, but
+  downloads the file itself over **plain HTTP**
+  (`http://cloud-neofussvr.samsungmobile.com/`, hard-coded in the
+  `samloader-fus` crate). Behind a proxy that only forwards HTTPS, the
+  download hangs with a 0-byte `.zip.part`. The server also answers on
+  HTTPS: change that one URL in `samloader-fus-2.0.0/src/fusclient.rs` to
+  `https://`, build samloader against the changed crate, and pass it with
+  `SAMLOADER=<path> sh scripts/fetch-stock-fw.sh`.
 - **heimdall** (alternative flasher,
   [Grimler's fork](https://git.sr.ht/~grimler/Heimdall)): either Debian's
   package (`sudo apt install heimdall-flash`, 2.1.0), or v2.2.2 built from
@@ -254,6 +262,41 @@ sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
   use the phone from Windows directly (COM port / UsbNcm network adapter;
   Odin for flashing, see step 6).
 
+#### Other build hosts (tested in a cloud VM)
+
+Every step that doesn't need the phone was also run on **Ubuntu 24.04 in a
+cloud VM** (4 cores, GCC 13.3), from a fresh clone: `fetch-sources.sh`,
+`build-all.sh` (≈11 min, no compiler warnings from the patched code),
+`build-rootfs.sh`, `make-ufs-image.sh`, `fetch-stock-fw.sh` and
+`repack.sh`. What a host that isn't Debian 13 needs on top of the list
+above:
+
+- **Debian's archive keys** for `build-rootfs.sh`: mmdebstrap fails with
+  `NO_PUBKEY` on Ubuntu until `debian-archive-keyring` is installed.
+- **qemu binfmt in a container:** if `/proc/sys/fs/binfmt_misc/` has no
+  `qemu-aarch64` entry (no systemd to register it), register it by hand
+  before `build-rootfs.sh`:
+  `cat /usr/lib/binfmt.d/qemu-aarch64.conf > /proc/sys/fs/binfmt_misc/register`.
+- **e2fsprogs ≥ 1.47.1 with libarchive** for `make-ufs-image.sh`, which
+  builds the filesystem straight from the tar (`mke2fs -d file.tar`).
+  Ubuntu 24.04 ships 1.47.0, which fails with `Not a directory while
+  populating file system`. A self-built e2fsprogs works (tested 1.47.3).
+  Two things to know when building it:
+  - Configure it `--with-libarchive` (needs `libarchive-dev`), otherwise
+    `mke2fs` stops with `you need to compile e2fsprogs without
+    --without-libarchive`.
+  - Keep NLS on (no `--disable-nls`) and run with a UTF-8 locale
+    (`LC_ALL=C.UTF-8`). Without NLS, `mke2fs` never calls `setlocale()`
+    and stops at the ca-certificates symlink with a non-ASCII name
+    (`…Főtanúsítvány.pem`): `Linkname can't be converted from UTF-8 to
+    current locale`.
+
+  Put it first in `PATH` (both `mke2fs` and `e2fsck`) and run
+  `MKE2FS_CONFIG=/etc/mke2fs.conf sh scripts/make-ufs-image.sh`.
+  Don't build the image by unpacking the tar into a directory with a tar
+  that rewrites absolute symlinks for safety: `/etc/alternatives/*`,
+  `/dev/fd` and the like end up as plain files, and `e2fsck` won't notice.
+
 ### Phone
 
 - SM-G950F with an **unlocked bootloader** (OEM unlock). Nothing else is
@@ -262,9 +305,9 @@ sudo apt install build-essential git bc bison flex libssl-dev libelf-dev \
 - Samsung's **official SM-G950F firmware**, downloaded by
   `scripts/fetch-stock-fw.sh`: it provides the `boot.img` template (header
   and DTBH section are reused for every image built here) and the Wi-Fi
-  blobs. *Untested with a real package so far;* the tested alternative is a
-  TWRP backup of Boot (put it at `repack/boot.img`) and the Wi-Fi blobs
-  pulled with adb (step 5).
+  blobs. Tested with G950FXXUCDZE7 (download, extraction, repack; not yet
+  flashed). The alternative is a TWRP backup of Boot (put it at
+  `repack/boot.img`) and the Wi-Fi blobs pulled with adb (step 5).
 - Strongly recommended: a backup of **EFS** (IMEI/calibration data) stored
   off the phone: TWRP backup beforehand, or `scripts/backup-ufs-partitions.sh`
   from Debian after the first boot (it only reads).
@@ -333,10 +376,18 @@ Result: `out/uniLoader` (kernel Image, dtb and initramfs embedded).
 sh scripts/repack.sh repack/boot.img        # → out/new-boot.img (or give a 2nd arg)
 ```
 
-The script checks the result: `KERNEL_FMT [raw]`, the original `EXTRA_SZ`
-(468992 for this phone), and `cat kernel kernel_dtb` identical to
-`out/uniLoader`. magiskboot splits off the dtb it finds inside uniLoader;
-that is harmless.
+The script checks the result: `KERNEL_FMT [raw]`, the original `EXTRA_SZ`,
+and `cat kernel kernel_dtb` identical to `out/uniLoader`. magiskboot splits
+off the dtb it finds inside uniLoader; that is harmless.
+
+`EXTRA_SZ` (the Samsung DTBH section) depends on the boot.img the image is
+built from: **468992** in this phone's TWRP backup, **1142784** in the
+official G950FXXUCDZE7 boot.img. The script only checks that the size is
+kept from the input image, so it does not notice the difference. uniLoader
+brings its own dtb, so this probably does not matter, but the S-Boot on the
+phone may be older than the firmware used as the template. Compare both
+headers (`magiskboot unpack`) before the first flash of an image built from
+the official firmware.
 
 ### 4. Debian rootfs
 
@@ -371,10 +422,15 @@ Other install routes (over ssh, from TWRP) are in docs/HANDOFF-WIFI.md.
 
 ### Inputs from the official firmware
 
-> **Status: untested on a real Samsung package.** The scripts were only
-> checked against a synthetic `AP_*.tar.md5` (lz4, sparse ext4, md5
-> trailer) and a stand-in for samloader; `samloader check-update` against
-> Samsung's servers works. The TWRP/adb route above is the tested one.
+> **Status: tested with a real package, not yet flashed.** On 2026-12-06,
+> `fetch-stock-fw.sh` downloaded G950FXXUCDZE7/G950FOXMCDUD1/G950FXXUCDUD1
+> (XEU, ≈4 GB, ≈3 min) with samloader 2.0.0 (see the HTTP note under
+> prerequisites). `extract-stock-fw.sh` checked the md5 and wrote
+> `repack/boot.img` and every file of `/vendor/etc/wifi` (`bcmdhd_sta.bin_b0`/`_b2`,
+> `bcmdhd_clm.blob`, all `nvram.txt_*`). `repack.sh` built `new-boot.img` from it
+> (`EXTRA_SZ` differs from the TWRP backup, see step 3). No image from the
+> official firmware has been booted yet; the TWRP/adb route is the one
+> tested on the phone.
 
 Two inputs normally come from your own phone: `repack/boot.img` (only its
 header and Samsung DTBH `extra` section are used, the kernel is replaced by
