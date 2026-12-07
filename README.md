@@ -31,7 +31,7 @@ top of clean upstream checkouts.
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
 | Bluetooth, audio, modem, camera | ❌ not started | |
-| GPU (Mali-G71 MP20) | ❌ not started, studied | Panfrost knows G71; needs DT node, G3D power domain, ACPM clock, fused-core mask. Mesa: GLES 3.1 / GL 3.1, Vulkan experimental. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
+| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM g3d with simple_ondemand (patch 0037), checked against the PLL. Needs Mesa ≥ 25.3 because this G71 reports ID 0x60a0: Mesa 26.1.6 from trixie-backports (build-rootfs.sh adds it) gives GLES 3.1 / GL 3.1. glmark2 build 308→541 FPS at 1440×2960 off-screen. No power domain/runtime PM or GPU throttling yet. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) §0 |
 | Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; register map follows mainline s5p-mfc v8/v10, firmware `mfc_fw.bin` from stock |
 | Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
 | **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
@@ -52,7 +52,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
 | [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results |
-| [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Study (not implemented): Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
+| [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | In progress (§0: runtime checks, first Panfrost image). Study: Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
 
 ## Next goals
 
