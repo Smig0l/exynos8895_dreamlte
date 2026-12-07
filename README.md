@@ -15,10 +15,10 @@ top of clean upstream checkouts.
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
 | CPUs / RAM | ✅ works | 8 cores (4× A53 = logical cpu0,5,6,7; 4× Mongoose M2 = cpu1-4), 4 GB |
-| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). Little 455–1456 MHz, big 741–1703 MHz; little 1690 and big up to 2314 MHz only with `cpufreq/boost` = 1 until thermal exists. See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.8 |
-| CPU idle | ❌ WFI only | PSCI core power-down state (param 0x10000) ready to add to the DT |
-| Thermal (TMU) | ❌ none | **No temperature reading or throttling.** 8895 multi-probe TMU needs a new `exynos_tmu` variant |
-| Scheduler (EAS) | ❌ | No capacities/energy model: M2 and A53 treated as equal |
+| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.8. With thermal (patch 0033) the full range is on: little 455–1690 MHz, big 741–2314 MHz |
+| CPU idle | ✅ on (short test) | PSCI core power down (0x10000) for both clusters, MCT broadcast timer (patch 0034). The firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). All 8 CPUs idled 140 s without problems; earlier versions froze intermittently. **Still needs a long test run** (hours, overnight idle); if it freezes, drop the cmdline option and idle starts disabled | Cluster power down not done. HANDOFF-CPU.md §0.9 |
+| Thermal (TMU) | ✅ works | New multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise CPU throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §0.9 |
+| Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
 | Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no GPU/DRM driver) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761 |
@@ -51,7 +51,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
-| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done) and the plan for PSCI idle states, TMU thermal, EAS, suspend; runtime findings and test results |
+| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results |
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Study (not implemented): Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
 
 ## Next goals
@@ -109,7 +109,11 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    the sensor only.
 6. **CPU power management: frequency, idle, thermal, scheduling.** Studied
    2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). **CPU frequency
-   scaling is done** (patches 0027–0030, §0.8); the rest below is open. All DVFS
+   scaling is done** (patches 0027–0030, §0.8). EAS numbers, the TMU driver
+   with thermal zones (which removes the 1703/1456 MHz cap) work on the
+   phone (patches 0031–0033); core idle (0034–0035) is on and passed a
+   short test; it still needs a long test run (§0.9). Still
+   open: cluster power down, MIF devfreq, s2idle. All DVFS
    domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
    running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
    "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
@@ -212,6 +216,11 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0028-firmware-samsung-acpm-add-exynos8895.patch` | ACPM IPC for the 8895 (initdata 0x2850) + loader for the DVFS plugin (`exynos8895_acpm_dvfs.fw`, built in) |
 | `0029-clk-samsung-acpm-add-exynos8895.patch` | ACPM DVFS clocks; CPU rates read back from the cluster PLLs (firmware FREQ_GET returns 0) |
 | `0030-arm64-dts-exynos8895-add-acpm-and-cpu-opp-tables.patch` | Mailbox, APM SRAM, ACPM node, CPU clocks + OPP tables (top levels turbo-mode) |
+| `0031-thermal-samsung-add-exynos8895-tmu.patch` | Multi-probe TMU driver (+ binding): one thermal sensor per probe, two-point trim, read-only, polled zones |
+| `0032-arm64-dts-exynos8895-add-cpu-capacity-and-energy-model.patch` | `capacity-dmips-mhz` (1024 / 601) and `dynamic-power-coefficient` (131 / 24) for EAS |
+| `0033-arm64-dts-exynos8895-add-tmu-and-thermal-zones.patch` | Both TMUs, 9 thermal zones with cpufreq cooling and critical trips; drops turbo-mode (full clock range) |
+| `0034-arm64-dts-exynos8895-add-cpu-idle-states.patch` | PSCI core power-down idle states (vendor latencies), `local-timer-stop` |
+| `0035-soc-samsung-add-exynos8895-cpu-power-down-handshake.patch` | CPU PM notifier: clears the PMU core configuration (and the big-core droop detector) around PSCI core power down, as the vendor does; without it idle hangs the boot |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 

@@ -1,0 +1,111 @@
+arm64: dts: exynos8895: add CPU idle states
+
+Add the vendor kernel's core power-down idle state for both clusters
+(PSCI power_state 0x00010000, original format: the firmware has PSCI
+v0.1), with its latencies. The per-core arch timer stops in this state,
+so the MCT is the broadcast timer.
+
+Cluster power down needs a PMU sequencer bit set around the PSCI call
+and is not done here.
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi |   31 ++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index e5e659f..3d12b24 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -76,6 +76,7 @@
+ 			reg = <0x0>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
++			cpu-idle-states = <&big_cpu_sleep>;
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -88,6 +89,7 @@
+ 			reg = <0x1>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
++			cpu-idle-states = <&big_cpu_sleep>;
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -100,6 +102,7 @@
+ 			reg = <0x2>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
++			cpu-idle-states = <&big_cpu_sleep>;
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -112,6 +115,7 @@
+ 			reg = <0x3>;
+ 			capacity-dmips-mhz = <1024>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL0>;
++			cpu-idle-states = <&big_cpu_sleep>;
+ 			dynamic-power-coefficient = <131>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl0_opp_table>;
+@@ -124,6 +128,7 @@
+ 			reg = <0x100>;
+ 			capacity-dmips-mhz = <601>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
++			cpu-idle-states = <&little_cpu_sleep>;
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -136,6 +141,7 @@
+ 			reg = <0x101>;
+ 			capacity-dmips-mhz = <601>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
++			cpu-idle-states = <&little_cpu_sleep>;
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -148,6 +154,7 @@
+ 			reg = <0x102>;
+ 			capacity-dmips-mhz = <601>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
++			cpu-idle-states = <&little_cpu_sleep>;
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+@@ -160,11 +167,35 @@
+ 			reg = <0x103>;
+ 			capacity-dmips-mhz = <601>;
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_CPUCL1>;
++			cpu-idle-states = <&little_cpu_sleep>;
+ 			dynamic-power-coefficient = <24>;
+ 			enable-method = "psci";
+ 			operating-points-v2 = <&cpucl1_opp_table>;
+ 			#cooling-cells = <2>;
+ 		};
++
++		idle-states {
++			entry-method = "psci";
++
++			/* Core power down, latencies from the vendor kernel */
++			little_cpu_sleep: cpu-sleep-little {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <35>;
++				exit-latency-us = <90>;
++				min-residency-us = <750>;
++			};
++
++			big_cpu_sleep: cpu-sleep-big {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010000>;
++				local-timer-stop;
++				entry-latency-us = <30>;
++				exit-latency-us = <75>;
++				min-residency-us = <2000>;
++			};
++		};
+ 	};
+ 
+ 	firmware {

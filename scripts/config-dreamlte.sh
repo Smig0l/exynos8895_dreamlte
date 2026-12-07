@@ -39,7 +39,7 @@ $C -d VIRTIO_MENU -d VHOST_MENU -d FIRMWARE_EDID -d SECURITY
 $C -d BPF_SYSCALL -d FTRACE -d DEBUG_INFO -d DEBUG_INFO_DWARF5 -d DEBUG_INFO_DWARF4
 $C -e DEBUG_INFO_NONE -d KPROBES -d PROFILING -d NFS_FS -d NFSD -d BTRFS_FS -d XFS_FS
 $C -d CRYPTO_DEV_QCOM_RNG -d ARM_SMMU -d ARM_SMMU_V3 -d SOC_TI -d QCOM_QMI_HELPERS
-$C -d REGULATOR_QCOM_RPMH -d COMMON_CLK_QCOM -d THERMAL -d CPU_IDLE
+$C -d REGULATOR_QCOM_RPMH -d COMMON_CLK_QCOM
 $C -d EFI -d ACPI -d HIBERNATION -d SUSPEND
 $C -d IP_VS -d NET_9P -d IPMI_HANDLER -d FPGA -d VFIO -d SQUASHFS -d GNSS -d EDAC
 $C -d WAN -d USB_NET_DRIVERS -d MACSEC -d TUN -d VETH -d MACVLAN -d IPVLAN -d VXLAN
@@ -106,6 +106,22 @@ $C --set-str EXTRA_FIRMWARE "exynos8895_acpm_dvfs.fw" --set-str EXTRA_FIRMWARE_D
 $C -e CPU_FREQ -e CPU_FREQ_STAT -e CPUFREQ_DT -e CPU_FREQ_DEFAULT_GOV_SCHEDUTIL -e CPU_FREQ_GOV_SCHEDUTIL
 $C -e CPU_FREQ_GOV_PERFORMANCE -e CPU_FREQ_GOV_POWERSAVE -e CPU_FREQ_GOV_USERSPACE -e CPU_FREQ_GOV_ONDEMAND
 $C -e PM_OPP -e ENERGY_MODEL
+# Energy Aware Scheduling: capacities + energy model in the DT (patch 0032),
+# with schedutil and SCHED_MC (defconfig).
+# Thermal (patches 0031, 0033): the 8895 multi-probe TMU driver, DT zones
+# polled, step_wise throttling through the cpufreq cooling devices, critical
+# trips power off. THERMAL_EMULATION lets a test fake a zone temperature.
+$C -e THERMAL -e THERMAL_OF -e CPU_THERMAL -e CPU_FREQ_THERMAL -e THERMAL_GOV_STEP_WISE
+$C -e THERMAL_DEFAULT_GOV_STEP_WISE -e THERMAL_EMULATION -e EXYNOS8895_THERMAL
+$C -d EXYNOS_THERMAL -d EXYNOS_ACPM_THERMAL -d THERMAL_GOV_POWER_ALLOCATOR
+# CPU idle (patch 0034): PSCI core power down, MCT as the broadcast timer
+$C -e CPU_IDLE -e CPU_IDLE_GOV_MENU -e CPU_IDLE_GOV_TEO -e DT_IDLE_STATES -e ARM_PSCI_CPUIDLE
+# the 8895 firmware needs the PMU core configuration cleared before core
+# power down (patch 0035): without it the first idle entry hangs the boot.
+# Idle is on from boot via exynos8895_cpupm.idle=1 in CMDLINE below (drop
+# it to start with idle disabled and enable it in sysfs). Short test only:
+# a long test run (hours, overnight idle) is still needed.
+$C -e EXYNOS8895_CPUPM
 # Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
 $C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
 $C -e PARTITION_ADVANCED -e EFI_PARTITION
@@ -127,6 +143,6 @@ $C -e IKCONFIG -e IKCONFIG_PROC -e PRINTK_TIME
 # Default cmdline (used when the dtb has no bootargs): root on SD partition 2
 # UFS verified at HS-G3 x2. Bring-up knobs if needed: ufs_exynos.max_hs_gear=N,
 # ufs_exynos.max_lanes=N (patch 0008); probe_enable/skip_smc need patches/debug/0011
-$C --set-str CMDLINE "console=tty0 root=/dev/mmcblk0p2 rootwait rw loglevel=7 clk_ignore_unused pd_ignore_unused"
+$C --set-str CMDLINE "console=tty0 root=/dev/mmcblk0p2 rootwait rw loglevel=7 clk_ignore_unused pd_ignore_unused exynos8895_cpupm.idle=1"
 
 make O=$O olddefconfig

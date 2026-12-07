@@ -1,6 +1,7 @@
 # Handoff: Galaxy S8 (dreamlte) mainline — CPU clocks, DVFS, idle, thermal, scheduling, PM
 
-Study file (2026-12-07). Nothing here is implemented yet: it records what
+Study file (2026-12-07), now also the work log: DVFS is done (§0.8), EAS,
+thermal and idle are built and wait for a test (§0.9). It first recorded what
 the current kernel does for the CPUs, what the vendor kernel does, what
 mainline (7.4-rc5, `linux/` @ d14d00a5fea1) already has that can be reused,
 and the work list to get there. It was first written from the sources only. The §8 runtime checks
@@ -246,8 +247,330 @@ which lists the M2 cores first. So **policy0 = little = cpu0,5,6,7**
 DT labels `cpu0`…`cpu7` and "cpu4-7" in this document mean DT nodes, not
 logical CPUs. Use cpu1 (not cpu4) for big-core `taskset` tests.
 
-Next: capacity-dmips-mhz + dynamic-power-coefficient (EAS), the TMU
-driver + thermal zones (then the cap can go), idle states, MIF devfreq.
+Next: EAS, TMU + thermal zones, idle states: done in §0.9 (to test).
+Then MIF devfreq.
+
+### 0.9 EAS, thermal and idle: patches 0031-0035 (2026-12-07; EAS + thermal ✅, idle on, short test only: long run TODO)
+
+#### EAS numbers (patch 0032), measured on the phone
+
+`capacity-dmips-mhz`: a static CoreMark (eembc/coremark, cross-built with
+`-O2 -static`, copied to `/tmp` on the phone) pinned to cpu5 (A53) and cpu2
+(M2), userspace governor, both clusters at fixed clocks:
+
+| Clocks | A53 it/s | per MHz | M2 it/s | per MHz |
+|---|---|---|---|---|
+| 1053 / 1066 MHz | 3488 | 3.31 | 5989 | 5.62 |
+| 1456 / 1703 MHz | 4820 | 3.31 | 9653 | 5.67 |
+
+The A53 is 0.587 of an M2 per MHz, so **M2 = 1024, A53 = 601**. Cross-checks
+at the same clocks: a shell loop gives 0.54 and gzip -6 gives 0.71 (gzip is
+partly memory-bound, which narrows the gap). Resulting capacities: big 1024
+at 2314 MHz, little 601 × 1690/2314 ≈ 439.
+
+`dynamic-power-coefficient`: P = I × V from the vendor DT `current` lists
+(µA per core per OPP, §2) and the fvmap voltages (§0.5), then a
+least-squares fit of P = C × f × V² (relative error): **A53 24, M2 131**
+µW/MHz/V². The per-OPP C goes from 21.5 to 33.5 (A53) and 122 to 157 (M2),
+because the vendor currents rise faster at the top than this chip's voltages.
+Check: at about equal capacity (A53 1456 MHz vs M2 858 MHz, both ≈ 380), the
+A53 uses 38 mW and the M2 45 mW, so EAS should prefer the little cores for
+small tasks.
+
+#### TMU (patch 0031): what S-Boot leaves and how the driver reads it
+
+Register dump at runtime (kernel #30):
+
+| | TMU_TOP 0x10080000 | TMU_SUB 0x10084000 |
+|---|---|---|
+| CONTROL1 NUM_PROBE | 5 → **6 probes** | 6 → **7 probes** |
+| TRIMINFO0 | 0x0082970B | 0x0082A516 |
+| bit 23 (calib type) | 1 = two-point | 1 = two-point |
+| error1 (25 °C) / error2 (85 °C) | 267-270 / 331 | 278-279 / 338-339 |
+| CONTROL | 0x403 (core on, slope 4, vref 0, trip mode 0, THERM_TRIP_EN 0) | 0x403 |
+| AVG_CON | 0x00010000 (TRIMINFO2 avg_sel = 1) | 0x00010016 (avg 4 + DEM) |
+| Threshold regs 0x50-0x6c | set by S-Boot (0x14F-0x177) | same |
+| INTEN | 0 | 0 |
+
+The vref and slope that S-Boot sets match the vendor `exynos8895_tmu_control()`
+values computed from the fuses. Only the noise-cancel trip mode, the interrupts
+and the hardware trip are off. So **the driver only reads**: it turns the core
+on (vref/slope from the fuses) only if CONTROL bit 0 is 0, and writes nothing
+otherwise. All probes read about 38-40 °C (docked, charging).
+
+- Codes: probe 0-1 in 0x40 (bits 0-8, 9-17), probes 2-4 in 0x44, 5-7 in 0x48.
+- T = 25 + (code − error1) × 60 / (error2 − error1) °C, using the probe's own
+  TRIMINFO (0x0 + 4 × probe). Fallbacks: error1 = 0 → 55, one-point;
+  error2 ≤ error1 → one-point.
+- One thermal sensor per probe (`#thermal-sensor-cells = <1>`); a probe
+  without a zone is skipped. The probe logs `probe N: trim e1/e2, code C = T mC`
+  for every probe, then `N probes, two-point trimming, K thermal zones`.
+- Not done: threshold interrupts (zones are polled: 1 s, 100 ms while
+  throttling) and the hardware trip (vendor: THERM_TRIP_EN with the 115 °C
+  "hot" trip in rising level 7, per probe). Thermal emulation works through
+  the core (`emul_temp`), with no driver support.
+
+#### Thermal zones (patch 0033)
+
+| Zone | Sensor | Passive (hyst 5 °C) | Critical | Cools |
+|---|---|---|---|---|
+| big0 | TOP probe 0 | 83 °C (vendor) | 110 °C | big (`&cpu4` = policy1) |
+| big1-big4 | TOP probes 2-5 | 103 °C | 115 °C | big |
+| little | TOP probe 1 | 86 °C | 110 °C | little (`&cpu0` = policy0) |
+| gpu | SUB probe 0 | — | 110 °C | (no GPU driver) |
+| isp0, isp1 | SUB probes 1, 2 | — | 110 °C | — |
+
+The big1-4 numbers follow the vendor "balance" mode, which subtracts 20 °C
+from every big probe except 0 before taking the max. If those probes really
+read the same as probe 0, big0 throttles first anyway. SUB probes 3-6 have no
+zone (unknown use). Governor step_wise. All CPU nodes have `#cooling-cells`.
+The `turbo-mode` flags are gone: **the full range (little 1690, big 2314
+MHz) is used by default**, and there is no `cpufreq/boost` file anymore.
+
+#### Idle (patch 0034)
+
+`idle-states` with `cpu-sleep-little` (entry/exit/residency 35/90/750 µs)
+and `cpu-sleep-big` (30/75/2000 µs), `arm,psci-suspend-param = 0x00010000`
+(core power down, original format, PSCI v0.1), `local-timer-stop` (the MCT
+is the broadcast device, §0.6). Config `CPU_IDLE`, menu + TEO governors,
+`ARM_PSCI_CPUIDLE`. Risk: §0.6 found that CPU_ON after CPU_OFF fails, and core
+power down comes back through a different path (the wake-up interrupt, not
+CPU_ON). The vendor uses this state, but it has never run under mainline.
+
+#### Images (both copied to `/mnt/sdlogs/` on the phone)
+
+| Image | md5 | Contents |
+|---|---|---|
+| `out/new-boot-cpu-a-thermal.img` | e0ef208c0f40705e3be7facbd2045113 | patches 0001-0034, `CPU_IDLE` off (DT idle nodes unused) |
+| `out/new-boot-cpu-b-idle.img` | 832294bd2b247c92ad803e9e69551824 | patches 0001-0034, full `config-dreamlte.sh` (idle on) |
+
+Flash **A first**. Go to B only if A passes, so an idle failure can't hide a
+thermal result.
+
+#### Test plan, image A (EAS + thermal)
+
+1. **Before any load:** `ls /sys/class/thermal/` must show 9 `thermal_zone*`
+   and 2 `cooling_device*` (type `cpufreq-cpu0`, `cpufreq-cpu1`).
+   **If the zones are missing, throttling is off while 2314 MHz is
+   allowed**: cap by hand right away
+   (`echo 1703000 > /sys/devices/system/cpu/cpufreq/policy1/scaling_max_freq`,
+   `echo 1456000 > .../policy0/scaling_max_freq`) and send the dmesg.
+2. `dmesg | grep -i "tmu\|thermal\|energy\|EAS\|sched_energy"`: 6 + 7
+   `probe N:` lines with sane values (30-45 °C), `6 probes ... 6 thermal
+   zones` (TOP) and `7 probes ... 3 thermal zones` (SUB).
+3. `for z in /sys/class/thermal/thermal_zone*; do echo $(cat $z/type) $(cat $z/temp); done`
+   - values in m°C, all close to each other at idle.
+4. EAS: `cat /sys/devices/system/cpu/cpu*/cpu_capacity` → cpu0,5,6,7 ≈ 439,
+   cpu1-4 = 1024. `cat /proc/sys/kernel/sched_energy_aware` = 1.
+   `ls /sys/kernel/debug/energy_model/` → cpu0 and cpu1 perf domains, with
+   the power per OPP.
+5. `cat /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq`: 1690000
+   and 2314000.
+6. Throttling without heat: `echo 90000 > /sys/class/thermal/thermal_zoneN/emul_temp`
+   on the big0 zone. The policy1 `scaling_max_freq` (or
+   `cooling_device*/cur_state`) should step down within about 1 s. With
+   `echo 0 > emul_temp` it should come back. Do the same with the little zone
+   at 90000. Don't emulate ≥ 110000: that is the critical trip and the phone
+   powers off.
+7. Real load: 4 busy loops on the big cores
+   (`for c in 1 2 3 4; do taskset -c $c sh -c 'while :; do :; done' & done`)
+   while watching the zone temperatures every second for 2-5 minutes. Watch
+   whether big1-4 read higher than big0 (this tests the "balance" assumption)
+   and whether the clock steps down at 83 °C. Then `kill %1 %2 %3 %4`.
+8. EAS placement: with one small periodic task the A53s should stay busy
+   and the M2 cores idle (`top`, or `/proc/stat` per CPU).
+
+#### Test results, image A (2026-12-07, kernel #32): all passed ✅
+
+1. 9 thermal zones (`big0`, `little`, `big1-4`, `gpu`, `isp0/1`), cooling
+   devices `cpufreq-cpu0` (9 states) and `cpufreq-cpu1` (13 states), all
+   zones 40-42 °C at idle. Max freq 1690000 / 2314000, step_wise.
+2. Boot log: TOP `6 probes, two-point trimming, 6 thermal zones`, SUB
+   `7 probes ... 3 thermal zones`, all probes 37.6-39.8 °C. (The only stack
+   trace in the log is the old brcmfmac first probe before the rootfs,
+   which the rebind service handles.)
+3. EAS: `cpu_capacity` little 438, big 1024; `sched_energy_aware` = 1;
+   energy model perf domains cpu0 (0,5-7) and cpu1 (1-4), none inefficient.
+   Little 1690 MHz = 45.7 mW, big 2314 MHz = 291.7 mW per core.
+4. Emulation: `emul_temp` 90 °C on big0 → cooling state 1 (max 2158 MHz)
+   within 0.5 s, back to 2314 MHz at once after `emul_temp` 0. Little at
+   90 °C → max 1456 MHz. big2 at 105 °C throttles the big cluster too. One
+   step only: step_wise adds a state only while the temperature rises, and
+   an emulated value is flat.
+5. **Real load, 4 busy loops on the big cores at 2314 MHz:**
+   - It heats very fast: 40 → 100 °C on the core probes in 20 s.
+   - **big1-4 read about 20 °C above big0** (101 vs 79 °C), which confirms
+     the vendor "balance" offset. So the **103 °C trip on the core probes
+     fires first**; big0 (83 °C) stays at about 80 °C.
+   - Over 3 minutes it settled at **2002-2158 MHz** (cooling state 1-2),
+     with the core probes at 93-98 °C and a peak of 105 °C. The critical
+     trips never fired. Docked, no case.
+   - After the load stopped: 54 °C after 15 s, cooling state 0.
+6. Placement: a light periodic shell task (unpinned) ran on cpu0 and cpu7
+   (little) in 40 of 40 samples, and a busy loop moved to cpu2 (big).
+
+Possible tuning later: interrupts instead of polling, power_allocator
+(the energy model exists now), the hardware trip.
+
+#### Image B result: hangs at boot ❌ → patch 0035, image B2
+
+`new-boot-cpu-b-idle.img` stops after uniLoader's "booting the kernel",
+before the screen console. Image A, with the same DT and only `CPU_IDLE`
+off, boots, so the idle state hangs the boot.
+
+Cause (vendor `exynos-powermode.c` + `cal-if/exynos8895/pmucal_cpu_exynos8895.h`):
+Samsung's EL3 does not power the core down in PSCI CPU_SUSPEND by itself.
+Before the call the vendor runs `cal_cpu_disable(phycpu)`, and after it
+`cal_cpu_enable(phycpu)`, with phycpu = MPIDR aff1 << 2 | aff0 (0-3 big,
+4-7 little):
+
+| Step | Register | Off (before PSCI) | On (after) |
+|---|---|---|---|
+| PMU core config | 0x16480000 + 0x2000 + 0x80 × n, bits [3:0] | 0 | 0xF |
+| Big droop detector (n < 4) | 0x16840000 + 0x400 × n, bit 0 | 0 (before the PMU write) | 1 (after) |
+
+Hotplug uses the same pair (CPU_DYING → disable, CPU_STARTING → enable),
+which most likely also explains §0.6: CPU_OFF never really powered the core
+off, so CPU_ON has nothing to power up.
+
+**Patch 0035** (`drivers/soc/samsung/exynos8895-cpupm.c`,
+`CONFIG_EXYNOS8895_CPUPM`, arch_initcall, only on `samsung,exynos8895`):
+a CPU PM notifier. CPU_PM_ENTER does the "off" column; CPU_PM_EXIT and
+CPU_PM_ENTER_FAILED do the "on" column. cpuidle-psci calls `cpu_pm_enter()`
+on the idling CPU with interrupts off, right before the PSCI call. At init
+it logs `exynos8895-cpupm: cpuN = core n, config 0x… status 0x…` for every
+CPU. Hotplug is not handled: it needs the write right before CPU_OFF,
+because a core whose config is 0 powers off at its next WFI.
+
+Image **`out/new-boot-cpu-b2-idle.img`** (md5 823b9de2df87cad3ffccd07cdeee95c7):
+patches 0001-0035, idle on. Before flashing it, boot A again and check
+on the phone that every online CPU reads config 0xF (devmem
+0x16482000 + 0x80 × n) and that the DD registers at 0x16840000 + 0x400 × n
+have bit 0 set. Then copy B2 to the SD card.
+
+#### Image B2 result: also hangs ❌ → B3
+
+B2 (0035 first version: PMU core config + big droop detectors) hung the
+same way. PMU registers read on image A:
+
+| Register | Value | Vendor running state |
+|---|---|---|
+| CPUn_CONFIGURATION 0x2000 + 0x80n, n = 0-7 | 0x8000000F (all) | 0xF ✅ addresses right |
+| CPUn_STATUS +4 | 0x0007000F / 0x1007000F | — |
+| DD_DA_INPUT_0 0x16840000 + 0x400n, n = 0-4 | **0** (all) | 1 (vendor `cpu_enable` sets it) |
+| CLUSTER0 (big) CPUSEQUENCER_OPTION 0x2488 | **0x1001: bit 0 = 1** | 0 (vendor `cluster_enable` at boot) |
+| CLUSTER1 (little) CPUSEQUENCER_OPTION 0x24A8 | 0 | 0 |
+| EMBEDDED_CMU_CPUCL0_SYS_PWR_REG 0x1438 | 0xFFFFFFF0 (= `cluster0_off` value) | — |
+| 0x1384 / 0x13F8 / 0x14B8 | 0xFFFFFFFF / 3 / 1 (= `cluster0_off` values) | — |
+| 0x3C20/24, 0x45C0/C4 (`cluster0_on`) | 1 / 1 | 1 |
+
+**S-Boot leaves the big cluster armed for cluster power down.** As soon as
+all four big cores power down in idle (early in boot, with little to do),
+the PMU most likely cut the whole cluster with its L2. The firmware had
+only been asked for a core-level suspend, so it hadn't cleaned the cache,
+which would explain the hang. The vendor clears the bit when the first core of a
+cluster comes online and sets it only around its own CPD sequence.
+
+**0035, second version (image B3, `out/new-boot-cpu-b3-idle.img`, md5
+99c2d644fb613f505cf5e5b40b06c8f1, on the SD card):**
+- At init, clear bit 0 of both CPUSEQUENCER_OPTION registers (logged:
+  `cluster N sequencer option 0x…, cluster power down off`).
+- CPU PM notifier: PMU core config only. No droop detector writes: S-Boot
+  leaves them at 0, which is already the vendor's "off" value.
+- **Bring-up safety:** a late initcall marks every idle state above WFI as
+  disabled by the user on every CPU (`idle states disabled on 8 CPUs`).
+  Until it has run, the notifier refuses the power down (NOTIFY_BAD), so
+  the boot cannot hang in idle. `exynos8895_cpupm.idle=1` on the cmdline
+  skips this once idle is known to work.
+
+#### Test plan, image B3
+
+1. Boot: `dmesg | grep cpupm` shows the 8 CPU lines, the 2 cluster lines
+   (big option 0x1001 before clearing) and `idle states disabled`.
+   `cat /sys/devices/system/cpu/cpu*/cpuidle/state1/disable` = all 1.
+2. Read 0x16482488 back: bit 0 = 0.
+3. Enable step by step, checking ssh and `state1/usage` after each:
+   one little core (cpu5), then all little cores (0,5,6,7), then one big
+   core (cpu1), then all big cores (1-4: this is the case that hung before).
+4. Then the stability test below.
+
+#### Image B3 results: boots, idle works, but freezes after a while ❌ → B4
+
+- Boot log as planned: big sequencer option 0x1001 cleared (now 0x1000),
+  little 0; `idle states disabled on 8 CPUs`; driver `psci_idle`, menu.
+- Enabling one CPU at a time: little cpu5, then all little, then all big,
+  then all 8. Every core enters and leaves the state (usage grows, time ≈
+  the whole sleep). One big core alone did > 100 round trips. Traced
+  while it idles: config 0x80000000, status 0x104C0000 (core off), back
+  to 0xF on wake.
+- 10 rounds of short pinned tasks on all 8 CPUs: OK, no RCU stall or oops.
+- **But the phone froze hard twice with idle on several CPUs**: once
+  right after enabling cpu1 with all little cores already on, once about
+  a minute after the test above while sitting idle. Nothing in pstore
+  (ramoops), ping dead. Intermittent: the same configuration worked
+  for a while.
+
+PMU registers on B3 against the vendor's one-time `pmucal_lpm_init`
+(pmucal_system_exynos8895.h):
+
+| Register | B3 (S-Boot) | Vendor init |
+|---|---|---|
+| CENTRAL_SEQ_CONFIGURATION 0x200 / MIF 0x240 | 0x00010000 / 0x00010000 (bit 16 = 1: not armed) | — (cleared only in its SICD enter) |
+| CLUSTERc_NONCPU_OPTION 0x2408 / 0x2428 [13:8] | 0x1F20 / 0x1F60 | 0x1F ✅ |
+| **CLUSTERc_L2_OPTION 0x2608 / 0x2628** | **0 / 0** | bit 17 = 0, **bit 16 = 1** |
+| **CPUn_OPTION 0x2008 + 0x80n** | **0x1001019F** (boot core 0x0101019F) | [5:0] = 0x1F, **bit 12 = 0**, bit 28 = 1 |
+| UP_SCHEDULER 0x120 | 0 | 3 (not CPU-related, not changed) |
+| TOP_PWR(_MIF)_OPTION 0x2C48/0x2CC8 | 1 | bits 31:30 = 3 (not changed) |
+
+**Image B4** (`out/new-boot-cpu-b4-idle.img`, md5
+6154b5522423730cb9a396ad62a8402a, on the SD card): 0035 also applies the
+CPU-related part of `pmucal_lpm_init` at init (CPUn_OPTION, NONCPU_OPTION,
+L2_OPTION), logging each register before → after
+(`exynos8895-cpupm: cpu option (0x2008): 0x1001019f -> 0x1000019f` …), and
+logs the central sequencers. Idle still starts disabled. Test: same
+step-by-step enabling, then the 5-minute soak with all CPUs on.
+
+#### Image B4 results (kernel #35): no freeze so far, not proven
+
+- Boot log: central and MIF sequencers 0x00010000 (not armed). Changed:
+  big cluster sequencer option 0x1001 → 0x1000, **L2_OPTION 0 → 0x10000
+  on both clusters**, boot core CPU option 0x0101019F → 0x1101019F. The
+  other CPU options were already 0x1001019F (bits 28/16 set, **bit 12 was
+  never set**: the B3 table above misread it). NONCPU options unchanged.
+- Step-by-step enabling (cpu5; 0,6,7; 1; 2-4) passed, including "all
+  little + cpu1", which froze B3.
+- Soak with all 8 CPUs idling: 140 s, about 15,000 idle entries, a burst of
+  pinned tasks on all CPUs and a 100 MB UFS read every 60 s (≈ 200 MB/s).
+  No freeze. B3 froze about 60 s into the same setup. The test was stopped
+  there, so this is an improvement, not proof.
+- **Idle is now on from boot**: `config-dreamlte.sh` puts
+  `exynos8895_cpupm.idle=1` in CONFIG_CMDLINE (2026-12-07, after the B4
+  test). The boot path with idle on from the start has not been booted
+  yet: the next image is the first.
+- **TODO: a long test run** (several hours, including overnight idle with
+  Wi-Fi up), plus a power measurement. If it freezes, remove
+  `exynos8895_cpupm.idle=1`: idle then starts disabled and can be enabled
+  per CPU at runtime
+  (`for f in /sys/devices/system/cpu/cpu*/cpuidle/state1/disable; do echo 0 > $f; done`).
+- If it freezes again: the remaining differences from the vendor's
+  `pmucal_lpm_init` are system-level (UP_SCHEDULER 0x120 = 0 vs 3, TOP_PWR
+  options bits 31:30, the HCHGEN clock muxes, the transition and duration
+  registers), not changed yet.
+
+#### Test plan, image B2/B3 (A + idle + 0035)
+
+1. Boot to login over Wi-Fi/USB. If it hangs, reflash A and report how
+   far it got.
+2. `cat /sys/devices/system/cpu/cpuidle/current_driver` = `psci_idle`;
+   `grep . /sys/devices/system/cpu/cpu*/cpuidle/state1/{name,usage,time}`:
+   usage and time grow on every CPU.
+3. Stability for about 30 min with Wi-Fi ssh traffic, USB NCM and a UFS
+   `dd` read, then a few minutes idle. No RCU stall or watchdog in dmesg.
+4. `cat /proc/timer_list | grep -A3 "Broadcast device"`: MCT with an
+   `event_handler` of `tick_handle_oneshot_broadcast`.
+5. If a CPU type misbehaves, disable its state at runtime
+   (`echo 1 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`) to see
+   which cluster it is.
 
 ## 1. Where we are today
 

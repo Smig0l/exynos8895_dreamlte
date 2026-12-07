@@ -1,0 +1,294 @@
+soc: samsung: add Exynos8895 CPU power-down handshake
+
+With the PSCI core power-down idle state, the Galaxy S8 hangs early in
+boot. Samsung's EL3 firmware on the Exynos8895 does not power a core
+down by itself in CPU_SUSPEND: the vendor kernel first clears the core's
+local power configuration in the PMU (CLUSTERc_CPUn_CONFIGURATION[3:0])
+and sets it again after the core is back (pmucal_cpu_exynos8895.h). Do
+the same from a CPU PM notifier, which runs on the idling CPU with
+interrupts off around the PSCI call.
+
+The bootloader also leaves the big cluster's CPU sequencer armed for
+cluster power down (CLUSTER0_CPUSEQUENCER_OPTION bit 0 set, the cluster
+SYS_PWR registers in their "off" values). Once all four big cores were
+down, the PMU would cut the cluster and its L2 without the cache
+maintenance a cluster-level PSCI request does. The vendor kernel clears
+the bit when a cluster comes up; clear it for both clusters at init.
+
+The vendor kernel also programs the per-core, non-CPU and L2 OPTION
+registers once at boot (pmucal_lpm_init). The bootloader leaves at least
+CPUn_OPTION bit 12 set, which the vendor clears, and with only the steps
+above the S8 still froze after a few minutes of idle. Apply the
+CPU-related part of that table at init too.
+
+For bring-up, the deeper idle states start disabled on every CPU (as if
+by the user, so sysfs can enable them) unless exynos8895_cpupm.idle=1 is
+given; until then the notifier refuses the power down.
+
+CPU hotplug, which needs the same PMU step at the very end of cpu_die,
+is not handled yet.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/soc/samsung/exynos8895-cpupm.c |  219 ++++++++++++++++++++++++++++++++
+ drivers/soc/samsung/Kconfig            |   10 +
+ drivers/soc/samsung/Makefile           |    1 
+ 3 files changed, 230 insertions(+)
+
+diff --git a/drivers/soc/samsung/exynos8895-cpupm.c b/drivers/soc/samsung/exynos8895-cpupm.c
+new file mode 100644
+index 0000000..0eb1243
+--- /dev/null
++++ b/drivers/soc/samsung/exynos8895-cpupm.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Exynos8895 CPU power-down handshake with the PMU
++ *
++ * Samsung's EL3 firmware on the Exynos8895 does not power a core down by
++ * itself in PSCI CPU_SUSPEND: the kernel must first clear the core's
++ * local power configuration in the PMU (CPUn_CONFIGURATION), so that the
++ * PMU powers the core off when it reaches WFI, and set it back once the
++ * core runs again. Do it from a CPU PM notifier, which runs on the CPU
++ * itself with interrupts off, right before and after the PSCI call.
++ *
++ * The bootloader also leaves the big cluster's CPU sequencer armed for
++ * cluster power down (CLUSTER0_CPUSEQUENCER_OPTION bit 0), so the PMU
++ * would cut the whole cluster, L2 included, once its four cores are down,
++ * with no cache maintenance by the firmware. The vendor kernel clears the
++ * bit when a cluster comes up and sets it only around its own cluster
++ * power-down sequence; clear it for both clusters at init.
++ *
++ * The vendor kernel also programs the per-core, non-CPU and L2 OPTION
++ * registers once at boot (pmucal_lpm_init); the bootloader leaves at
++ * least CPUn_OPTION bit 12 set, which the vendor clears. Apply the
++ * CPU-related part of that table at init too.
++ *
++ * The vendor kernel also turns the big cores' droop detector inputs off
++ * around core power down; the bootloader leaves them off, so they are
++ * not touched here. Sequences: vendor cal-if pmucal_cpu_exynos8895.h.
++ *
++ * Bring-up safety: unless exynos8895_cpupm.idle=1 is on the command line,
++ * the deeper idle states start disabled (as if by the user) on every CPU,
++ * and until that is done the notifier refuses the power down. Enable them
++ * at runtime with /sys/devices/system/cpu/cpuN/cpuidle/stateM/disable.
++ */
++
++#include <linux/bits.h>
++#include <linux/cpu_pm.h>
++#include <linux/cpuidle.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/printk.h>
++#include <linux/smp.h>
++
++#include <asm/cputype.h>
++#include <asm/smp_plat.h>
++
++/* PMU: CLUSTERc_CPUn_CONFIGURATION, n = linear core number (c << 2 | n) */
++#define PMU_CPU_CONFIGURATION(n)	(0x2000 + 0x80 * (n))
++#define PMU_CPU_STATUS(n)		(0x2004 + 0x80 * (n))
++#define PMU_LOCAL_PWR_CFG		GENMASK(3, 0)
++
++/* PMU: CLUSTERc_CPUSEQUENCER_OPTION, c = 0 big (M2), 1 little (A53) */
++#define PMU_CLUSTER_SEQ_OPTION(c)	(0x2488 + 0x20 * (c))
++#define PMU_SEQ_CLUSTER_PWRDN_EN	BIT(0)
++
++/* Values of the vendor pmucal_lpm_init (pmucal_system_exynos8895.h) */
++#define PMU_CPU_OPTION(n)		(0x2008 + 0x80 * (n))
++#define PMU_CPU_OPTION_CLEAR		(GENMASK(5, 0) | BIT(12))
++#define PMU_CPU_OPTION_SET		(0x1f | BIT(28))
++#define PMU_NONCPU_OPTION(c)		(0x2408 + 0x20 * (c))
++#define PMU_NONCPU_OPTION_MASK		GENMASK(13, 8)
++#define PMU_NONCPU_OPTION_VAL		(0x1f << 8)
++#define PMU_L2_OPTION(c)		(0x2608 + 0x20 * (c))
++#define PMU_L2_OPTION_MASK		(BIT(17) | BIT(16))
++#define PMU_L2_OPTION_VAL		BIT(16)
++
++/* System-level sequencers, only logged: bit 16 set = not armed */
++#define PMU_CENTRAL_SEQ_CONFIGURATION	0x0200
++#define PMU_CENTRAL_SEQ_MIF_CONFIGURATION 0x0240
++
++static void __iomem *pmu_base;
++
++static bool idle_at_boot;
++module_param_named(idle, idle_at_boot, bool, 0444);
++MODULE_PARM_DESC(idle, "Leave the core power-down idle states enabled at boot");
++
++/* Set once the idle states are disabled for bring-up, or at once with idle=1 */
++static bool power_down_allowed;
++
++static unsigned int exynos8895_phycpu(unsigned int cpu)
++{
++	u64 mpidr = cpu_logical_map(cpu);
++
++	return MPIDR_AFFINITY_LEVEL(mpidr, 1) << 2 |
++	       MPIDR_AFFINITY_LEVEL(mpidr, 0);
++}
++
++static void exynos8895_rmw(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | val, reg);
++}
++
++static void exynos8895_cpu_power_down(unsigned int n)
++{
++	exynos8895_rmw(pmu_base + PMU_CPU_CONFIGURATION(n), PMU_LOCAL_PWR_CFG,
++		       0);
++}
++
++static void exynos8895_cpu_power_up(unsigned int n)
++{
++	exynos8895_rmw(pmu_base + PMU_CPU_CONFIGURATION(n), PMU_LOCAL_PWR_CFG,
++		       PMU_LOCAL_PWR_CFG);
++}
++
++static void exynos8895_init_reg(const char *name, unsigned int off,
++				u32 mask, u32 val)
++{
++	u32 old = readl(pmu_base + off);
++
++	exynos8895_rmw(pmu_base + off, mask, val);
++	pr_info("exynos8895-cpupm: %s (0x%04x): 0x%08x -> 0x%08x\n", name, off,
++		old, readl(pmu_base + off));
++}
++
++static int exynos8895_cpu_pm_notify(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	unsigned int n = exynos8895_phycpu(smp_processor_id());
++
++	switch (action) {
++	case CPU_PM_ENTER:
++		if (!READ_ONCE(power_down_allowed))
++			return NOTIFY_BAD;
++		exynos8895_cpu_power_down(n);
++		break;
++	case CPU_PM_ENTER_FAILED:
++	case CPU_PM_EXIT:
++		exynos8895_cpu_power_up(n);
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block exynos8895_cpu_pm_nb = {
++	.notifier_call = exynos8895_cpu_pm_notify,
++};
++
++static int __init exynos8895_cpupm_init(void)
++{
++	struct device_node *np;
++	unsigned int cpu, c;
++	int ret;
++
++	if (!of_machine_is_compatible("samsung,exynos8895"))
++		return 0;
++
++	np = of_find_compatible_node(NULL, NULL, "samsung,exynos8895-pmu");
++	if (!np)
++		return -ENODEV;
++	pmu_base = of_iomap(np, 0);
++	of_node_put(np);
++	if (!pmu_base)
++		return -ENOMEM;
++
++	pr_info("exynos8895-cpupm: central seq 0x%08x, MIF seq 0x%08x\n",
++		readl(pmu_base + PMU_CENTRAL_SEQ_CONFIGURATION),
++		readl(pmu_base + PMU_CENTRAL_SEQ_MIF_CONFIGURATION));
++
++	for (c = 0; c < 2; c++) {
++		exynos8895_init_reg("cluster seq option",
++				    PMU_CLUSTER_SEQ_OPTION(c),
++				    PMU_SEQ_CLUSTER_PWRDN_EN, 0);
++		exynos8895_init_reg("noncpu option", PMU_NONCPU_OPTION(c),
++				    PMU_NONCPU_OPTION_MASK,
++				    PMU_NONCPU_OPTION_VAL);
++		exynos8895_init_reg("L2 option", PMU_L2_OPTION(c),
++				    PMU_L2_OPTION_MASK, PMU_L2_OPTION_VAL);
++	}
++	for (c = 0; c < 8; c++)
++		exynos8895_init_reg("cpu option", PMU_CPU_OPTION(c),
++				    PMU_CPU_OPTION_CLEAR, PMU_CPU_OPTION_SET);
++
++	for_each_possible_cpu(cpu) {
++		unsigned int n = exynos8895_phycpu(cpu);
++
++		pr_info("exynos8895-cpupm: cpu%u = core %u, config 0x%x status 0x%x\n",
++			cpu, n, readl(pmu_base + PMU_CPU_CONFIGURATION(n)),
++			readl(pmu_base + PMU_CPU_STATUS(n)));
++	}
++
++	WRITE_ONCE(power_down_allowed, idle_at_boot);
++
++	ret = cpu_pm_register_notifier(&exynos8895_cpu_pm_nb);
++	if (ret)
++		iounmap(pmu_base);
++
++	return ret;
++}
++/* Before cpuidle-psci registers its states (device_initcall) */
++arch_initcall(exynos8895_cpupm_init);
++
++static int __init exynos8895_cpupm_idle_off(void)
++{
++	unsigned int cpu, i, n = 0;
++
++	if (!pmu_base || idle_at_boot)
++		return 0;
++
++	for_each_possible_cpu(cpu) {
++		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
++
++		if (!dev)
++			continue;
++		/* State 0 is WFI; the others power the core down. */
++		for (i = 1; i < CPUIDLE_STATE_MAX; i++)
++			dev->states_usage[i].disable |=
++				CPUIDLE_STATE_DISABLED_BY_USER;
++		n++;
++	}
++
++	WRITE_ONCE(power_down_allowed, true);
++	pr_info("exynos8895-cpupm: idle states disabled on %u CPUs, enable them in sysfs (or boot with exynos8895_cpupm.idle=1)\n",
++		n);
++
++	return 0;
++}
++late_initcall(exynos8895_cpupm_idle_off);
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 1a5dfdc..53875e8 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -49,6 +49,16 @@ config EXYNOS_PMU_ARM_DRIVERS
+ 	bool "Exynos PMU ARMv7-specific driver extensions" if COMPILE_TEST
+ 	depends on EXYNOS_PMU
+ 
++config EXYNOS8895_CPUPM
++	bool "Exynos8895 CPU power-down handshake with the PMU"
++	depends on ARM64 && (ARCH_EXYNOS || COMPILE_TEST)
++	depends on CPU_PM
++	help
++	  The Exynos8895 EL3 firmware needs the kernel to clear a core's PMU
++	  power configuration before PSCI CPU_SUSPEND powers the core down,
++	  and to set it again afterwards. Say Y to use the core power-down
++	  idle state on the Exynos8895.
++
+ config SAMSUNG_PM_CHECK
+ 	bool "S3C2410 PM Suspend Memory CRC"
+ 	depends on PM && (ARCH_S3C64XX || ARCH_S5PV210)
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 636a762..de2ed76 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -12,5 +12,6 @@ exynos_pmu-y			+= exynos-pmu.o gs101-pmu.o
+ obj-$(CONFIG_EXYNOS_PMU_ARM_DRIVERS)	+= exynos3250-pmu.o exynos4-pmu.o \
+ 					exynos5250-pmu.o exynos5420-pmu.o
+ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
++obj-$(CONFIG_EXYNOS8895_CPUPM)	+= exynos8895-cpupm.o
+ 
+ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
