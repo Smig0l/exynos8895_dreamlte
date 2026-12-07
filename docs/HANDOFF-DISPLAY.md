@@ -159,6 +159,130 @@ kernel part, so trigger that part directly: `sync; echo u >
 (`/sys/module/kernel/parameters/initcall_debug`) to log every device
 shutdown. ramoops did not survive the forced reset.
 
+## Zero-copy panel KMS (patches 0040, 0041): works, committed
+
+**Result 2026-12-07 (kms3 image, driver bound by hand over ssh):**
+
+- Probe found S-Boot's setup as expected: `DECON0 ctrl 0x113 bg 0xb9005a0
+  win_en 0x100000 chmap 0x500000 trig 0x1281 irq_en 0x303011; G0 en 0x4 con
+  0x2000000 base 0xcc000000`. simpledrm went away, fb0 = `exynos8895drmfb`,
+  connector `DSI-1`, card2 (panfrost = card1).
+- The first flip latched: `update_req 0x80000020` right after the write,
+  0 afterwards, G0 base = CMA 0xF0200000. **No `IDMA_SFR_UPDATE_FORCE`
+  needed** (open question 1).
+- **SPI 143/144 are right** (GIC hwirq 175/176). ~61 Hz each (open question 2).
+- **DECON sends frames continuously** (HW trigger by TE, even with
+  `TRIG_AUTO_MASK_EN`): random data written to /dev/fb0 showed up without a
+  flip, so fbcon and other direct fbdev writes work.
+- sway (`s8-desktop`, new `s8-sway.conf` with `DSI-1`): GBM allocates LINEAR
+  XR24 buffers on card2, Panfrost renders into them, commits succeed. With
+  fullscreen vkcube for 10 s: DECON IRQs 1232 (2 lines, ≈61 Hz), sway 18 %
+  CPU, **no kernel copy worker** (was ≈1 core with simpledrm), G0 flips
+  between CMA buffers (0xF0200000, 0xF2400000, …).
+- Final patch 0040: takeover at boot is on by default again (`enable=0`
+  keeps simpledrm), XRGB8888 only (ARGB dropped: window 5 does not blend,
+  and DRM warned about alpha without a blend property), probe steps at
+  debug level. kms4 (`out/new-boot-panel-kms4.img`) dropped ARGB8888, which
+  broke glmark2; final image **`out/new-boot-panel-kms5.img`** (md5
+  3506f8fd…, kernel #47): ARGB8888 back with blend mode "None".
+
+**Tests on kms4 (booted on the driver, 2026-12-07), each ≤60 s:**
+
+| test | result |
+|---|---|
+| boot | takeover at 0.61 s (simpledrm at 0.47 s), our card = card1, panfrost = card0; no flip timeouts; CMA 210 of 256 MB free with sway |
+| vkmark in sway, PanVK (`PANVK_DEBUG=sync`), 1440×2880, `fifo` | cube **60.0 FPS**, phong **60.0 FPS** (16.667 ms): vsync pacing from our flip events works |
+| same, `mailbox` | cube 298 FPS, phong 224 FPS rendered; display stays at 60 Hz |
+| panel off/on (`bl_power` 4 → 0) during vkmark `fifo` | stays at 60 FPS, panel comes back, no errors. DECON keeps making frames with the panel asleep (482 IRQs in 4 s), so the 50 ms timer is not even needed |
+| `systemctl stop/start s8-desktop` × 3 | G0 switches sway buffer ↔ fbcon buffer (0xF0100000) each time, no errors, CMA free unchanged (no leak) |
+| sway `output DSI-1 power off/on` | off → G0 = 0xCC000000 (S-Boot buffer, black), on → back to sway's buffer |
+| `glmark2-es2-drm` on card1 (kms4) | **failed**: `Failed to create FB: -22`. glmark2 (and legacy AddFB depth 32) uses ARGB8888, which kms4 had dropped. kms5 brings ARGB8888 back with a "pixel blend mode" property that only offers "None" (window 5 does not blend), which also silences DRM's warning |
+| `glmark2-es2-drm --winsys-options=drm-device=/dev/dri/card1` on **kms5** (sway stopped) | works, 1440×2960 fullscreen on the panel: build **847**, phong **456**, texture **685** FPS, score 661. No "alpha exposed" warning at boot. glmark2's FPS is the render rate (it does not wait for every flip); the panel still shows 60 Hz |
+
+PanVK settings are now in the rootfs: `scripts/rootfs-files/s8-panvk.sh` →
+`/etc/profile.d/`, sourced by `s8-desktop` for the sway session.
+
+History: compiles (W=1 clean), series 0001-0041 applies and
+reverts cleanly. First image `out/new-boot-panel-kms.img` (md5 a353e95b…,
+takeover at boot) **hung**: screen stuck on uniLoader's "booting kernel",
+no ssh on USB or Wi-Fi, no log. **Cause: a broken kernel config, not the
+driver.** A `make olddefconfig` run on the *unpatched* tree (to compile-test
+the driver) dropped every option the patches add (MFD_MAX77865, PCIE,
+poweroff, thermal, backlight, S2MM005, CPUPM), and the builds after it
+answered N to them. The second image (kms2, takeover off) hung the same way.
+Rule: never run Kconfig targets on the bare tree with `linux/out/.config`;
+to rebuild the config, delete it and let `build-all.sh` run
+`config-dreamlte.sh` with the patches applied (stdin `</dev/null`).
+Third image `out/new-boot-panel-kms3.img` (md5 c5439eaf…): config rebuilt
+(same as the last good one plus DECON + CMA 256 MB), takeover **off by
+default**, progress messages in probe. It should boot like before. Then,
+over ssh, with `dmesg -w` running in a second session:
+
+```sh
+echo 1 > /sys/module/exynos8895_decon/parameters/enable
+# optional: echo 0 > /sys/module/exynos8895_decon/parameters/irqs  (timer only)
+echo 12860000.display-controller > /sys/bus/platform/drivers/exynos8895-decon/bind
+```
+
+`drivers/gpu/drm/exynos8895/exynos8895_decon.c`, DRM driver `exynos8895`,
+DT node `display-controller@12860000` (`samsung,exynos8895-decon-sboot`).
+It replaces simpledrm's per-frame CPU copy:
+
+- **Keeps S-Boot's pipeline** (DECON0 command mode, TE trigger, window 5
+  PD_FUNC_COPY, DSIM + DSC, panel). It never starts or stops the DECON.
+- **Flip** = DPU DMA G0 (`0x128B1000`): `IN_CON` format (4 = XRGB8888,
+  0 = ARGB8888), `SRC_SIZE` = height | pitch/4 (any pitch that is a multiple
+  of 4), `IMG_SIZE` 1440×2960, `IN_BASE_ADDR_Y` = GEM DMA address, then
+  `SHADOW_REG_UPDATE_REQ` |= GLOBAL | WIN5. The hardware latches it at the
+  next frame start.
+- **Buffers**: GEM DMA (CMA, 32-bit mask, the DPU sysmmus are in bypass),
+  dumb buffers with PRIME, so wlroots/GBM + Panfrost render straight into
+  the scanout buffer. `CMA_SIZE_MBYTES` 32 → **256** (17 MB per buffer).
+- **Vblank**: DECON0 frame start + frame done IRQs (SPI 143/144, vendor
+  `decon_f` order, both go to one handler that reads `INTERRUPT_PENDING`).
+  The flip event is sent only when `SHADOW_REG_UPDATE_REQ` reads back 0.
+  A 50 ms timer sends it anyway when there are no frames (panel asleep via
+  `bl_power`: no TE, no frames).
+- **Off** (CRTC/plane disable, poweroff): G0 goes back to S-Boot's buffer
+  at 0xcc000000 (`memory-region = <&cont_splash_mem>`), cleared to black.
+- **simpledrm** is removed at probe (`aperture_remove_conflicting_devices`).
+  `exynos8895_decon.enable=0` on the cmdline keeps simpledrm.
+- **Probe check**: refuses (`-ENODEV`, simpledrm stays) unless DECON0 is
+  enabled, BG = 1440×2960 and window 5 is on. It logs the DECON0/G0
+  registers it found (`DECON0 ctrl … trig … irq_en …`).
+- Connector `DSI-1` (simpledrm's was `Unknown-1`), 1440×2960@60, 70×143 mm.
+  `s8-sway.conf` configures both names; touch maps to `DSI-1`.
+
+Open questions for the first boot (all answered in the results above: no
+force bit needed, SPI 143/144 correct, XRGB on G0 fine):
+
+1. Does a G0 write + shadow request take effect at the next frame (vendor
+   flow), or does the IDMA need `IDMA_SFR_UPDATE_FORCE` (`IDMA_ENABLE`
+   bit 4)? Symptom: the picture never changes after the first modeset.
+2. Are SPI 143/144 really frame start/done for DECON0? Symptom: flips
+   complete only through the 50 ms timer (≈20 fps), and
+   `/proc/interrupts` stays at 0 for both.
+3. XRGB8888 (format 4) on G0: S-Boot uses ARGB (0). Window 5 copies
+   without blending, so either should look the same.
+
+Test plan (over ssh, each step ≤60 s; fallback image from TWRP:
+the previous `new-boot.img`):
+
+```sh
+dmesg | grep -i -E "exynos8895-decon|simple-framebuffer|simpledrm|drm"
+#   expect "DECON0 ctrl 0x113 bg 0xb9005a0 win_en 0x100000 …", then
+#   "[drm] Initialized exynos8895 1.0.0 …" and fbcon on fb0 from it
+ls -l /sys/class/drm/card*/device/driver       # one card exynos8895-decon, one panfrost
+grep -E " (143|144) " /proc/interrupts        # counts rise while flipping
+timeout 20 modetest -M exynos8895 -s <conn>@<crtc>:1440x2960 -v  # page flips, prints fps (expect ~60)
+busybox devmem 0x128B1040 32                  # G0 base: a CMA address, not 0xcc000000
+systemctl start s8-desktop                    # sway on DSI-1; scroll in Firefox
+top -b -n 1 | head -15                        # no kworker eating a core while scrolling
+```
+
+If it hangs or shows garbage: boot the old image, or add
+`exynos8895_decon.enable=0` to the cmdline (uniLoader/DT `bootargs`).
+
 ## Limits and next steps
 
 - **DECON/DSIM keep running** while the panel sleeps (60 Hz frames into a
@@ -199,7 +323,8 @@ shutdown. ramoops did not survive the forced reset.
   window blends per pixel, alpha 0 makes the screen transparent. Expected
   gain: roughly half the copy cost. The copy itself stays.
   **Real fix:** a DECON0 KMS path that points the DPP at the GPU's buffer
-  (zero copy, real vblank). It shares DECON/DPP code with the DP driver
+  (zero copy, real vblank). Written as patches 0040/0041, see "Zero-copy
+  panel KMS" above; the DP driver can reuse its DECON/DPP code
   (HANDOFF-HDMI.md part 3).
 - The halted "off" state while charging busy-waits on one CPU (the others
   are stopped).

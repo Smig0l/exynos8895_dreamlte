@@ -19,7 +19,7 @@ top of clean upstream checkouts.
 | CPU idle | ✅ on (short test) | PSCI core power down (0x10000) for both clusters, MCT broadcast timer (patch 0034). The firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). All 8 CPUs idled 140 s without problems; earlier versions froze intermittently. **Still needs a long test run** (hours, overnight idle); if it freezes, drop the cmdline option and idle starts disabled | Cluster power down not done. HANDOFF-CPU.md §0.9 |
 | Thermal (TMU) | ✅ works | New multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise CPU throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §0.9 |
 | Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
-| Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no DECON/DSIM KMS driver); the GPU renders into it |
+| **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on the DECON0/DSIM pipeline S-Boot sets up: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). Replaced simpledrm, which copied every frame on the CPU (about one core). `exynos8895_decon.enable=0` brings simpledrm back. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event and was absent; patch 0039 resets it then (tested by emptying the event queue and binding again) |
 | Buttons | ✅ works | Power: short = display on/off, 2 s hold = power off. Volume = brightness (`s8-displayd`) |
@@ -31,8 +31,8 @@ top of clean upstream checkouts.
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
 | Bluetooth, audio, modem, camera | ❌ not started | |
-| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM g3d with simple_ondemand (patch 0037), checked against the PLL. Needs Mesa ≥ 25.3 because this G71 reports ID 0x60a0: Mesa 26.1.6 from trixie-backports (build-rootfs.sh adds it) gives GLES 3.1 / GL 3.1. glmark2 build 308→541 FPS at 1440×2960 off-screen. Throttled at 88 °C (patch 0038). Vulkan (PanVK, 1.0) runs with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` but logs GPU job faults unless `PANVK_DEBUG=sync`. No power domain/runtime PM yet. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) §0 |
-| **Desktop (sway)** | ✅ works on the panel | sway on simpledrm, rendered by Panfrost (GLES), touch bar + wvkbd on-screen keyboard, `systemctl start s8-desktop`. External monitor waits for the DP KMS driver. See [Desktop](#desktop) |
+| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM g3d with simple_ondemand (patch 0037), checked against the PLL. Needs Mesa ≥ 25.3 because this G71 reports ID 0x60a0: Mesa 26.1.6 from trixie-backports (build-rootfs.sh adds it) gives GLES 3.1 / GL 3.1. glmark2 build 308→541 FPS at 1440×2960 off-screen. Throttled at 88 °C (patch 0038). Vulkan (PanVK, 1.0) needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and logs GPU job faults unless `PANVK_DEBUG=sync`; `/etc/profile.d/s8-panvk.sh` sets both (and the sway session gets them from `s8-desktop`). No power domain/runtime PM yet. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) §0 |
+| **Desktop (sway)** | ✅ works on the panel | sway on the zero-copy panel driver (`DSI-1`), rendered by Panfrost (GLES), 60 FPS vsync-locked, touch bar + wvkbd on-screen keyboard. Starts at boot (`s8-desktop.service`, enabled). External monitor waits for the DP KMS driver. See [Desktop](#desktop) |
 | Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; register map follows mainline s5p-mfc v8/v10, firmware `mfc_fw.bin` from stock |
 | Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
 | **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
@@ -49,7 +49,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-SDCARD.md](docs/HANDOFF-SDCARD.md) | SD card power fix, Debian rootfs, card layout |
 | [HANDOFF-WIFI.md](docs/HANDOFF-WIFI.md) | Exynos 8895 PCIe host, brcmfmac BCM4361, firmware, Wi-Fi setup |
 | [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: vendor references, driver choices (patches 0007–0010), bring-up history, read-only setup, Debian on USERDATA |
-| [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
+| [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015); zero-copy panel KMS driver with test results (0040–0041) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
 | [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results |
@@ -64,9 +64,11 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    path"): a backlight-class driver sends DCS commands through the DSIM that
    S-Boot configured, and `s8-displayd` handles the power key, volume keys
    and idle blanking. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md).
-   Still open: the full path, an 8895 DECON/DSIM DRM driver plus an S6E3HA6
-   panel driver (mainline has neither), for the panel's full brightness
-   range and to stop DECON while the panel sleeps.
+   **Zero-copy KMS** done 2026-12-07 (patches 0040–0041): a DRM driver on
+   S-Boot's DECON0/DSIM setup scans out the GPU's buffers directly.
+   Still open: the full path, DECON/DSIM initialised by Linux plus an
+   S6E3HA6 panel driver (mainline has neither), for the panel's full
+   brightness range and to stop DECON while the panel sleeps.
 2. ~~**Battery level and charging control.**~~ Done 2026-12-07: MAX77865 charger and fuel
    gauge as power supplies, a charge limit (`charge_control_*_threshold`,
    80 % → 75 % by default), and the RGB notification LED with Android's
@@ -136,7 +138,7 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    for its clock, the `pd_g3d` power domain (+ CMU_G3D steps), and a quirk
    for the fused-off shader cores (vendor reads a fuse at 0x1000A024).
    **Done:** Panfrost, devfreq, throttling, Vulkan tried (G6), sway rendering
-   on the GPU into simpledrm (G7, no copy in wlroots). Open: `pd_g3d` runtime
+   on the GPU (G7), scanned out with zero copy by the panel KMS driver. Open: `pd_g3d` runtime
    PM, the PanVK job faults, a quirk for fused-off cores on other units.
    MFC v11 (0x13CE0000): new s5p-mfc variant based on v10, plus CMU_MFC
    gates, `pd_mfc`, SysMMU and the stock `mfc_fw.bin`.
@@ -231,6 +233,8 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0037-arm64-dts-exynos8895-add-gpu-opp-table.patch` | GPU OPPs 260–546 MHz (devfreq), `#cooling-cells` |
 | `0038-arm64-dts-exynos8895-throttle-the-gpu.patch` | Passive trip at 88 °C on the GPU zone, cooling map to the GPU devfreq |
 | `0039-input-s6sy761-reset-the-controller-if-it-missed-the-boot-event.patch` | Touch: software reset + wait when the boot-complete event is missing (warm reboot, placeholder supplies), as the vendor driver does |
+| `0040-drm-add-exynos8895-zero-copy-kms-for-the-sboot-panel.patch` | DRM driver `exynos8895` for the panel: keeps S-Boot's DECON0/DSIM/panel setup, page flips repoint DPU DMA G0 + DECON shadow update, vblank from the frame IRQs, GEM DMA (CMA) buffers, removes simpledrm |
+| `0041-arm64-dts-exynos8895-dreamlte-add-the-panel-kms-node.patch` | Its DT node: DECON0 + G0 registers, SPI 143/144, S-Boot's framebuffer as the "off" buffer |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -255,7 +259,8 @@ adds a Signed-off-by.
 | `scripts/build-heimdall.sh` | Builds heimdall v2.2.2 (Grimler's fork, command line only) → `out/tools/heimdall` |
 | `scripts/rootfs-files/brcmfmac-bind.service` | Re-binds brcmfmac once the rootfs (and firmware) is mounted |
 | `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
-| `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed, not enabled |
+| `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
+| `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel) and the bar status with tap buttons |
 | `scripts/rootfs-files/10-s8-powerkey.conf` | logind drop-in: leave the power key to `s8-displayd` (5 s hold = power off as a fallback) |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
@@ -732,7 +737,7 @@ colour/blink (R G B currents, on/off ms) until the file is deleted.
 systemctl start s8-desktop       # sway on the panel (replaces the tty1 console)
 systemctl stop s8-desktop        # back to the console
 S8_RENDERER=pixman s8-desktop    # from a root shell: CPU rendering instead of the GPU
-systemctl enable s8-desktop      # start it at every boot
+systemctl disable s8-desktop     # boot to the console (enabled by default)
 ```
 
 The bar at the top has two buttons: **term** opens a terminal (foot), **kbd**
@@ -750,8 +755,8 @@ swaymsg exec firefox-esr                      # renders on the GPU
 WAYLAND_DISPLAY=wayland-1 grim /root/shot.png  # screenshot
 ```
 
-Only Wayland apps work (no Xwayland installed). Firefox ESR is tested
-(`apt install firefox-esr`, not in the rootfs build).
+Only Wayland apps work (no Xwayland installed). Firefox ESR is tested and in
+the rootfs build.
 
 ## Known issues and limits
 

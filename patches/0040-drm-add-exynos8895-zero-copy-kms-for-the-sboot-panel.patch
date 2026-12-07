@@ -1,0 +1,775 @@
+drm: add an Exynos 8895 zero-copy KMS driver for the S-Boot panel
+
+Mainline has no DECON/DSIM driver for the Exynos 8895, so the Galaxy S8
+panel runs on simpledrm. simpledrm copies every frame into S-Boot's
+framebuffer on the CPU: 17 MB per full-screen frame, about one CPU core
+while scrolling.
+
+S-Boot leaves DECON0 in MIPI command mode with TE-triggered frames,
+window 5 copying DPU DMA channel G0, and the DSIM sending to the S6E3HA6
+panel with DSC. This driver keeps that pipeline and only reprograms G0:
+a page flip writes the IDMA base address, format (XRGB8888; ARGB8888
+scans out the same, with blend mode "None") and
+source width (any pitch that is a multiple of 4), then requests a DECON
+shadow update, latched at the next frame start. GEM DMA buffers (32-bit,
+CMA; the DPU sysmmus are in bypass) are scanned out directly, so the GPU's
+buffers reach the panel without a copy.
+
+ - vblank: DECON0 frame start / frame done IRQs. A flip completes once
+   SHADOW_REG_UPDATE_REQ reads back 0, so the previous buffer is no
+   longer read. A 50 ms timer completes it when no frame comes (panel
+   asleep, no TE).
+ - "off" scans out S-Boot's buffer (memory-region) cleared to black;
+   the DECON is never stopped.
+ - simpledrm is removed through the aperture helpers.
+ - enable=0 keeps simpledrm (writable: enable=1 + sysfs bind takes over
+   at runtime); irqs=0 paces flips by a timer instead of the IRQs.
+ - probe checks that DECON0 runs window 5 at 1440x2960 and logs the
+   registers it found.
+
+Tested on SM-G950F: sway renders on Panfrost straight into the scanout
+buffers, vblank at ~61 Hz from the frame IRQs (SPI 143/144), and the
+kernel copy worker (about one core under simpledrm) is gone.
+
+Register layout from Samsung's vendor kernel (dpu/regs-decon.h,
+dpu/regs-dpp.h, decon_reg.c, dpp_reg.c).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 61111d50b1c65..236c90ce85f25 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -304,6 +304,7 @@ config DRM_PRIVACY_SCREEN
+ 
+ # DRM driver Kconfig files, sorted
+ source "drivers/gpu/drm/adp/Kconfig"
++source "drivers/gpu/drm/exynos8895/Kconfig"
+ source "drivers/gpu/drm/amd/amdgpu/Kconfig"
+ source "drivers/gpu/drm/arm/Kconfig"
+ source "drivers/gpu/drm/armada/Kconfig"
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 2c6bc093a923a..43db861c632eb 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -220,6 +220,7 @@ obj-y			+= tiny/
+ obj-$(CONFIG_DRM_PL111) += pl111/
+ obj-$(CONFIG_DRM_TVE200) += tve200/
+ obj-$(CONFIG_DRM_ADP) += adp/
++obj-$(CONFIG_DRM_EXYNOS8895_DECON) += exynos8895/
+ obj-$(CONFIG_DRM_XEN) += xen/
+ obj-$(CONFIG_DRM_VBOXVIDEO) += vboxvideo/
+ obj-$(CONFIG_DRM_LIMA)  += lima/
+diff --git a/drivers/gpu/drm/exynos8895/Kconfig b/drivers/gpu/drm/exynos8895/Kconfig
+new file mode 100644
+index 0000000000000..257cf270a8f96
+--- /dev/null
++++ b/drivers/gpu/drm/exynos8895/Kconfig
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config DRM_EXYNOS8895_DECON
++	tristate "Exynos 8895 DECON zero-copy KMS for a bootloader-set-up panel"
++	depends on DRM && OF && (ARCH_EXYNOS || COMPILE_TEST)
++	select APERTURE_HELPERS
++	select DRM_CLIENT_SELECTION
++	select DRM_GEM_DMA_HELPER
++	select DRM_KMS_HELPER
++	help
++	  KMS driver for the internal panel of Exynos 8895 phones (Galaxy S8)
++	  that keeps the DECON0, DSIM and panel setup the bootloader leaves
++	  and scans out GEM buffers directly from the DPU DMA, replacing
++	  simpledrm's per-frame CPU copy.
+diff --git a/drivers/gpu/drm/exynos8895/Makefile b/drivers/gpu/drm/exynos8895/Makefile
+new file mode 100644
+index 0000000000000..01a1cc5693cb5
+--- /dev/null
++++ b/drivers/gpu/drm/exynos8895/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_DRM_EXYNOS8895_DECON) += exynos8895_decon.o
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_decon.c b/drivers/gpu/drm/exynos8895/exynos8895_decon.c
+new file mode 100644
+index 0000000000000..f57584ac72fec
+--- /dev/null
++++ b/drivers/gpu/drm/exynos8895/exynos8895_decon.c
+@@ -0,0 +1,680 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Zero-copy KMS for the Exynos 8895 internal panel, on the DECON0 + DSIM
++ * pipeline the bootloader sets up.
++ *
++ * On the Galaxy S8, S-Boot leaves DECON0 running in MIPI command mode: frames
++ * are triggered by the panel's TE line, window 5 copies DPU DMA channel G0
++ * (no blending), and the DSIM sends them to the S6E3HA6 panel with DSC.
++ * This driver keeps all of that and only changes what G0 reads: a page flip
++ * writes the IDMA base address, format and source width, then requests a
++ * DECON shadow update. The hardware latches the new registers at the next
++ * frame start, so the GPU's buffer is scanned out directly, with no copy.
++ *
++ * Flip completion waits for the frame start that latched the update
++ * (SHADOW_REG_UPDATE_REQ reads back 0). When the panel sleeps there is no
++ * TE and therefore no frame, so a timer completes the flip instead.
++ *
++ * Register layout from Samsung's vendor kernel (dpu/regs-decon.h,
++ * dpu/regs-dpp.h, decon_reg.c, dpp_reg.c).
++ */
++
++#include <linux/aperture.h>
++#include <linux/bitfield.h>
++#include <linux/dma-mapping.h>
++#include <linux/hrtimer.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_plane.h>
++#include <drm/drm_print.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
++
++#define DRIVER_NAME	"exynos8895-decon"
++
++/* DECON0 */
++#define DECON_GLOBAL_CONTROL		0x0000
++#define DECON_INTERRUPT_ENABLE		0x0040
++#define  DECON_FRAME_DONE_INT_EN	BIT(13)
++#define  DECON_FRAME_START_INT_EN	BIT(12)
++#define  DECON_INT_EN			BIT(0)
++#define DECON_INTERRUPT_PENDING		0x004c
++#define  DECON_FRAME_DONE_INT_PEND	BIT(13)
++#define  DECON_FRAME_START_INT_PEND	BIT(12)
++#define  DECON_UNDER_FLOW_INT_PEND	BIT(8)
++#define DECON_SHADOW_REG_UPDATE_REQ	0x0060
++#define  DECON_SHADOW_UPDATE_GLOBAL	BIT(31)
++#define  DECON_SHADOW_UPDATE_WIN(w)	BIT(w)
++#define DECON_HW_SW_TRIG_CONTROL	0x0070
++#define DECON_BLENDER_BG_IMAGE_SIZE_0	0x0200
++#define DECON_WIN_EN			0x0214
++#define DECON_WIN_CHMAP			0x0218
++
++/* DPU DMA channel (IDMA) */
++#define IDMA_ENABLE			0x0000
++#define IDMA_IN_CON			0x0008
++#define  IDMA_IMG_FORMAT_MASK		GENMASK(15, 11)
++#define  IDMA_IMG_FORMAT_XRGB8888	4
++#define IDMA_SRC_SIZE			0x0010
++#define  IDMA_SRC_HEIGHT(v)		((v) << 16)
++#define  IDMA_SRC_WIDTH(v)		((v) << 0)
++#define IDMA_SRC_OFFSET			0x0014
++#define IDMA_IMG_SIZE			0x0018
++#define  IDMA_IMG_HEIGHT(v)		((v) << 16)
++#define  IDMA_IMG_WIDTH(v)		((v) << 0)
++#define IDMA_IN_BASE_ADDR_Y		0x0040
++
++/* S-Boot drives the panel from window 5 <- DPU DMA G0 */
++#define PANEL_WIN			5
++
++/* S6E3HA6 on the SM-G950F (vendor exynos8895-display-lcd.dtsi) */
++#define PANEL_W		1440
++#define PANEL_H		2960
++#define PANEL_W_MM	70
++#define PANEL_H_MM	143
++
++/* Completes a flip when no frame comes (panel asleep, no TE) */
++#define FLIP_TIMEOUT_MS	50
++
++/*
++ * exynos8895_decon.enable=0 on the command line keeps simpledrm. Taking over
++ * later at runtime:
++ *   echo 1 > /sys/module/exynos8895_decon/parameters/enable
++ *   echo 12860000.display-controller > /sys/bus/platform/drivers/exynos8895-decon/bind
++ */
++static bool enable = true;
++module_param(enable, bool, 0644);
++MODULE_PARM_DESC(enable, "Take over the panel from simpledrm (default: true)");
++
++static bool irqs = true;
++module_param(irqs, bool, 0644);
++MODULE_PARM_DESC(irqs, "Use the DECON0 frame IRQs; false = 50 ms timer only");
++
++struct e8895_decon {
++	struct drm_device drm;
++	struct drm_plane plane;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++
++	void __iomem *decon;
++	void __iomem *idma;
++
++	/* S-Boot's framebuffer: scanned out when the plane is off */
++	phys_addr_t splash_base;
++	size_t splash_size;
++	void *splash;
++
++	/* protected by drm.event_lock */
++	struct drm_pending_vblank_event *event;
++	bool event_has_vblank_ref;
++	struct hrtimer flip_timer;
++	bool logged_flip;
++};
++
++#define to_e8895(d) container_of(d, struct e8895_decon, drm)
++
++static const struct drm_display_mode e8895_panel_mode = {
++	DRM_MODE("1440x2960", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++		 /* 60 Hz on the vendor porches; frames really follow TE */
++		 1446 * 2979 * 60 / 1000,
++		 PANEL_W, PANEL_W + 2, PANEL_W + 4, PANEL_W + 6, 0,
++		 PANEL_H, PANEL_H + 3, PANEL_H + 4, PANEL_H + 19, 0, 0),
++	.width_mm = PANEL_W_MM,
++	.height_mm = PANEL_H_MM,
++};
++
++static u32 e8895_shadow_mask(void)
++{
++	return DECON_SHADOW_UPDATE_GLOBAL | DECON_SHADOW_UPDATE_WIN(PANEL_WIN);
++}
++
++static void e8895_set_scanout(struct e8895_decon *d, u32 addr, u32 fmt,
++			      u32 src_w)
++{
++	u32 con;
++
++	con = readl(d->idma + IDMA_IN_CON);
++	con &= ~IDMA_IMG_FORMAT_MASK;
++	con |= FIELD_PREP(IDMA_IMG_FORMAT_MASK, fmt);
++	writel(con, d->idma + IDMA_IN_CON);
++
++	writel(IDMA_SRC_HEIGHT(PANEL_H) | IDMA_SRC_WIDTH(src_w),
++	       d->idma + IDMA_SRC_SIZE);
++	writel(0, d->idma + IDMA_SRC_OFFSET);
++	writel(IDMA_IMG_HEIGHT(PANEL_H) | IDMA_IMG_WIDTH(PANEL_W),
++	       d->idma + IDMA_IMG_SIZE);
++	writel(addr, d->idma + IDMA_IN_BASE_ADDR_Y);
++
++	/* latched at the next frame start */
++	writel(readl(d->decon + DECON_SHADOW_REG_UPDATE_REQ) |
++	       e8895_shadow_mask(), d->decon + DECON_SHADOW_REG_UPDATE_REQ);
++}
++
++static bool e8895_update_pending(struct e8895_decon *d)
++{
++	return readl(d->decon + DECON_SHADOW_REG_UPDATE_REQ) &
++	       e8895_shadow_mask();
++}
++
++/* --- plane --- */
++
++static const u32 e8895_formats[] = {
++	DRM_FORMAT_XRGB8888,
++	/* legacy AddFB depth 32 and GBM ARGB surfaces; alpha is ignored */
++	DRM_FORMAT_ARGB8888,
++};
++
++static const u64 e8895_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++static int e8895_plane_atomic_check(struct drm_plane *plane,
++				    struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *cs;
++	struct drm_framebuffer *fb = ps->fb;
++	int ret;
++
++	if (!ps->crtc)
++		return 0;
++
++	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
++	ret = drm_atomic_helper_check_plane_state(ps, cs,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  false, true);
++	if (ret || !ps->visible)
++		return ret;
++
++	/* the IDMA takes the stride as a width in pixels */
++	if (fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff ||
++	    fb->pitches[0] / 4 < PANEL_W) {
++		drm_dbg_kms(plane->dev, "unsupported pitch %u\n",
++			    fb->pitches[0]);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void e8895_plane_atomic_update(struct drm_plane *plane,
++				      struct drm_atomic_commit *state)
++{
++	struct e8895_decon *d = to_e8895(plane->dev);
++	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = ps->fb;
++	dma_addr_t addr;
++	u32 fmt;
++
++	if (!fb || !ps->visible)
++		return;
++
++	addr = drm_fb_dma_get_gem_addr(fb, ps, 0);
++	if (WARN_ON_ONCE(upper_32_bits(addr)))
++		return;
++
++	/* window 5 copies without blending, so ARGB scans out as XRGB */
++	fmt = IDMA_IMG_FORMAT_XRGB8888;
++
++	e8895_set_scanout(d, lower_32_bits(addr), fmt, fb->pitches[0] / 4);
++	if (!d->logged_flip) {
++		d->logged_flip = true;
++		drm_info(&d->drm, "first scanout: %pad pitch %u fmt %u, update_req %#x\n",
++			 &addr, fb->pitches[0], fmt,
++			 readl(d->decon + DECON_SHADOW_REG_UPDATE_REQ));
++	}
++}
++
++/*
++ * The DECON cannot be stopped and restarted without redoing S-Boot's setup,
++ * so "off" scans out S-Boot's buffer, cleared to black.
++ */
++static void e8895_scanout_black(struct e8895_decon *d)
++{
++	/* writel() orders the memset before the new base address */
++	memset(d->splash, 0, d->splash_size);
++	e8895_set_scanout(d, d->splash_base, IDMA_IMG_FORMAT_XRGB8888, PANEL_W);
++}
++
++static void e8895_plane_atomic_disable(struct drm_plane *plane,
++				       struct drm_atomic_commit *state)
++{
++	e8895_scanout_black(to_e8895(plane->dev));
++}
++
++static const struct drm_plane_helper_funcs e8895_plane_helper_funcs = {
++	.atomic_check = e8895_plane_atomic_check,
++	.atomic_update = e8895_plane_atomic_update,
++	.atomic_disable = e8895_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs e8895_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.atomic_create_state = drm_atomic_helper_plane_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++/* --- CRTC --- */
++
++static void e8895_send_event_locked(struct e8895_decon *d)
++{
++	lockdep_assert_held(&d->drm.event_lock);
++
++	if (!d->event)
++		return;
++	drm_crtc_send_vblank_event(&d->crtc, d->event);
++	d->event = NULL;
++	if (d->event_has_vblank_ref)
++		drm_crtc_vblank_put(&d->crtc);
++}
++
++static enum hrtimer_restart e8895_flip_timeout(struct hrtimer *t)
++{
++	struct e8895_decon *d = container_of(t, struct e8895_decon, flip_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&d->drm.event_lock, flags);
++	e8895_send_event_locked(d);
++	spin_unlock_irqrestore(&d->drm.event_lock, flags);
++
++	return HRTIMER_NORESTART;
++}
++
++static irqreturn_t e8895_irq(int irq, void *arg)
++{
++	struct e8895_decon *d = arg;
++	u32 pend;
++
++	pend = readl(d->decon + DECON_INTERRUPT_PENDING);
++	pend &= DECON_FRAME_START_INT_PEND | DECON_FRAME_DONE_INT_PEND |
++		DECON_UNDER_FLOW_INT_PEND;
++	if (!pend)
++		return IRQ_NONE;
++	writel(pend, d->decon + DECON_INTERRUPT_PENDING);
++
++	if (pend & DECON_FRAME_START_INT_PEND)
++		drm_crtc_handle_vblank(&d->crtc);
++
++	spin_lock(&d->drm.event_lock);
++	if (d->event && !e8895_update_pending(d)) {
++		hrtimer_try_to_cancel(&d->flip_timer);
++		e8895_send_event_locked(d);
++	}
++	spin_unlock(&d->drm.event_lock);
++
++	return IRQ_HANDLED;
++}
++
++static int e8895_enable_vblank(struct drm_crtc *crtc)
++{
++	struct e8895_decon *d = to_e8895(crtc->dev);
++	u32 v = readl(d->decon + DECON_INTERRUPT_ENABLE);
++
++	if (!irqs)
++		return -EOPNOTSUPP;
++	writel(DECON_FRAME_START_INT_PEND | DECON_FRAME_DONE_INT_PEND,
++	       d->decon + DECON_INTERRUPT_PENDING);
++	writel(v | DECON_INT_EN | DECON_FRAME_START_INT_EN |
++	       DECON_FRAME_DONE_INT_EN, d->decon + DECON_INTERRUPT_ENABLE);
++	return 0;
++}
++
++static void e8895_disable_vblank(struct drm_crtc *crtc)
++{
++	struct e8895_decon *d = to_e8895(crtc->dev);
++	u32 v = readl(d->decon + DECON_INTERRUPT_ENABLE);
++
++	writel(v & ~(DECON_FRAME_START_INT_EN | DECON_FRAME_DONE_INT_EN),
++	       d->decon + DECON_INTERRUPT_ENABLE);
++}
++
++static void e8895_crtc_atomic_enable(struct drm_crtc *crtc,
++				     struct drm_atomic_commit *state)
++{
++	drm_crtc_vblank_on(crtc);
++}
++
++static void e8895_crtc_atomic_disable(struct drm_crtc *crtc,
++				      struct drm_atomic_commit *state)
++{
++	struct e8895_decon *d = to_e8895(crtc->dev);
++	unsigned long flags;
++
++	hrtimer_cancel(&d->flip_timer);
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	e8895_send_event_locked(d);
++	if (crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++
++	drm_crtc_vblank_off(crtc);
++}
++
++static void e8895_crtc_atomic_flush(struct drm_crtc *crtc,
++				    struct drm_atomic_commit *state)
++{
++	struct e8895_decon *d = to_e8895(crtc->dev);
++	struct drm_pending_vblank_event *event = crtc->state->event;
++	unsigned long flags;
++
++	if (!event)
++		return;
++	crtc->state->event = NULL;
++
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (!crtc->state->active) {
++		drm_crtc_send_vblank_event(crtc, event);
++	} else {
++		WARN_ON(d->event);
++		d->event = event;
++		d->event_has_vblank_ref = irqs && !drm_crtc_vblank_get(crtc);
++		/* without IRQs: one frame, else the no-TE fallback */
++		hrtimer_start(&d->flip_timer,
++			      ms_to_ktime(d->event_has_vblank_ref ?
++					  FLIP_TIMEOUT_MS : 16),
++			      HRTIMER_MODE_REL);
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static const struct drm_crtc_helper_funcs e8895_crtc_helper_funcs = {
++	.atomic_enable = e8895_crtc_atomic_enable,
++	.atomic_disable = e8895_crtc_atomic_disable,
++	.atomic_flush = e8895_crtc_atomic_flush,
++};
++
++static const struct drm_crtc_funcs e8895_crtc_funcs = {
++	.atomic_create_state = drm_atomic_helper_crtc_create_state,
++	.destroy = drm_crtc_cleanup,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = e8895_enable_vblank,
++	.disable_vblank = e8895_disable_vblank,
++};
++
++/* --- connector --- */
++
++static int e8895_connector_get_modes(struct drm_connector *connector)
++{
++	return drm_connector_helper_get_modes_fixed(connector, &e8895_panel_mode);
++}
++
++static const struct drm_connector_helper_funcs e8895_connector_helper_funcs = {
++	.get_modes = e8895_connector_get_modes,
++};
++
++static const struct drm_connector_funcs e8895_connector_funcs = {
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_encoder_funcs e8895_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
++};
++
++static const struct drm_mode_config_funcs e8895_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(e8895_fops);
++
++static const struct drm_driver e8895_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &e8895_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "exynos8895",
++	.desc = "Exynos 8895 DECON (bootloader-set-up panel)",
++	.major = 1,
++	.minor = 0,
++};
++
++static int e8895_modeset_init(struct e8895_decon *d)
++{
++	struct drm_device *drm = &d->drm;
++	int ret;
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++
++	drm->mode_config.min_width = PANEL_W;
++	drm->mode_config.max_width = 8192;
++	drm->mode_config.min_height = PANEL_H;
++	drm->mode_config.max_height = 8192;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &e8895_mode_config_funcs;
++
++	ret = drm_universal_plane_init(drm, &d->plane, 0, &e8895_plane_funcs,
++				       e8895_formats, ARRAY_SIZE(e8895_formats),
++				       e8895_modifiers, DRM_PLANE_TYPE_PRIMARY,
++				       NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&d->plane, &e8895_plane_helper_funcs);
++	ret = drm_plane_create_blend_mode_property(&d->plane,
++						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
++	if (ret)
++		return ret;
++
++	ret = drm_crtc_init_with_planes(drm, &d->crtc, &d->plane, NULL,
++					&e8895_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&d->crtc, &e8895_crtc_helper_funcs);
++
++	ret = drm_encoder_init(drm, &d->encoder, &e8895_encoder_funcs,
++			       DRM_MODE_ENCODER_DSI, NULL);
++	if (ret)
++		return ret;
++	d->encoder.possible_crtcs = drm_crtc_mask(&d->crtc);
++
++	ret = drm_connector_init(drm, &d->connector, &e8895_connector_funcs,
++				 DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		return ret;
++	drm_connector_helper_add(&d->connector, &e8895_connector_helper_funcs);
++	d->connector.display_info.width_mm = PANEL_W_MM;
++	d->connector.display_info.height_mm = PANEL_H_MM;
++	drm_connector_set_panel_orientation(&d->connector,
++					    DRM_MODE_PANEL_ORIENTATION_NORMAL);
++
++	ret = drm_connector_attach_encoder(&d->connector, &d->encoder);
++	if (ret)
++		return ret;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++
++	drm_mode_config_reset(drm);
++	return 0;
++}
++
++/* Refuse to touch a pipeline that does not look like S-Boot's panel setup */
++static int e8895_check_hw(struct e8895_decon *d)
++{
++	struct device *dev = d->drm.dev;
++	u32 gc = readl(d->decon + DECON_GLOBAL_CONTROL);
++	u32 bg = readl(d->decon + DECON_BLENDER_BG_IMAGE_SIZE_0);
++	u32 win_en = readl(d->decon + DECON_WIN_EN);
++	u32 base = readl(d->idma + IDMA_IN_BASE_ADDR_Y);
++
++	dev_info(dev,
++		 "DECON0 ctrl %#x bg %#x win_en %#x chmap %#x trig %#x irq_en %#x; G0 en %#x con %#x base %#x\n",
++		 gc, bg, win_en, readl(d->decon + DECON_WIN_CHMAP),
++		 readl(d->decon + DECON_HW_SW_TRIG_CONTROL),
++		 readl(d->decon + DECON_INTERRUPT_ENABLE),
++		 readl(d->idma + IDMA_ENABLE), readl(d->idma + IDMA_IN_CON),
++		 base);
++
++	if ((gc & 0x3) != 0x3 ||
++	    bg != (PANEL_H << 16 | PANEL_W) ||
++	    !(win_en & BIT(PANEL_WIN * 4))) {
++		dev_err(dev, "DECON0 is not running the panel as S-Boot leaves it\n");
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static int e8895_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct e8895_decon *d;
++	struct resource res;
++	int irq, i, ret;
++
++	if (!enable)
++		return -ENODEV;
++
++	d = devm_drm_dev_alloc(dev, &e8895_driver, struct e8895_decon, drm);
++	if (IS_ERR(d))
++		return PTR_ERR(d);
++	platform_set_drvdata(pdev, d);
++
++	d->decon = devm_platform_ioremap_resource_byname(pdev, "decon");
++	if (IS_ERR(d->decon))
++		return PTR_ERR(d->decon);
++	d->idma = devm_platform_ioremap_resource_byname(pdev, "idma");
++	if (IS_ERR(d->idma))
++		return PTR_ERR(d->idma);
++
++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
++	if (ret)
++		return dev_err_probe(dev, ret, "no memory-region\n");
++	if (resource_size(&res) < PANEL_W * PANEL_H * 4 ||
++	    upper_32_bits(res.start))
++		return dev_err_probe(dev, -EINVAL, "bad memory-region\n");
++	d->splash_base = res.start;
++	d->splash_size = PANEL_W * PANEL_H * 4;
++	d->splash = devm_memremap(dev, d->splash_base, d->splash_size,
++				  MEMREMAP_WC);
++	if (IS_ERR(d->splash))
++		return PTR_ERR(d->splash);
++
++	dev_dbg(dev, "probe: regs mapped, splash at %pa\n", &d->splash_base);
++	ret = e8895_check_hw(d);
++	if (ret)
++		return ret;
++
++	/* IN_BASE_ADDR_Y is 32 bits; the DPU sysmmus are in bypass */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	hrtimer_setup(&d->flip_timer, e8895_flip_timeout, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL);
++
++	ret = e8895_modeset_init(d);
++	if (ret)
++		return ret;
++	dev_dbg(dev, "probe: modeset init done\n");
++
++	/*
++	 * Drop whatever S-Boot enabled; vblank IRQs stay off until DRM asks
++	 * for them.
++	 */
++	writel(DECON_INT_EN, d->decon + DECON_INTERRUPT_ENABLE);
++	writel(~0u, d->decon + DECON_INTERRUPT_PENDING);
++
++	for (i = 0; irqs && i < 2; i++) {
++		irq = platform_get_irq(pdev, i);
++		if (irq < 0)
++			return irq;
++		ret = devm_request_irq(dev, irq, e8895_irq, 0,
++				       dev_name(dev), d);
++		if (ret)
++			return ret;
++	}
++
++	dev_dbg(dev, "probe: irqs %s, removing simpledrm\n",
++		 irqs ? "requested" : "off");
++	/* simpledrm scans out of the same buffer: take it over */
++	ret = aperture_remove_conflicting_devices(d->splash_base,
++						  d->splash_size, DRIVER_NAME);
++	if (ret)
++		return ret;
++
++	ret = drm_dev_register(&d->drm, 0);
++	if (ret)
++		return ret;
++	dev_dbg(dev, "probe: registered, starting fbdev\n");
++
++	drm_client_setup(&d->drm, NULL);
++	dev_info(dev, "panel scanout taken over from S-Boot\n");
++	return 0;
++}
++
++static void e8895_remove(struct platform_device *pdev)
++{
++	struct e8895_decon *d = platform_get_drvdata(pdev);
++
++	drm_dev_unplug(&d->drm);
++	drm_atomic_helper_shutdown(&d->drm);
++	hrtimer_cancel(&d->flip_timer);
++}
++
++static void e8895_shutdown(struct platform_device *pdev)
++{
++	struct e8895_decon *d = platform_get_drvdata(pdev);
++
++	drm_atomic_helper_shutdown(&d->drm);
++}
++
++static const struct of_device_id e8895_of_match[] = {
++	{ .compatible = "samsung,exynos8895-decon-sboot" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, e8895_of_match);
++
++static struct platform_driver e8895_platform_driver = {
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = e8895_of_match,
++	},
++	.probe = e8895_probe,
++	.remove = e8895_remove,
++	.shutdown = e8895_shutdown,
++};
++module_platform_driver(e8895_platform_driver);
++
++MODULE_DESCRIPTION("Exynos 8895 DECON zero-copy KMS for the bootloader-set-up panel");
++MODULE_LICENSE("GPL");

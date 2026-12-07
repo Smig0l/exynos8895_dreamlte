@@ -1,0 +1,35 @@
+arm64: dts: exynos8895-dreamlte: add the zero-copy panel KMS node
+
+Describe DECON0 and DPU DMA channel G0 for the exynos8895 S-Boot panel
+KMS driver (patch 0040): the registers it repoints, the frame start and
+frame done interrupts (SPI 143/144, vendor decon_f order) and S-Boot's
+framebuffer, scanned out while the plane is off. The simple-framebuffer
+node stays for the early console; the driver removes simpledrm.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -105,6 +105,21 @@
+ 		reg = <0x0 0x12870000 0x100>;
+ 	};
+ 
++	/*
++	 * Zero-copy KMS on the same S-Boot pipeline: DECON0 window 5 <- DPU
++	 * DMA G0. Page flips repoint G0; simpledrm is removed at probe.
++	 * Interrupts: frame start, frame done (vendor decon_f order).
++	 */
++	display-controller@12860000 {
++		compatible = "samsung,exynos8895-decon-sboot";
++		reg = <0x0 0x12860000 0x1000>, <0x0 0x128b1000 0x100>;
++		reg-names = "decon", "idma";
++		interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "frame-start", "frame-done";
++		memory-region = <&cont_splash_mem>;
++	};
++
+ 	/* TODO: Remove once PMIC is implemented  */
+ 	reg_placeholder: regulator-0 {
+ 		compatible = "regulator-fixed";

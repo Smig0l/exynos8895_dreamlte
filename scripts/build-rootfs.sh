@@ -18,9 +18,14 @@ aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-file
 # from trixie-backports. mesa-vulkan-drivers = PanVK (experimental on G71).
 MESA="libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers"
 
-# Desktop (HANDOFF-GPU.md §0.2e): sway on simpledrm, rendered by Panfrost,
-# started by hand with s8-desktop or systemctl start s8-desktop (not enabled).
+# Desktop (HANDOFF-GPU.md §0.2e): sway on the zero-copy panel KMS driver
+# (HANDOFF-DISPLAY.md, patch 0040; simpledrm if it is off), rendered by
+# Panfrost. s8-desktop.service is enabled: sway starts on tty1 at boot.
 DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-tools"
+
+# Installed by hand on the phone during bring-up (2026-12-07): browser,
+# GPU tests (HANDOFF-GPU.md) and debugging tools.
+EXTRA="firefox-esr glmark2-es2-drm mesa-utils-bin vkmark evtest i2c-tools strace htop fastfetch"
 
 mmdebstrap --arch=arm64 --variant=minbase \
 	--include=systemd-sysv,udev,dbus,kmod,iproute2,iputils-ping,procps,openssh-server,nano,less,e2fsprogs,dosfstools,parted,ca-certificates,apt-utils,iw,wpasupplicant,pciutils,wireless-regdb,systemd-resolved,systemd-timesyncd \
@@ -44,7 +49,8 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \
-	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-desktop $P/scripts/rootfs-files/s8-bar \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-sway.conf \"\$1/etc/s8/sway.conf\" && cp $P/scripts/rootfs-files/s8-desktop.service \"\$1/etc/systemd/system/\"" \
+	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $EXTRA" \
+	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-desktop $P/scripts/rootfs-files/s8-bar \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-sway.conf \"\$1/etc/s8/sway.conf\" && install -Dm644 $P/scripts/rootfs-files/s8-panvk.sh \"\$1/etc/profile.d/s8-panvk.sh\" && cp $P/scripts/rootfs-files/s8-desktop.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-desktop.service" \
 	trixie "$OUT" "deb http://deb.debian.org/debian trixie main" \
 	"deb http://deb.debian.org/debian trixie-backports main"
 

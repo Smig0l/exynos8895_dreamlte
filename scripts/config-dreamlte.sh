@@ -70,6 +70,11 @@ $C -e UNIX98_PTYS -e DEVMEM
 
 # Early display and logs (SYSFB_SIMPLEFB needs EFI/x86; simpledrm reads the DT node directly)
 $C -e DRM -e DRM_SIMPLEDRM -e FB -e FRAMEBUFFER_CONSOLE -e DRM_FBDEV_EMULATION
+# Zero-copy panel KMS (patch 0040): replaces simpledrm at probe, scans out
+# CMA buffers. One 1440x2960 XRGB buffer is 17 MB: fbdev + sway's 3-4
+# scanout buffers need far more than the 32 MB default.
+# exynos8895_decon.enable=0 on the cmdline keeps simpledrm.
+$C -e DRM_EXYNOS8895_DECON -e DMA_CMA --set-val CMA_SIZE_MBYTES 256
 # Terminus 16x32 console font: fbcon picks it by itself at 1440x2960 (90x92
 # characters; 8x16 gave 180x185). fbcon=font:VGA8x16 on the cmdline restores
 # 8x16. -k: scripts/config upper-cases symbol names otherwise.
