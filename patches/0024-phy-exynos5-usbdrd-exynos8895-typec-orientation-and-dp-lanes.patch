@@ -1,0 +1,594 @@
+phy: exynos5-usbdrd: exynos8895: Type-C orientation and DisplayPort lanes
+
+The Exynos8895 USB 3 PHY has two ports, one per Type-C plug orientation;
+the PIPE3 mux picks the one the link uses (USB 2.0 stays on port 0). Add
+an Exynos8895 orientation switch that moves USB 3 to port 1 for a CC2
+plug (port 1 gets port 0's clock setup and a port reset, as Samsung's CAL
+exynos_cal_ss_enable()), and a Type-C mode switch for DisplayPort
+alternate mode: pin assignment D gives the port USB does not use to DP
+(USB 3 stays), C/E give both (USB 2.0 only, U3 root port disabled). The
+USB 3 PHY releases a DP port through CR-port overrides (MPLL, TX/RX off),
+from samsung_exynos_cal_usb3phy_dp_altmode_*. If the CR port does not
+answer (dwc3 resets the PHY interface during a role switch, e.g. right
+after DR_Swap), the overrides are retried from a delayed work. Type-C
+state that comes before phy_init is applied there.
+
+The switch/mux callbacks are per-variant drvdata fields; others keep the
+gs101 orientation switch. exynos8895_flip_ss_port swaps the port mapping
+(for testing).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index 6acb323..7909cc2 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -11,6 +11,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+@@ -24,6 +25,9 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/soc/samsung/exynos-regs-pmu.h>
+ #include <linux/usb/typec.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_dp.h>
++#include <linux/workqueue.h>
+ #include <linux/usb/typec_mux.h>
+ 
+ /* Exynos USB PHY registers */
+@@ -227,6 +231,15 @@
+ #define PHYSEL_PIPE_CLK				BIT(3)
+ #define PHYSEL_PIPE				BIT(1)
+ 
++#define EXYNOS8895_PHYPARAM1_PHY_RESET_SEL	BIT(31)
++#define EXYNOS8895_LINKSYSTEM_PHY_SW_RESET	BIT(29)
++
++/* Exynos8895 SS PHY CR-port registers (Synopsys USB3 PHY) */
++#define EXYNOS8895_CR_SUP_MPLL_OVRD_IN_LO	0x0011
++#define EXYNOS8895_CR_LANE_TX_OVRD_IN_LO	0x1000
++#define EXYNOS8895_CR_LANE_RX_OVRD_IN_LO	0x1005
++#define EXYNOS8895_CR_LANE_RX_OVRD_IN_HI	0x1006
++
+ /* Exynos850: USB DRD PHY registers */
+ #define EXYNOS850_DRD_LINKCTRL			0x04
+ #define LINKCTRL_FORCE_RXELECIDLE		BIT(18)
+@@ -518,6 +531,8 @@ struct exynos5_usbdrd_phy_drvdata {
+ 	u32 pmu_offset_usbdrd0_phy;
+ 	u32 pmu_offset_usbdrd0_phy_ss;
+ 	u32 pmu_offset_usbdrd1_phy;
++	typec_switch_set_fn_t orien_sw_set;
++	typec_mux_set_fn_t mux_set;
+ };
+ 
+ /**
+@@ -541,6 +556,13 @@ struct exynos5_usbdrd_phy_drvdata {
+  * @reg_phy2: Exynos8895 second PHY port (Type-C flip) register base
+  * @reg_refclk: Exynos8895 USBPHY reference clock select register base
+  * @exynos8895_mapped: Exynos8895 extra register windows are mapped
++ * @exynos8895_up: Exynos8895 PHY initialised (clocks on, registers valid)
++ * @ss_port: Exynos8895 PHY port carrying USB SuperSpeed (0 or 1)
++ * @dp_ports: Exynos8895 PHY ports given to DisplayPort (bit per port)
++ * @mux: TypeC mode switch handle (DisplayPort alternate mode lanes)
++ * @dp_retry: DP ports whose CR-port overrides still have to be written
++ * @dp_retries: retries left for @dp_retry
++ * @dp_work: retries the CR-port overrides
+  */
+ struct exynos5_usbdrd_phy {
+ 	struct device *dev;
+@@ -569,6 +591,13 @@ struct exynos5_usbdrd_phy {
+ 	void __iomem *reg_phy2;
+ 	void __iomem *reg_refclk;
+ 	bool exynos8895_mapped;
++	bool exynos8895_up;
++	unsigned int ss_port;
++	unsigned int dp_ports;
++	struct typec_mux_dev *mux;
++	unsigned int dp_retry;
++	unsigned int dp_retries;
++	struct delayed_work dp_work;
+ };
+ 
+ static inline
+@@ -1474,6 +1503,397 @@ static void exynos8895_usbdrd_q_ch(void __iomem *base)
+ 	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
+ }
+ 
++/*
++ * Type-C orientation and DisplayPort alternate mode.
++ *
++ * The SuperSpeed lanes of the Type-C receptacle go to two PHY ports: port 0
++ * for one plug orientation, port 1 for the other. The PIPE3 mux (PHY
++ * selection register, port 0 window) picks the port the USB 3 link uses;
++ * USB 2.0 (UTMI) always stays on port 0. In DisplayPort alternate mode the
++ * DP PHY drives the lanes of the port USB does not use (2 lanes, pin
++ * assignment D) or of both ports (4 lanes, C/E); the USB 3 PHY then has to
++ * release those lanes: its TX/RX and MPLL are switched off through CR-port
++ * overrides. Sequences follow Samsung's CAL (phy-samsung-usb3-cal.c,
++ * samsung_exynos_cal_usb3phy_dp_altmode_*, exynos_cal_ss_enable).
++ *
++ * On dreamlte the CC1 orientation (S2MM005 "cc 2/1", orientation GPIO
++ * gpi1-7 high) uses port 0 and CC2 uses port 1, as in Samsung's driver
++ * (used_phy_port = !gpi1-7).
++ */
++static bool exynos8895_flip_ss_port;
++module_param(exynos8895_flip_ss_port, bool, 0644);
++MODULE_PARM_DESC(exynos8895_flip_ss_port,
++		 "Exynos8895: swap the PHY port used for each Type-C orientation");
++
++static int exynos8895_cr_handshake(void __iomem *base, u32 val, u32 cmd)
++{
++	u32 ack;
++	int ret;
++
++	writel(val | cmd, base + EXYNOS5_DRD_PHYREG0);
++	ret = readl_poll_timeout_atomic(base + EXYNOS5_DRD_PHYREG1, ack,
++					ack & PHYREG1_CR_ACK, 1, 100);
++	if (!ret) {
++		udelay(5);
++		writel(val, base + EXYNOS5_DRD_PHYREG0);
++		ret = readl_poll_timeout_atomic(base + EXYNOS5_DRD_PHYREG1,
++						ack, !(ack & PHYREG1_CR_ACK),
++						1, 100);
++	}
++	udelay(5);
++	return ret;
++}
++
++/* One CR-port access: load @data, then strobe @cmd1 and, if set, @cmd2. */
++static int exynos8895_cr_op(void __iomem *base, u16 data, u32 cmd1, u32 cmd2,
++			    u16 *out)
++{
++	u32 val;
++	int ret;
++
++	val = readl(base + EXYNOS5_DRD_PHYREG0) & ~GENMASK(19, 0);
++	val |= FIELD_PREP(PHYREG0_CR_DATA_IN, data);
++	writel(val, base + EXYNOS5_DRD_PHYREG0);
++
++	ret = exynos8895_cr_handshake(base, val, cmd1);
++	if (!ret && cmd2)
++		ret = exynos8895_cr_handshake(base, val, cmd2);
++	if (!ret && out)
++		*out = FIELD_GET(PHYREG0_CR_DATA_OUT,
++				 readl(base + EXYNOS5_DRD_PHYREG1));
++	udelay(50);
++	return ret;
++}
++
++static int exynos8895_cr_update(struct exynos5_usbdrd_phy *phy_drd,
++				void __iomem *base, u16 addr, u16 mask, u16 val)
++{
++	u16 reg = 0;
++	int ret;
++
++	ret = exynos8895_cr_op(base, addr, PHYREG0_CR_CAP_ADDR, 0, NULL);
++	if (!ret)
++		ret = exynos8895_cr_op(base, 0, PHYREG0_CR_CAP_DATA,
++				       PHYREG0_CR_READ, &reg);
++	if (!ret) {
++		reg = (reg & ~mask) | (val & mask);
++		ret = exynos8895_cr_op(base, addr, PHYREG0_CR_CAP_ADDR, 0,
++				       NULL);
++	}
++	if (!ret)
++		ret = exynos8895_cr_op(base, reg, PHYREG0_CR_CAP_DATA,
++				       PHYREG0_CR_WRITE, NULL);
++	if (ret)
++		dev_err(phy_drd->dev, "CR-port 0x%04x access timed out\n",
++			addr);
++	return ret;
++}
++
++static void __iomem *exynos8895_port_base(struct exynos5_usbdrd_phy *phy_drd,
++					  unsigned int port)
++{
++	return port ? phy_drd->reg_phy2 : phy_drd->reg_phy;
++}
++
++/* PHY software reset of one port (vendor: dp_altmode_set_phy_enable) */
++static void exynos8895_port_sw_reset(void __iomem *base)
++{
++	u32 reg;
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM1);
++	writel(reg | EXYNOS8895_PHYPARAM1_PHY_RESET_SEL,
++	       base + EXYNOS5_DRD_PHYPARAM1);
++
++	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
++	writel(reg | EXYNOS8895_LINKSYSTEM_PHY_SW_RESET,
++	       base + EXYNOS5_DRD_LINKSYSTEM);
++	udelay(10);
++	writel(reg & ~EXYNOS8895_LINKSYSTEM_PHY_SW_RESET,
++	       base + EXYNOS5_DRD_LINKSYSTEM);
++	udelay(10);
++
++	reg = readl(base + EXYNOS5_DRD_PHYPARAM1);
++	writel(reg & ~EXYNOS8895_PHYPARAM1_PHY_RESET_SEL,
++	       base + EXYNOS5_DRD_PHYPARAM1);
++	udelay(75);
++}
++
++/*
++ * Give the lanes of one PHY port to DisplayPort (@dp) or back to USB.
++ * Called with phy_mutex held and the PHY up.
++ */
++static int exynos8895_dp_port(struct exynos5_usbdrd_phy *phy_drd,
++			      unsigned int port, bool dp)
++{
++	void __iomem *base = exynos8895_port_base(phy_drd, port);
++	int ret = 0;
++	u32 reg;
++
++	if (dp) {
++		/*
++		 * The port's SS part must be powered for the overrides. Port 0
++		 * also carries USB 2.0: do not reset it while its SS part is
++		 * already on (as the vendor code).
++		 */
++		reg = readl(base + EXYNOS5_DRD_PHYTEST);
++		if (port != 0 || (reg & PHYTEST_POWERDOWN_SSP)) {
++			writel(reg & ~PHYTEST_POWERDOWN_SSP,
++			       base + EXYNOS5_DRD_PHYTEST);
++			exynos8895_port_sw_reset(base);
++		}
++
++		/* MPLL_EN override: off */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_SUP_MPLL_OVRD_IN_LO,
++				     0x3, 0x2);
++		/* TX_CM_EN override: off */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_TX_OVRD_IN_LO,
++				     0x300, 0x200);
++		/* RX_LOS_EN override: on */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_LO,
++				     0x3000, 0x3000);
++		/* TX_EN, TX_DATA_EN overrides: off */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_TX_OVRD_IN_LO,
++				     0xf0, 0xa0);
++		/* RX_DATA_EN, RX_PLL_EN overrides: off */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_LO,
++				     0x3c, 0x28);
++		/* RX_TERM_EN override (the vendor code sets only the enable) */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_LO,
++				     0x800, 0x800);
++		/* RX_RESET override: in reset */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_HI,
++				     0x3000, 0x3000);
++	} else {
++		/* Drop all the overrides above */
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_SUP_MPLL_OVRD_IN_LO, 0x3, 0);
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_TX_OVRD_IN_LO, 0x3f0, 0);
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_LO, 0x383c, 0);
++		ret |= exynos8895_cr_update(phy_drd, base,
++				     EXYNOS8895_CR_LANE_RX_OVRD_IN_HI, 0x3000, 0);
++
++		/* A port USB does not use goes back to power down */
++		if (port != phy_drd->ss_port) {
++			reg = readl(base + EXYNOS5_DRD_PHYTEST);
++			writel(reg | PHYTEST_POWERDOWN_SSP,
++			       base + EXYNOS5_DRD_PHYTEST);
++		}
++	}
++	return ret;
++}
++
++static void exynos8895_dp_retry_work(struct work_struct *work)
++{
++	struct exynos5_usbdrd_phy *phy_drd =
++		container_of(work, struct exynos5_usbdrd_phy, dp_work.work);
++	unsigned int port;
++
++	guard(mutex)(&phy_drd->phy_mutex);
++	phy_drd->dp_retry &= phy_drd->dp_ports;
++	if (!phy_drd->dp_retry || !phy_drd->exynos8895_up)
++		return;
++
++	for (port = 0; port < 2; port++) {
++		if ((phy_drd->dp_retry & BIT(port)) &&
++		    !exynos8895_dp_port(phy_drd, port, true)) {
++			phy_drd->dp_retry &= ~BIT(port);
++			dev_info(phy_drd->dev,
++				 "DisplayPort lanes released on PHY port %u (retry)\n",
++				 port);
++		}
++	}
++	if (phy_drd->dp_retry && --phy_drd->dp_retries)
++		schedule_delayed_work(&phy_drd->dp_work, msecs_to_jiffies(100));
++	else if (phy_drd->dp_retry)
++		dev_err(phy_drd->dev, "CR-port still not answering, DP lanes 0x%x not released\n",
++			phy_drd->dp_retry);
++}
++
++/* Set the ports DisplayPort owns. Called with phy_mutex held. */
++static void exynos8895_set_dp_ports(struct exynos5_usbdrd_phy *phy_drd,
++				    unsigned int ports)
++{
++	unsigned int old = phy_drd->dp_ports, port;
++	u32 reg;
++
++	if (!phy_drd->exynos8895_up || ports == old) {
++		phy_drd->dp_ports = ports;
++		return;
++	}
++
++	/* A port leaving DP needs no retry any more */
++	phy_drd->dp_retry &= ports;
++	for (port = 0; port < 2; port++) {
++		if ((old & BIT(port)) && !(ports & BIT(port)))
++			exynos8895_dp_port(phy_drd, port, false);
++	}
++	for (port = 0; port < 2; port++) {
++		if (!(old & BIT(port)) && (ports & BIT(port)) &&
++		    exynos8895_dp_port(phy_drd, port, true))
++			phy_drd->dp_retry |= BIT(port);
++	}
++	/*
++	 * The CR port does not answer while dwc3 resets the PHY interface
++	 * (e.g. a role switch right after DR_Swap): try again a bit later.
++	 */
++	if (phy_drd->dp_retry) {
++		phy_drd->dp_retries = 20;
++		mod_delayed_work(system_wq, &phy_drd->dp_work,
++				 msecs_to_jiffies(50));
++	}
++
++	/*
++	 * With 4 DP lanes no SuperSpeed is left: disable the U3 root port, as
++	 * the vendor code does. With 2 lanes USB 3 keeps its own port.
++	 */
++	reg = readl(phy_drd->reg_phy + EXYNOS5_DRD_LINKPORT);
++	if (ports & BIT(phy_drd->ss_port))
++		reg |= LINKPORT_HOST_U3_PORT_DISABLE;
++	else
++		reg &= ~LINKPORT_HOST_U3_PORT_DISABLE;
++	writel(reg, phy_drd->reg_phy + EXYNOS5_DRD_LINKPORT);
++
++	phy_drd->dp_ports = ports;
++	dev_info(phy_drd->dev, "DisplayPort lanes on PHY port(s) 0x%x, USB 3 on port %u%s\n",
++		 ports, phy_drd->ss_port,
++		 ports & BIT(phy_drd->ss_port) ? " (disabled)" : "");
++}
++
++/*
++ * Move the USB 3 PIPE interface to PHY port @port. Called with phy_mutex
++ * held. Port 1 gets the same clock setup as port 0 (vendor:
++ * exynos_cal_ss_enable() for the second port).
++ */
++static void exynos8895_set_ss_port(struct exynos5_usbdrd_phy *phy_drd,
++				   unsigned int port)
++{
++	void __iomem *b0 = phy_drd->reg_phy, *b1 = phy_drd->reg_phy2;
++	u32 reg, clkrst, t0, t1;
++
++	if (!phy_drd->exynos8895_up) {
++		phy_drd->ss_port = port;
++		return;
++	}
++	if (port == phy_drd->ss_port)
++		return;
++	if (phy_drd->dp_ports)
++		dev_warn(phy_drd->dev, "USB 3 port change while DisplayPort is on\n");
++
++	if (port == 1) {
++		reg = readl(b0 + EXYNOS5_DRD_PHYPARAM0) & ~PHYPARAM0_REF_USE_PAD;
++		writel(reg, b1 + EXYNOS5_DRD_PHYPARAM0);
++		writel(readl(b0 + EXYNOS5_DRD_PHYPARAM1),
++		       b1 + EXYNOS5_DRD_PHYPARAM1);
++		writel(readl(b0 + EXYNOS7870_DRD_PHYPARAM2),
++		       b1 + EXYNOS7870_DRD_PHYPARAM2);
++		writel(readl(b0 + EXYNOS7870_DRD_PHYPCSVAL),
++		       b1 + EXYNOS7870_DRD_PHYPCSVAL);
++
++		reg = readl(b1 + EXYNOS5_DRD_PHYPIPE);
++		writel(reg | EXYNOS8895_DRD_PHYPIPE_CLOCK_SEL,
++		       b1 + EXYNOS5_DRD_PHYPIPE);
++
++		/* Same clocks as port 0, with a port reset pulse */
++		clkrst = readl(b0 + EXYNOS5_DRD_PHYCLKRST) & ~PHYCLKRST_PORTRESET;
++		writel(clkrst | PHYCLKRST_PORTRESET, b1 + EXYNOS5_DRD_PHYCLKRST);
++		udelay(10);
++		writel(clkrst, b1 + EXYNOS5_DRD_PHYCLKRST);
++
++		/* q-channel workaround on port 1 (no link reset here) */
++		reg = readl(b1 + EXYNOS5_DRD_PHYRESUME);
++		reg |= PHYRESUME_DIS_ID0_QACT | PHYRESUME_DIS_VBUSVALID_QACT |
++		       PHYRESUME_DIS_BVALID_QACT | PHYRESUME_DIS_LINKGATE_QACT |
++		       PHYRESUME_FORCE_QACT;
++		writel(reg, b1 + EXYNOS5_DRD_PHYRESUME);
++	}
++
++	/* Power up the new SS port first, then power down the old one */
++	t0 = readl(b0 + EXYNOS5_DRD_PHYTEST);
++	t1 = readl(b1 + EXYNOS5_DRD_PHYTEST);
++	if (port == 1) {
++		writel((t1 & ~PHYTEST_POWERDOWN_SSP) | PHYTEST_POWERDOWN_HSP,
++		       b1 + EXYNOS5_DRD_PHYTEST);
++		udelay(1000);
++		writel(t0 | PHYTEST_POWERDOWN_SSP, b0 + EXYNOS5_DRD_PHYTEST);
++	} else {
++		writel(t0 & ~PHYTEST_POWERDOWN_SSP, b0 + EXYNOS5_DRD_PHYTEST);
++		udelay(1000);
++		writel(t1 | PHYTEST_POWERDOWN_SSP | PHYTEST_POWERDOWN_HSP,
++		       b1 + EXYNOS5_DRD_PHYTEST);
++	}
++
++	reg = readl(b0 + EXYNOS8895_DRD_PHYSELECTION);
++	if (port == 1)
++		reg |= PHYSEL_PIPE | PHYSEL_PIPE_CLK;
++	else
++		reg &= ~(PHYSEL_PIPE | PHYSEL_PIPE_CLK);
++	writel(reg, b0 + EXYNOS8895_DRD_PHYSELECTION);
++	udelay(500);
++
++	phy_drd->ss_port = port;
++	dev_info(phy_drd->dev, "USB 3 on PHY port %u (TEST %08x/%08x SEL %08x)\n",
++		 port, readl(b0 + EXYNOS5_DRD_PHYTEST),
++		 readl(b1 + EXYNOS5_DRD_PHYTEST),
++		 readl(b0 + EXYNOS8895_DRD_PHYSELECTION));
++}
++
++static int exynos8895_orien_sw_set(struct typec_switch_dev *sw,
++				   enum typec_orientation orientation)
++{
++	struct exynos5_usbdrd_phy *phy_drd = typec_switch_get_drvdata(sw);
++	unsigned int port;
++
++	/* Detach: keep the current port, the next attach picks one */
++	if (orientation == TYPEC_ORIENTATION_NONE)
++		return 0;
++
++	port = orientation == TYPEC_ORIENTATION_REVERSE;
++	if (exynos8895_flip_ss_port)
++		port = !port;
++
++	guard(mutex)(&phy_drd->phy_mutex);
++	phy_drd->orientation = orientation;
++	exynos8895_set_ss_port(phy_drd, port);
++	return 0;
++}
++
++static int exynos8895_mux_set(struct typec_mux_dev *mux,
++			      struct typec_mux_state *state)
++{
++	struct exynos5_usbdrd_phy *phy_drd = typec_mux_get_drvdata(mux);
++	unsigned int ports = 0;
++
++	if (state->alt && state->alt->svid != USB_TYPEC_DP_SID)
++		return 0;
++
++	guard(mutex)(&phy_drd->phy_mutex);
++	switch (state->mode) {
++	case TYPEC_DP_STATE_A:
++	case TYPEC_DP_STATE_C:
++	case TYPEC_DP_STATE_E:
++		ports = BIT(0) | BIT(1);		/* 4 lanes */
++		break;
++	case TYPEC_DP_STATE_B:
++	case TYPEC_DP_STATE_D:
++	case TYPEC_DP_STATE_F:
++		ports = BIT(!phy_drd->ss_port);		/* 2 lanes + USB 3 */
++		break;
++	default:					/* USB, safe */
++		break;
++	}
++	exynos8895_set_dp_ports(phy_drd, ports);
++	return 0;
++}
++
+ /*
+  * USB 2.0 role setup, from the vendor CAL: in host mode the PHY pulls D+/D-
+  * down and stops reporting the external VBUS valid; the HS tuning differs.
+@@ -1675,6 +2095,18 @@ static int exynos8895_usbdrd_phy_init(struct phy *phy)
+ 	/* dwc3 may have picked host mode before the PHY was initialised */
+ 	if (phy_get_mode(phy) == PHY_MODE_USB_HOST)
+ 		exynos8895_usbdrd_hs_mode(phy_drd->reg_phy, true);
++
++	/* utmi_init set up port 0: apply what Type-C asked for meanwhile */
++	scoped_guard(mutex, &phy_drd->phy_mutex) {
++		unsigned int ss_port = phy_drd->ss_port;
++		unsigned int dp_ports = phy_drd->dp_ports;
++
++		phy_drd->ss_port = 0;
++		phy_drd->dp_ports = 0;
++		phy_drd->exynos8895_up = true;
++		exynos8895_set_ss_port(phy_drd, ss_port);
++		exynos8895_set_dp_ports(phy_drd, dp_ports);
++	}
+ 	return 0;
+ }
+ 
+@@ -1685,6 +2117,14 @@ static int exynos8895_usbdrd_phy_exit(struct phy *phy)
+ 	void __iomem *base = phy_drd->reg_phy;
+ 	u32 reg;
+ 
++	/* Type-C state stays in ss_port/dp_ports for the next init */
++	scoped_guard(mutex, &phy_drd->phy_mutex)
++		phy_drd->exynos8895_up = false;
++
++	reg = readl(phy_drd->reg_phy2 + EXYNOS5_DRD_PHYTEST);
++	reg |= PHYTEST_POWERDOWN_HSP | PHYTEST_POWERDOWN_SSP;
++	writel(reg, phy_drd->reg_phy2 + EXYNOS5_DRD_PHYTEST);
++
+ 	reg = readl(base + EXYNOS5_DRD_PHYCLKRST);
+ 	reg |= PHYCLKRST_EN_UTMISUSPEND | PHYCLKRST_COMMONONN |
+ 	       PHYCLKRST_RETENABLEN;
+@@ -2296,6 +2736,13 @@ static void exynos5_usbdrd_orien_switch_unregister(void *data)
+ 	typec_switch_unregister(phy_drd->sw);
+ }
+ 
++static void exynos5_usbdrd_mux_unregister(void *data)
++{
++	struct exynos5_usbdrd_phy *phy_drd = data;
++
++	typec_mux_unregister(phy_drd->mux);
++}
++
+ static int exynos5_usbdrd_setup_notifiers(struct exynos5_usbdrd_phy *phy_drd)
+ {
+ 	int ret;
+@@ -2308,7 +2755,8 @@ static int exynos5_usbdrd_setup_notifiers(struct exynos5_usbdrd_phy *phy_drd)
+ 
+ 		sw_desc.drvdata = phy_drd;
+ 		sw_desc.fwnode = dev_fwnode(phy_drd->dev);
+-		sw_desc.set = exynos5_usbdrd_orien_sw_set;
++		sw_desc.set = phy_drd->drv_data->orien_sw_set ?:
++			      exynos5_usbdrd_orien_sw_set;
+ 
+ 		phy_drd->sw = typec_switch_register(phy_drd->dev, &sw_desc);
+ 		if (IS_ERR(phy_drd->sw))
+@@ -2324,6 +2772,32 @@ static int exynos5_usbdrd_setup_notifiers(struct exynos5_usbdrd_phy *phy_drd)
+ 					     "Failed to register TypeC orientation devm action\n");
+ 	}
+ 
++	if (phy_drd->drv_data->mux_set &&
++	    device_property_present(phy_drd->dev, "mode-switch")) {
++		struct typec_mux_desc mux_desc = { };
++
++		ret = devm_delayed_work_autocancel(phy_drd->dev, &phy_drd->dp_work,
++						   exynos8895_dp_retry_work);
++		if (ret)
++			return ret;
++
++		mux_desc.drvdata = phy_drd;
++		mux_desc.fwnode = dev_fwnode(phy_drd->dev);
++		mux_desc.set = phy_drd->drv_data->mux_set;
++
++		phy_drd->mux = typec_mux_register(phy_drd->dev, &mux_desc);
++		if (IS_ERR(phy_drd->mux))
++			return dev_err_probe(phy_drd->dev,
++					     PTR_ERR(phy_drd->mux),
++					     "Failed to register TypeC mode switch\n");
++
++		ret = devm_add_action_or_reset(phy_drd->dev,
++					       exynos5_usbdrd_mux_unregister,
++					       phy_drd);
++		if (ret)
++			return ret;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2493,6 +2967,8 @@ static const struct exynos5_usbdrd_phy_drvdata exynos8895_usbdrd_phy = {
+ 	.phy_cfg		= phy_cfg_exynos8895,
+ 	.n_phy_cfg		= ARRAY_SIZE(phy_cfg_exynos8895),
+ 	.phy_ops		= &exynos8895_usbdrd_phy_ops,
++	.orien_sw_set		= exynos8895_orien_sw_set,
++	.mux_set		= exynos8895_mux_set,
+ 	.pmu_offset_usbdrd0_phy	= EXYNOS5_USBDRD_PHY_CONTROL,
+ 	.clk_names		= exynos5_clk_names,
+ 	.n_clks			= ARRAY_SIZE(exynos5_clk_names),

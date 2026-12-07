@@ -1,0 +1,565 @@
+usb: typec: s2mm005: orientation and DisplayPort alternate mode
+
+Report the plug orientation (the CC line reading 2 in FUNC_STATE) to the
+orientation switch before setting the USB role. The chip does not always
+interrupt on unplug, so a flipped replug can look like a role change:
+follow an orientation change while attached too.
+
+The firmware runs the DisplayPort alternate mode messages by itself as DFP
+and raises VDM interrupts. Handle them as Samsung's ccic_alternate.c does:
+log the partner identity and SVIDs, read the DP capabilities on Discover
+Modes and answer with "clear discover mode" (03 32), select the pin
+assignment on the first Status Update/Attention (03 30 <pin>: D/B/F if the
+partner prefers USB 3 + DP, else C/E/A first), and on DP Configure set the
+typec mux. Register a DP port altmode (DFP_D, pins C/D/E) and the partner's
+DP altmode, mark them active on Enter Mode, ignore DR_Swap while in DP mode,
+and resend "alternate mode start" when the chip reports it off. HPD is
+logged and passed in the mux data; there is no DP controller driver yet.
+dp_4lane prefers 4 lanes.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/usb/typec/s2mm005.c b/drivers/usb/typec/s2mm005.c
+index 2c692a5..ac4cd73 100644
+--- a/drivers/usb/typec/s2mm005.c
++++ b/drivers/usb/typec/s2mm005.c
+@@ -10,9 +10,14 @@
+  *   - the USB data role (usb_role_switch, e.g. dwc3 host <-> peripheral),
+  *   - VBUS for the partner while we are the source (a "vbus" regulator in
+  *     the connector node, e.g. the charger's OTG boost),
+- *   - a typec port with the current power/data role and power opmode.
++ *   - a typec port with the current power/data role and power opmode,
++ *   - the plug orientation (typec orientation switch: the USB 3 PHY port),
++ *   - DisplayPort alternate mode: the firmware runs Discover Identity /
++ *     SVIDs / Modes, Enter Mode, Status Update and Configure by itself and
++ *     raises a VDM interrupt for each; the driver picks the pin assignment
++ *     and sets the typec mux (the PHY gives the lanes to DisplayPort).
+  *
+- * No firmware update, no alternate modes (DisplayPort), no water detection
++ * No firmware update, no Samsung DeX/accessory handling, no water detection
+  * policy (only logged). Register layout and command bytes follow Samsung's
+  * vendor driver (drivers/ccic/s2mm005*.c in the Galaxy S8 kernel).
+  */
+@@ -31,6 +36,8 @@
+ #include <linux/seq_file.h>
+ #include <linux/usb/role.h>
+ #include <linux/usb/typec.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_dp.h>
+ #include <linux/workqueue.h>
+ 
+ /* SRAM map: 16-bit big-endian address, 32-bit little-endian words */
+@@ -41,6 +48,16 @@
+ #define S2MM005_REG_SYNC_STATUS		0x0030	/* 0x30..0x5f: status block */
+ #define S2MM005_REG_LP_STATE		0x0060
+ #define S2MM005_REG_RX_SRC_CAPA		0x0260
++/* Received VDMs: 32 bytes each, PD header, VDM header, then the VDOs */
++#define S2MM005_REG_RX_DIS_ID		0x0520
++#define S2MM005_REG_RX_DIS_SVID		0x0540
++#define S2MM005_REG_RX_MODE		0x0560
++#define S2MM005_REG_RX_ENTER_MODE	0x0580
++#define S2MM005_REG_RX_EXIT_MODE	0x05a0
++#define S2MM005_REG_RX_ATTENTION	0x05c0
++#define S2MM005_REG_RX_DP_STATUS	0x0600
++#define S2MM005_REG_RX_DP_CONFIGURE	0x0620
++#define S2MM005_VDM_LEN			32
+ 
+ #define S2MM005_STATUS_LEN		48
+ 
+@@ -67,6 +84,35 @@
+ #define MSG_IRQ_PR_SWAP			BIT(10)
+ #define MSG_IRQ_SRC_CAP			BIT(17)
+ 
++/* VDM_MSG_IRQ_STATUS: 6th word of the status block (0x44) */
++#define VDM_IRQ_DISCOVER_ID		BIT(1)
++#define VDM_IRQ_DISCOVER_SVIDS		BIT(2)
++#define VDM_IRQ_DISCOVER_MODES		BIT(3)
++#define VDM_IRQ_ENTER_MODE		BIT(4)
++#define VDM_IRQ_EXIT_MODE		BIT(5)
++#define VDM_IRQ_ATTENTION		BIT(6)
++#define VDM_IRQ_DP_STATUS		BIT(16)
++#define VDM_IRQ_DP_CONFIGURE		BIT(17)
++
++/* AP_REQ_GET_STATUS: 8th word of the status block (0x4c) */
++#define AP_REQ_ALT_MODE_BY_I2C		GENMASK(29, 28)
++
++/* PD message header / structured VDM header fields */
++#define PD_HDR_NUM_OBJ			GENMASK(14, 12)
++#define VDM_HDR_SVID			GENMASK(31, 16)
++#define VDM_HDR_CMD_TYPE		GENMASK(7, 6)
++#define VDM_CMD_TYPE_ACK		1
++#define ID_HDR_VID			GENMASK(15, 0)
++#define ID_HDR_PRODUCT_TYPE		GENMASK(29, 27)
++#define PRODUCT_VDO_PID			GENMASK(31, 16)
++
++/* Mode interface commands (03 xx) */
++#define CMD_MODE_INTERFACE		0x03
++#define CMD_DP_PIN_SELECT		0x30	/* + pin assignment bit */
++#define CMD_ALT_MODE_START		0x31
++#define CMD_CLEAR_DISCOVER_MODE		0x32
++#define CMD_POWER_NEGO_START		0x42
++
+ /* PD policy engine states (FUNC_STATE.PD_State) */
+ enum {
+ 	PE_DETACHED		= 0,
+@@ -87,6 +133,10 @@ enum {
+ #define PE_SRC_WAIT_NEW_CAPS	14
+ #define PE_SNK_READY		21
+ 
++static bool dp_4lane;
++module_param(dp_4lane, bool, 0644);
++MODULE_PARM_DESC(dp_4lane, "DisplayPort: prefer 4 lanes (USB 2.0 only) even if the partner prefers USB 3 + 2 lanes");
++
+ static unsigned int poll_ms;
+ module_param(poll_ms, uint, 0644);
+ MODULE_PARM_DESC(poll_ms, "also poll the state every N ms (0: interrupt only)");
+@@ -114,6 +164,21 @@ struct s2mm005 {
+ 	enum typec_data_role data_role;
+ 	unsigned int dr_swaps;
+ 	bool nego_kicked;	/* power nego start resent for this attach */
++	bool alt_kicked;	/* alternate mode start resent for this attach */
++	enum typec_orientation orientation;
++
++	/* DisplayPort alternate mode */
++	struct typec_altmode *port_dp;
++	struct typec_altmode *partner_dp;
++	u16 partner_vid;
++	u16 partner_pid;
++	u16 svid[2];
++	u32 dp_caps;		/* partner's DP mode VDO */
++	u8 dp_pins;		/* pin assignments offered, bit 0 = A */
++	u8 dp_pin;		/* pin assignment sent to the chip, 0: none */
++	u32 dp_status;		/* last DP Status Update / Attention VDO */
++	bool dp_entered;
++	bool dp_configured;
+ };
+ 
+ static int s2mm005_read(struct s2mm005 *s, u16 reg, void *buf, u16 len)
+@@ -318,11 +383,278 @@ static void s2mm005_log_src_caps(struct s2mm005 *s)
+ 	}
+ }
+ 
++static int s2mm005_read_vdm(struct s2mm005 *s, u16 reg, u32 *w)
++{
++	__le32 raw[S2MM005_VDM_LEN / 4];
++	int i, ret;
++
++	ret = s2mm005_read(s, reg, raw, sizeof(raw));
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(raw); i++)
++		w[i] = le32_to_cpu(raw[i]);
++	return 0;
++}
++
++static int s2mm005_mode_cmd(struct s2mm005 *s, u8 cmd, int arg)
++{
++	u8 buf[3] = { CMD_MODE_INTERFACE, cmd, arg };
++
++	return s2mm005_option_cmd(s, buf, arg < 0 ? 2 : 3);
++}
++
++/* CC1 or CC2 reads 2 (Rd seen as source, Rp seen as sink) on the used side */
++static enum typec_orientation s2mm005_orientation(u32 func)
++{
++	if (FIELD_GET(FUNC_CC1_STATE, func) == 2)
++		return TYPEC_ORIENTATION_NORMAL;
++	if (FIELD_GET(FUNC_CC2_STATE, func) == 2)
++		return TYPEC_ORIENTATION_REVERSE;
++	return TYPEC_ORIENTATION_NONE;
++}
++
++static void s2mm005_set_orientation(struct s2mm005 *s,
++				    enum typec_orientation o)
++{
++	int ret;
++
++	s->orientation = o;
++	if (!s->port)
++		return;
++	ret = typec_set_orientation(s->port, o);
++	if (ret)
++		dev_err(s->dev, "set orientation %d failed: %d\n", o, ret);
++	else if (o != TYPEC_ORIENTATION_NONE)
++		dev_info(s->dev, "orientation %s\n",
++			 o == TYPEC_ORIENTATION_NORMAL ? "normal (CC1)" :
++							 "reverse (CC2)");
++}
++
++static const char *dp_pin_name(u8 pin)
++{
++	static const char * const names[] = { "A", "B", "C", "D", "E", "F" };
++
++	return pin && __ffs(pin) < ARRAY_SIZE(names) ? names[__ffs(pin)] : "none";
++}
++
++/* Point the mux at the DP lanes for the chosen pin assignment (or USB). */
++static void s2mm005_dp_mux(struct s2mm005 *s)
++{
++	struct typec_displayport_data data = { };
++	unsigned long mode;
++	int ret;
++
++	if (!s->dp_configured || !s->dp_pin) {
++		mode = TYPEC_STATE_USB;
++	} else {
++		mode = TYPEC_DP_STATE_A + __ffs(s->dp_pin);
++		data.status = s->dp_status;
++		data.conf = DP_CONF_UFP_U_AS_DFP_D |
++			    DP_CONF_SET_PIN_ASSIGN(s->dp_pin);
++	}
++
++	ret = -ENODEV;
++	if (s->partner_dp && mode != TYPEC_STATE_USB)
++		ret = typec_altmode_notify(s->partner_dp, mode, &data);
++	/* No linked altmodes: set the port mux directly (no DP data) */
++	if (ret == -ENODEV)
++		ret = s->port ? typec_set_mode(s->port, mode) : 0;
++	if (ret)
++		dev_err(s->dev, "set mux mode %lu failed: %d\n", mode, ret);
++}
++
++/* Forget the DP state (detach, Exit Mode, new Discover Identity). */
++static void s2mm005_dp_reset(struct s2mm005 *s)
++{
++	bool was_configured = s->dp_configured;
++
++	s->dp_configured = false;
++	s->dp_entered = false;
++	if (was_configured)
++		s2mm005_dp_mux(s);
++	if (s->partner_dp) {
++		typec_unregister_altmode(s->partner_dp);
++		s->partner_dp = NULL;
++	}
++	if (s->port_dp)
++		typec_altmode_update_active(s->port_dp, false);
++	s->svid[0] = s->svid[1] = 0;
++	s->dp_caps = 0;
++	s->dp_pins = 0;
++	s->dp_pin = 0;
++	s->dp_status = 0;
++}
++
++/*
++ * Pick the pin assignment, as Samsung's driver: if the partner prefers
++ * multi-function (USB 3 + DP), 2 lanes (D, B, F); otherwise 4 lanes first
++ * (C, E, A), then 2 lanes. Sent once per attach (03 30 <pin bit>); the
++ * firmware then sends DP Configure.
++ */
++static void s2mm005_dp_select_pin(struct s2mm005 *s, u32 status)
++{
++	static const u8 multi[] = { BIT(3), BIT(1), BIT(5) };		/* D B F */
++	static const u8 full[] = { BIT(2), BIT(4), BIT(0), BIT(3), BIT(1), BIT(5) };
++	bool prefer_multi = status & DP_STATUS_PREFER_MULTI_FUNC;
++	const u8 *order = prefer_multi && !dp_4lane ? multi : full;
++	int i, n = prefer_multi && !dp_4lane ? ARRAY_SIZE(multi) : ARRAY_SIZE(full);
++	u8 pin = 0;
++
++	if (s->dp_pin)
++		return;
++	if (DP_STATUS_CONNECTION(status) == DP_STATUS_CON_DISABLED) {
++		dev_info(s->dev, "DP: adapter reports no DP connection yet\n");
++		return;
++	}
++	for (i = 0; i < n && !pin; i++)
++		if (s->dp_pins & order[i])
++			pin = order[i];
++	if (!pin) {
++		dev_warn(s->dev, "DP: no usable pin assignment in 0x%02x\n",
++			 s->dp_pins);
++		return;
++	}
++	dev_info(s->dev, "DP: pin assignment %s (offered 0x%02x, %s)\n",
++		 dp_pin_name(pin), s->dp_pins,
++		 prefer_multi ? "partner prefers USB 3 + DP" : "DP only");
++	if (!s2mm005_mode_cmd(s, CMD_DP_PIN_SELECT, pin))
++		s->dp_pin = pin;
++}
++
++static void s2mm005_dp_status(struct s2mm005 *s, u32 status, const char *what)
++{
++	u32 old = s->dp_status;
++
++	s->dp_status = status;
++	dev_info(s->dev, "DP %s: 0x%08x conn %u%s%s%s HPD %s%s\n", what, status,
++		 DP_STATUS_CONNECTION(status),
++		 status & DP_STATUS_ENABLED ? " enabled" : "",
++		 status & DP_STATUS_PREFER_MULTI_FUNC ? " multi-func" : "",
++		 status & DP_STATUS_EXIT_DP_MODE ? " exit-request" : "",
++		 status & DP_STATUS_HPD_STATE ? "high" : "low",
++		 status & DP_STATUS_IRQ_HPD ? " +IRQ" : "");
++	s2mm005_dp_select_pin(s, status);
++	/* HPD changes go to the mux too (data.status), for a future DP driver */
++	if (s->dp_configured && status != old)
++		s2mm005_dp_mux(s);
++}
++
++static void s2mm005_vdm(struct s2mm005 *s, u32 irq)
++{
++	u32 w[S2MM005_VDM_LEN / 4];
++
++	dev_info(s->dev, "VDM irq 0x%08x\n", irq);
++
++	if (irq & VDM_IRQ_DISCOVER_ID &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_DIS_ID, w)) {
++		s2mm005_dp_reset(s);
++		s->partner_vid = FIELD_GET(ID_HDR_VID, w[2]);
++		s->partner_pid = FIELD_GET(PRODUCT_VDO_PID, w[4]);
++		dev_info(s->dev, "partner %04x:%04x, id header 0x%08x (type %lu), product 0x%08x\n",
++			 s->partner_vid, s->partner_pid, w[2],
++			 FIELD_GET(ID_HDR_PRODUCT_TYPE, w[2]), w[4]);
++	}
++
++	if (irq & VDM_IRQ_DISCOVER_SVIDS &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_DIS_SVID, w)) {
++		s->svid[0] = w[2] >> 16;
++		s->svid[1] = w[2] & 0xffff;
++		dev_info(s->dev, "SVIDs %04x %04x (VDOs %08x %08x %08x)%s\n",
++			 s->svid[0], s->svid[1], w[2], w[3], w[4],
++			 s->svid[0] == USB_TYPEC_DP_SID ||
++			 s->svid[1] == USB_TYPEC_DP_SID ? ": DisplayPort" : "");
++	}
++
++	if (irq & VDM_IRQ_DISCOVER_MODES &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_MODE, w)) {
++		u16 svid = FIELD_GET(VDM_HDR_SVID, w[1]);
++		u32 caps = w[2];
++
++		dev_info(s->dev, "modes for %04x: header 0x%08x vdm 0x%08x vdo 0x%08x\n",
++			 svid, w[0], w[1], caps);
++		if (svid == USB_TYPEC_DP_SID &&
++		    (FIELD_GET(PD_HDR_NUM_OBJ, w[0]) >= 2 || caps)) {
++			u8 cap = DP_CAP_CAPABILITY(caps);
++			bool receptacle = caps & DP_CAP_RECEPTACLE;
++
++			/* Samsung's choice of the pin field (same as the spec) */
++			if ((cap == DP_CAP_UFP_D && receptacle) ||
++			    (cap == DP_CAP_DFP_D && !receptacle) ||
++			    (cap == DP_CAP_DFP_D_AND_UFP_D && receptacle))
++				s->dp_pins = DP_CAP_UFP_D_PIN_ASSIGN(caps);
++			else if (cap)
++				s->dp_pins = DP_CAP_DFP_D_PIN_ASSIGN(caps);
++			s->dp_caps = caps;
++			dev_info(s->dev, "DP: partner %s%s, pins 0x%02x\n",
++				 cap == DP_CAP_UFP_D ? "UFP_D" :
++				 cap == DP_CAP_DFP_D ? "DFP_D" : "DFP_D/UFP_D",
++				 receptacle ? " receptacle" : " plug",
++				 s->dp_pins);
++
++			if (s->partner && !s->partner_dp) {
++				struct typec_altmode_desc desc = {
++					.svid = USB_TYPEC_DP_SID,
++					.mode = USB_TYPEC_DP_MODE,
++					.vdo = caps,
++				};
++
++				s->partner_dp = typec_partner_register_altmode(s->partner,
++									       &desc);
++				if (IS_ERR(s->partner_dp)) {
++					dev_err(s->dev, "partner altmode: %ld\n",
++						PTR_ERR(s->partner_dp));
++					s->partner_dp = NULL;
++				}
++			}
++		}
++		/* Samsung's driver always ends Discover Modes with this */
++		s2mm005_mode_cmd(s, CMD_CLEAR_DISCOVER_MODE, -1);
++	}
++
++	if (irq & VDM_IRQ_ENTER_MODE &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_ENTER_MODE, w)) {
++		bool ack = FIELD_GET(VDM_HDR_CMD_TYPE, w[1]) == VDM_CMD_TYPE_ACK;
++
++		dev_info(s->dev, "Enter Mode %04lx: %s\n",
++			 FIELD_GET(VDM_HDR_SVID, w[1]), ack ? "ACK" : "NAK");
++		if (ack && FIELD_GET(VDM_HDR_SVID, w[1]) == USB_TYPEC_DP_SID) {
++			s->dp_entered = true;
++			if (s->partner_dp)
++				typec_altmode_update_active(s->partner_dp, true);
++			if (s->port_dp)
++				typec_altmode_update_active(s->port_dp, true);
++		}
++	}
++
++	if (irq & VDM_IRQ_DP_STATUS &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_DP_STATUS, w))
++		s2mm005_dp_status(s, w[2], "Status Update");
++
++	if (irq & VDM_IRQ_DP_CONFIGURE &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_DP_CONFIGURE, w)) {
++		dev_info(s->dev, "DP Configure: vdm 0x%08x vdo 0x%08x, pin %s\n",
++			 w[1], w[2], dp_pin_name(s->dp_pin));
++		if (s->dp_pin) {
++			s->dp_configured = true;
++			s2mm005_dp_mux(s);
++		}
++	}
++
++	if (irq & VDM_IRQ_ATTENTION &&
++	    !s2mm005_read_vdm(s, S2MM005_REG_RX_ATTENTION, w))
++		s2mm005_dp_status(s, w[2], "Attention");
++
++	if (irq & VDM_IRQ_EXIT_MODE) {
++		dev_info(s->dev, "Exit Mode\n");
++		s2mm005_dp_reset(s);
++	}
++}
++
+ /* Called with s->lock held. */
+ static void s2mm005_update(struct s2mm005 *s)
+ {
+ 	unsigned int pe, prev_pe;
+-	u32 func, lp, msg_irq;
++	u32 func, lp, msg_irq, vdm_irq, ap_req;
+ 	__le32 status[S2MM005_STATUS_LEN / 4];
+ 	bool attached;
+ 	int i;
+@@ -337,10 +669,12 @@ static void s2mm005_update(struct s2mm005 *s)
+ 	for (i = 0; i < ARRAY_SIZE(status); i++)
+ 		s->status[i] = le32_to_cpu(status[i]);
+ 	msg_irq = s->status[4];
++	vdm_irq = s->status[5];
++	ap_req = s->status[7];
+ 	prev_pe = FIELD_GET(FUNC_PD_STATE, s->func_state);
+ 	pe = FIELD_GET(FUNC_PD_STATE, func);
+ 
+-	if (func != s->func_state || lp != s->lp_state || msg_irq)
++	if (func != s->func_state || lp != s->lp_state || msg_irq || vdm_irq)
+ 		dev_info(s->dev,
+ 			 "pe %u->%u next %lu cc %lu/%lu src %d dfp %d rp %lu%s%s lp 0x%02x%s msg 0x%08x\n",
+ 			 prev_pe, pe, FIELD_GET(FUNC_PD_NEXT_STATE, func),
+@@ -384,10 +718,13 @@ static void s2mm005_update(struct s2mm005 *s)
+ 
+ 	if (!attached) {
+ 		s->nego_kicked = false;
++		s->alt_kicked = false;
+ 		if (s->attached) {
+ 			dev_info(s->dev, "detached\n");
+ 			s->attached = false;
+ 			s->dr_swaps = 0;
++			s2mm005_dp_reset(s);
++			s2mm005_set_orientation(s, TYPEC_ORIENTATION_NONE);
+ 			s2mm005_set_vbus(s, false);
+ 			s->power_role = TYPEC_SINK;
+ 			s->data_role = TYPEC_DEVICE;
+@@ -421,10 +758,22 @@ static void s2mm005_update(struct s2mm005 *s)
+ 			typec_set_pwr_role(s->port, s->power_role);
+ 		s2mm005_set_vbus(s, s->power_role == TYPEC_SOURCE);
+ 		s2mm005_partner(s, true);
++		/* Before the USB role: the PHY picks its USB 3 port from it */
++		s2mm005_set_orientation(s, s2mm005_orientation(func));
+ 		s2mm005_set_usb_role(s);
+ 	} else {
+ 		/* Power role can change by PR_Swap */
+ 		enum typec_role pr = s->power_role;
++		enum typec_orientation o = s2mm005_orientation(func);
++
++		/*
++		 * The chip does not always interrupt on unplug: a replug then
++		 * looks like a role change. Follow a flipped plug at least.
++		 */
++		if (o != TYPEC_ORIENTATION_NONE && o != s->orientation) {
++			dev_info(s->dev, "orientation changed without a detach\n");
++			s2mm005_set_orientation(s, o);
++		}
+ 
+ 		if (pe_is_source(pe))
+ 			pr = TYPEC_SOURCE;
+@@ -441,7 +790,10 @@ static void s2mm005_update(struct s2mm005 *s)
+ 	}
+ 
+ 	/* DR_Swap done by the firmware: flip the data role */
+-	if (msg_irq & MSG_IRQ_DR_SWAP) {
++	if (msg_irq & MSG_IRQ_DR_SWAP && s->dp_entered) {
++		/* As Samsung's driver: stay host while DisplayPort is on */
++		dev_info(s->dev, "data role swap ignored in DisplayPort mode\n");
++	} else if (msg_irq & MSG_IRQ_DR_SWAP) {
+ 		s->dr_swaps++;
+ 		s->data_role = s->data_role == TYPEC_HOST ? TYPEC_DEVICE : TYPEC_HOST;
+ 		dev_info(s->dev, "data role swap to %s (IS_DFP %d)\n",
+@@ -453,6 +805,23 @@ static void s2mm005_update(struct s2mm005 *s)
+ 	if (msg_irq & MSG_IRQ_SRC_CAP)
+ 		s2mm005_log_src_caps(s);
+ 
++	/* Alternate mode messages: the firmware only runs them as DFP */
++	if (vdm_irq) {
++		if (s->data_role == TYPEC_HOST)
++			s2mm005_vdm(s, vdm_irq);
++		else
++			dev_info(s->dev, "VDM irq 0x%08x ignored as UFP\n",
++				 vdm_irq);
++	}
++
++	/* The firmware lost "alternate mode start": send it again */
++	if (!FIELD_GET(AP_REQ_ALT_MODE_BY_I2C, ap_req) && !s->alt_kicked) {
++		s->alt_kicked = true;
++		dev_info(s->dev, "alternate mode not enabled (ap_req 0x%08x), restarting it\n",
++			 ap_req);
++		s2mm005_mode_cmd(s, CMD_ALT_MODE_START, -1);
++	}
++
+ 	if (s->port)
+ 		typec_set_pwr_opmode(s->port, s2mm005_opmode(s));
+ }
+@@ -495,6 +864,12 @@ static int s2mm005_regs_show(struct seq_file *m, void *unused)
+ 		   s->power_role == TYPEC_SOURCE ? "source" : "sink",
+ 		   s->data_role == TYPEC_HOST ? "host" : "device",
+ 		   s->dr_swaps, s->vbus_on);
++	seq_printf(m, "partner %04x:%04x svids %04x %04x\n",
++		   s->partner_vid, s->partner_pid, s->svid[0], s->svid[1]);
++	seq_printf(m, "dp caps 0x%08x pins 0x%02x pin %s entered %d configured %d status 0x%08x hpd %d\n",
++		   s->dp_caps, s->dp_pins, dp_pin_name(s->dp_pin),
++		   s->dp_entered, s->dp_configured, s->dp_status,
++		   !!(s->dp_status & DP_STATUS_HPD_STATE));
+ 	for (i = 0; i < ARRAY_SIZE(s->status); i++)
+ 		seq_printf(m, "status 0x%02x: 0x%08x\n",
+ 			   S2MM005_REG_SYNC_STATUS + i * 4, s->status[i]);
+@@ -509,6 +884,10 @@ static void s2mm005_cleanup(void *data)
+ 
+ 	cancel_delayed_work_sync(&s->poll_work);
+ 	s2mm005_set_vbus(s, false);
++	if (s->partner_dp)
++		typec_unregister_altmode(s->partner_dp);
++	if (s->port_dp)
++		typec_unregister_altmode(s->port_dp);
+ 	if (s->partner)
+ 		typec_unregister_partner(s->partner);
+ 	typec_unregister_port(s->port);
+@@ -577,6 +956,7 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	cap.revision = USB_TYPEC_REV_1_2;
+ 	cap.pd_revision = 0x300;
+ 	cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
++	cap.orientation_aware = true;
+ 	cap.fwnode = connector;
+ 	s->port = typec_register_port(dev, &cap);
+ 	fwnode_handle_put(connector);
+@@ -590,6 +970,28 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * DisplayPort source (DFP_D) on a receptacle, DP 1.3 signalling, pin
++	 * assignments C, D and E. Its mux is the PHY ("mode-switch").
++	 */
++	{
++		struct typec_altmode_desc desc = {
++			.svid = USB_TYPEC_DP_SID,
++			.mode = USB_TYPEC_DP_MODE,
++			.vdo = DP_CAP_DFP_D | DP_CAP_RECEPTACLE | BIT(2) |
++			       ((BIT(2) | BIT(3) | BIT(4)) << 8),
++		};
++
++		s->port_dp = typec_port_register_altmode(s->port, &desc);
++		if (IS_ERR(s->port_dp)) {
++			ret = PTR_ERR(s->port_dp);
++			s->port_dp = NULL;
++			if (ret == -EPROBE_DEFER)
++				return ret;
++			dev_warn(dev, "no DisplayPort altmode: %d\n", ret);
++		}
++	}
++
+ 	/* What Samsung's driver sends at every boot */
+ 	s2mm005_option_cmd(s, lpm_enable, sizeof(lpm_enable));
+ 	s2mm005_option_cmd(s, chg_info, sizeof(chg_info));

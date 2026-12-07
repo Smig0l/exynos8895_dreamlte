@@ -1,0 +1,45 @@
+arm64: dts: exynos8895-dreamlte: USB-C SuperSpeed lanes to the PHY
+
+Link the connector's SuperSpeed port to the USB DRD PHY and make the PHY
+the orientation switch and the mode switch (DisplayPort lanes).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 129fb62..b27ca20 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -221,6 +221,15 @@
+ 						remote-endpoint = <&dwc3_role_ep>;
+ 					};
+ 				};
++
++				/* SuperSpeed lanes: USB 3 port + DisplayPort mux */
++				port@1 {
++					reg = <1>;
++
++					typec_ss_ep: endpoint {
++						remote-endpoint = <&usbdrd_phy_typec_ep>;
++					};
++				};
+ 			};
+ 		};
+ 	};
+@@ -265,7 +274,17 @@
+ };
+ 
+ &usbdrd_phy {
++	/* Plug orientation picks the USB 3 PHY port; DP alt mode takes lanes */
++	orientation-switch;
++	mode-switch;
++
+ 	status = "okay";
++
++	port {
++		usbdrd_phy_typec_ep: endpoint {
++			remote-endpoint = <&typec_ss_ep>;
++		};
++	};
+ };
+ 
+ &usbdrd_dwc3 {
