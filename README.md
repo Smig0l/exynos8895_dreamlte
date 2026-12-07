@@ -27,7 +27,8 @@ top of clean upstream checkouts.
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
 | Bluetooth, audio, modem, camera, GPU, sensors | ❌ not started | |
-| Battery / charging driver | ❌ not started | Charging is left to the hardware defaults |
+| **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
+| **Notification LED** | ✅ works | MAX77865 RGB LED (patch 0018), `s8-ledd`: red = charging, green = full/limit, blinking red = low battery |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
 | Suspend / runtime PM | ❌ none | |
@@ -41,6 +42,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-WIFI.md](docs/HANDOFF-WIFI.md) | Exynos 8895 PCIe host, brcmfmac BCM4361, firmware, Wi-Fi setup |
 | [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: vendor references, driver choices (patches 0007–0010), bring-up history, read-only setup, Debian on USERDATA |
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
+| [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 
 ## Next goals
 
@@ -54,18 +56,12 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    Still open: the full path, an 8895 DECON/DSIM DRM driver plus an S6E3HA6
    panel driver (mainline has neither), for the panel's full brightness
    range and to stop DECON while the panel sleeps.
-2. **Battery level and charging control.** The charger and fuel gauge are in
-   the **MAX77865** (I2C 0x66, also MUIC/haptics/RGB LED); no driver yet.
-   - Goal: a `power_supply` battery with capacity, voltage, current and
-     status; charger online/offline; temperature if it is available.
-   - Because the phone sits docked, the most useful control is a **charge
-     limit** (stop at ~60–80 % and resume below a threshold) to avoid keeping
-     the cell at 100 % and swelling it. Then charge current limits.
-   - Vendor references: `vendor-kernel/drivers/mfd/max77865*.c`,
-     `drivers/battery_v2/max77865_{charger,fuelgauge}.c`,
-     `battery_data_dreamlte_*.dtsi`. Mainline starting points to compare:
-     `max77705_charger.c` (similar Samsung Maxim family), `max17042_battery.c`
-     (Maxim ModelGauge fuel gauges).
+2. ~~**Battery level and charging control.**~~ Done 2026-12-07: MAX77865 charger and fuel
+   gauge as power supplies, a charge limit (`charge_control_*_threshold`,
+   80 % → 75 % by default), and the RGB notification LED with Android's
+   colours (`s8-ledd`). See [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md).
+   Still open: battery temperature (thermistor on an AP ADC), interrupts
+   instead of polling, cable type detection.
 3. **USB-C dock / multiport adapter: USB host, keyboard + mouse, Ethernet,
    PD charging, HDMI.** None of this works today. The USB port is
    peripheral-only (`dr_mode = "peripheral"`, high-speed, used for the NCM
@@ -174,6 +170,10 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0013-power-reset-add-exynos8895-poweroff.patch` | Power off: waits for the power key release, drops PS_HOLD, stays halted while a charger keeps the PMIC on (power key then boots) |
 | `0014-arm64-dts-exynos8895-use-exynos8895-poweroff.patch` | Uses it instead of the generic `syscon-poweroff`; dreamlte power key line |
 | `0015-scsi-ufs-exynos8895-keep-core-clk-on-for-hci-gating.patch` | Fixes an oops in UFS shutdown (HCI clock-stop register read after its bus clock was off), which broke power off |
+| `0016-mfd-add-max77865-core.patch` | MAX77865 PMIC core: chip ID, regmaps for top level (0x66), charger (0x69), fuel gauge (0x36); charger and LED cells |
+| `0017-power-supply-add-max77865-charger.patch` | `max77865-charger` + `max77865-battery` power supplies; charge limit via `charge_control_{start,end}_threshold` and `charge_behaviour` |
+| `0018-leds-rgb-add-max77865.patch` | Notification LED as multicolor `rgb:status`, hardware blink for the `timer` trigger |
+| `0019-arm64-dts-exynos8895-dreamlte-add-max77865.patch` | USI13 in I2C1 mode, `hsi2c_32`, `pmic@66` |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -642,6 +642,30 @@ systemctl edit s8-displayd                          # change timings, e.g. -i 0 
 **Power off while docked:** a charger keeps the PMIC on, so the phone
 can't switch itself off. It stays halted with the screen dark instead; it
 switches off when unplugged, and a power key press boots it again.
+
+### Battery and LED
+
+```sh
+cat /sys/class/power_supply/max77865-battery/capacity     # %
+grep . /sys/class/power_supply/max77865-*/* 2>/dev/null    # everything
+B=/sys/class/power_supply/max77865-battery
+echo 100 > $B/charge_control_end_threshold    # charge to full once
+echo 80 > $B/charge_control_end_threshold     # back to the limit (start: 75)
+```
+
+The limit stops charging at 80 % and resumes below 75 %; the phone runs
+from the charger in between. The boot default is in
+`/etc/udev/rules.d/90-s8-charge-limit.rules`.
+
+| LED | Meaning |
+|---|---|
+| red | charging |
+| green | full, or held at the charge limit |
+| red, fast blink | on a charger but not charging (fault) |
+| red, slow blink | on battery, 15 % or less |
+
+`echo "0 7 15 500 5000" > /run/s8-led; pkill -HUP s8-ledd` shows a custom
+colour/blink (R G B currents, on/off ms) until the file is deleted.
 
 ## Known issues and limits
 

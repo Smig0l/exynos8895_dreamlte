@@ -1,0 +1,7 @@
+# Galaxy S8 charge limit (MAX77865, kernel patch 0017). The phone sits docked:
+# stop charging at 80 % and start again below 75 %, so the cell does not sit
+# at 100 %. Edit the numbers, or set 100 to charge fully. At runtime:
+#   echo 100 > /sys/class/power_supply/max77865-battery/charge_control_end_threshold
+# The end threshold is written first (start must stay below it).
+ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="max77865-battery", \
+  ATTR{charge_control_end_threshold}="80", ATTR{charge_control_start_threshold}="75"

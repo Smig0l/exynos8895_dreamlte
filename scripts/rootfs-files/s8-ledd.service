@@ -1,0 +1,14 @@
+[Unit]
+Description=Galaxy S8 notification LED (red = charging, green = full/limit, blinking red = low battery)
+# Needs the MAX77865 RGB LED from kernel patch 0018
+ConditionPathExists=/sys/class/leds/rgb:status/multi_intensity
+
+[Service]
+# Options: -l low battery % (blinking red), -o override file
+# Override with: systemctl edit s8-ledd
+ExecStart=/usr/local/sbin/s8-ledd -l 15
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

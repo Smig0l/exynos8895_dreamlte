@@ -72,6 +72,12 @@ $C -d SCSI_UFS_CRYPTO -d SCSI_UFS_BSG
 # reboot is mainline's syscon-reboot (SWRESET).
 $C -e BACKLIGHT_CLASS_DEVICE -e BACKLIGHT_S6E3HA6_SBOOT
 $C -e POWER_RESET -e POWER_RESET_SYSCON -e POWER_RESET_EXYNOS8895
+# MAX77865 PMIC on hsi2c_32 (HANDOFF-BATTERY.md, patches 0016-0019): charger +
+# fuel gauge with a charge limit, and the RGB notification LED (timer trigger
+# for hardware blinking).
+$C -e MFD_MAX77865 -e POWER_SUPPLY -e CHARGER_MAX77865
+$C -e NEW_LEDS -e LEDS_CLASS -e LEDS_CLASS_MULTICOLOR -e LEDS_MAX77865_RGB
+$C -e LEDS_TRIGGERS -e LEDS_TRIGGER_TIMER
 # Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
 $C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
 $C -e PARTITION_ADVANCED -e EFI_PARTITION

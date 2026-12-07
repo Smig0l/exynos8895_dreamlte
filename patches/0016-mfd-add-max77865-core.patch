@@ -1,0 +1,235 @@
+mfd: add a Maxim MAX77865 core driver
+
+The MAX77865 is the companion PMIC of the Galaxy S8 (Exynos 8895): USB
+charger, ModelGauge fuel gauge, RGB status LED, haptics and MUIC. It
+answers on three I2C addresses: top level and LED (0x66), charger (0x69)
+and fuel gauge (0x36).
+
+This core checks the chip ID, sets up one regmap per address (the fuel
+gauge has 16-bit little-endian registers) and adds the charger and RGB
+LED cells. Interrupts are not wired up yet; the cells poll.
+
+Register layout from Samsung's vendor kernel (drivers/mfd/max77865.c,
+include/linux/mfd/max77865-private.h).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index 87ed55c155f03..175c823823292 100644
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -1015,6 +1015,17 @@ config MFD_MAX77693
+ 	  additional drivers must be enabled in order to use the functionality
+ 	  of the device.
+ 
++config MFD_MAX77865
++	tristate "Maxim MAX77865 PMIC Support"
++	depends on I2C && OF
++	select MFD_CORE
++	select REGMAP_I2C
++	help
++	  Say yes here to add support for the Maxim MAX77865 PMIC found in
++	  the Samsung Galaxy S8. It holds the charger, a ModelGauge fuel
++	  gauge, an RGB status LED, haptics and the MUIC. This core driver
++	  sets up register access; enable the function drivers to use them.
++
+ config MFD_MAX77705
+ 	tristate "Maxim MAX77705 PMIC Support"
+ 	depends on I2C
+diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+index f8101d2a9ce95..b3575930403fb 100644
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -175,6 +175,7 @@ obj-$(CONFIG_MFD_MAX77650)	+= max77650.o
+ obj-$(CONFIG_MFD_MAX77686)	+= max77686.o
+ obj-$(CONFIG_MFD_MAX77693)	+= max77693.o
+ obj-$(CONFIG_MFD_MAX77705)	+= max77705.o
++obj-$(CONFIG_MFD_MAX77865)	+= max77865.o
+ obj-$(CONFIG_MFD_MAX77714)	+= max77714.o
+ obj-$(CONFIG_MFD_MAX77759)	+= max77759.o
+ obj-$(CONFIG_MFD_MAX77843)	+= max77843.o
+diff --git a/drivers/mfd/max77865.c b/drivers/mfd/max77865.c
+new file mode 100644
+index 0000000000000..52dd894f7f037
+--- /dev/null
++++ b/drivers/mfd/max77865.c
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Maxim MAX77865 PMIC core (Samsung Galaxy S8).
++ *
++ * The chip answers on three I2C addresses: the top level (0x66: IDs,
++ * interrupts, haptics, RGB LED), the charger (0x69) and the ModelGauge
++ * fuel gauge (0x36). This core sets up one regmap per address and adds
++ * the charger/fuel gauge and RGB LED cells. Interrupts are not used yet:
++ * the cells poll.
++ *
++ * Register layout from Samsung's vendor kernel (drivers/mfd/max77865.c,
++ * include/linux/mfd/max77865-private.h).
++ */
++
++#include <linux/i2c.h>
++#include <linux/mfd/core.h>
++#include <linux/mfd/max77865.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++
++static const struct regmap_config max77865_regmap_config = {
++	.name = "top",
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++static const struct regmap_config max77865_chg_regmap_config = {
++	.name = "charger",
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++static const struct regmap_config max77865_fg_regmap_config = {
++	.name = "fuelgauge",
++	.reg_bits = 8,
++	.val_bits = 16,
++	.val_format_endian = REGMAP_ENDIAN_LITTLE,
++	.max_register = 0xff,
++};
++
++static const struct mfd_cell max77865_cells[] = {
++	{ .name = "max77865-charger", },
++	{ .name = "max77865-rgb", },
++};
++
++static int max77865_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct i2c_client *chg, *fg;
++	struct max77865 *max;
++	unsigned int id, rev;
++	int ret;
++
++	max = devm_kzalloc(dev, sizeof(*max), GFP_KERNEL);
++	if (!max)
++		return -ENOMEM;
++	max->dev = dev;
++	i2c_set_clientdata(i2c, max);
++
++	max->regmap = devm_regmap_init_i2c(i2c, &max77865_regmap_config);
++	if (IS_ERR(max->regmap))
++		return dev_err_probe(dev, PTR_ERR(max->regmap), "top regmap\n");
++
++	ret = regmap_read(max->regmap, MAX77865_PMIC_REG_PMICID1, &id);
++	if (!ret)
++		ret = regmap_read(max->regmap, MAX77865_PMIC_REG_PMICREV, &rev);
++	if (ret)
++		return dev_err_probe(dev, ret, "no response at 0x%02x\n", i2c->addr);
++	dev_info(dev, "MAX77865 id 0x%02x, rev %u ver %u\n", id, rev & 0x7, rev >> 3);
++
++	chg = devm_i2c_new_dummy_device(dev, i2c->adapter, MAX77865_I2C_ADDR_CHG);
++	if (IS_ERR(chg))
++		return dev_err_probe(dev, PTR_ERR(chg), "charger client\n");
++	fg = devm_i2c_new_dummy_device(dev, i2c->adapter, MAX77865_I2C_ADDR_FG);
++	if (IS_ERR(fg))
++		return dev_err_probe(dev, PTR_ERR(fg), "fuel gauge client\n");
++
++	max->regmap_chg = devm_regmap_init_i2c(chg, &max77865_chg_regmap_config);
++	if (IS_ERR(max->regmap_chg))
++		return dev_err_probe(dev, PTR_ERR(max->regmap_chg), "charger regmap\n");
++	max->regmap_fg = devm_regmap_init_i2c(fg, &max77865_fg_regmap_config);
++	if (IS_ERR(max->regmap_fg))
++		return dev_err_probe(dev, PTR_ERR(max->regmap_fg), "fuel gauge regmap\n");
++
++	return devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, max77865_cells,
++				    ARRAY_SIZE(max77865_cells), NULL, 0, NULL);
++}
++
++static const struct of_device_id max77865_of_match[] = {
++	{ .compatible = "maxim,max77865" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, max77865_of_match);
++
++static struct i2c_driver max77865_driver = {
++	.driver = {
++		.name = "max77865",
++		.of_match_table = max77865_of_match,
++	},
++	.probe = max77865_probe,
++};
++module_i2c_driver(max77865_driver);
++
++MODULE_DESCRIPTION("Maxim MAX77865 PMIC core");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/mfd/max77865.h b/include/linux/mfd/max77865.h
+new file mode 100644
+index 0000000000000..5daa48bb9c561
+--- /dev/null
++++ b/include/linux/mfd/max77865.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Maxim MAX77865 PMIC (Samsung Galaxy S8): top level, charger, fuel gauge
++ * and RGB status LED. Register names follow Samsung's vendor kernel.
++ */
++#ifndef __LINUX_MFD_MAX77865_H
++#define __LINUX_MFD_MAX77865_H
++
++#include <linux/regmap.h>
++
++/* I2C addresses (7-bit). The DT node is the top level at 0x66. */
++#define MAX77865_I2C_ADDR_CHG		0x69
++#define MAX77865_I2C_ADDR_FG		0x36
++
++/* Top level (0x66) */
++#define MAX77865_PMIC_REG_PMICID1	0x00
++#define MAX77865_PMIC_REG_PMICREV	0x01
++#define MAX77865_PMIC_REG_INTSRC	0x22
++#define MAX77865_PMIC_REG_INTSRC_MASK	0x23
++
++/* RGB LED, on the top level address */
++#define MAX77865_LED_REG_LEDEN		0x30
++#define MAX77865_LED_REG_LEDBRT(n)	(0x31 + (n))
++#define MAX77865_LED_REG_LEDRMP		0x36
++#define MAX77865_LED_REG_LEDBLNK	0x38
++
++/* Charger (0x69) */
++#define MAX77865_CHG_REG_INT		0xb0
++#define MAX77865_CHG_REG_INT_MASK	0xb1
++#define MAX77865_CHG_REG_INT_OK		0xb2
++#define MAX77865_CHG_REG_DETAILS_00	0xb3
++#define MAX77865_CHG_REG_DETAILS_01	0xb4
++#define MAX77865_CHG_REG_DETAILS_02	0xb5
++#define MAX77865_CHG_REG_CNFG_00	0xb7
++#define MAX77865_CHG_REG_CNFG_01	0xb8
++#define MAX77865_CHG_REG_CNFG_02	0xb9
++#define MAX77865_CHG_REG_CNFG_03	0xba
++#define MAX77865_CHG_REG_CNFG_04	0xbb
++#define MAX77865_CHG_REG_CNFG_06	0xbd
++#define MAX77865_CHG_REG_CNFG_09	0xc0
++#define MAX77865_CHG_REG_CNFG_12	0xc3
++
++/* Fuel gauge (0x36), 16-bit little-endian registers */
++#define MAX77865_FG_REG_STATUS		0x00
++#define MAX77865_FG_REG_REPCAP		0x05
++#define MAX77865_FG_REG_REPSOC		0x06
++#define MAX77865_FG_REG_VCELL		0x09
++#define MAX77865_FG_REG_CURRENT		0x0a
++#define MAX77865_FG_REG_AVGCURRENT	0x0b
++#define MAX77865_FG_REG_TTE		0x11
++#define MAX77865_FG_REG_CYCLES		0x17
++#define MAX77865_FG_REG_DESIGNCAP	0x18
++#define MAX77865_FG_REG_AVGVCELL	0x19
++#define MAX77865_FG_REG_TTF		0x20
++#define MAX77865_FG_REG_FULLCAPREP	0x35
++#define MAX77865_FG_REG_VFOCV		0xfb
++
++struct max77865 {
++	struct device *dev;
++	struct regmap *regmap;		/* top level + LED */
++	struct regmap *regmap_chg;
++	struct regmap *regmap_fg;
++};
++
++#endif /* __LINUX_MFD_MAX77865_H */

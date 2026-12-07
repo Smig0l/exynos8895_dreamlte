@@ -10,6 +10,8 @@ ROOTPW=${ROOTPW:-s8debian}
 # Power key / idle blanking daemon for the panel (static, no runtime deps)
 mkdir -p $P/out
 aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-displayd $P/scripts/rootfs-files/s8-displayd.c
+# Notification LED daemon (battery state colours, like Android)
+aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-files/s8-ledd.c
 
 mmdebstrap --arch=arm64 --variant=minbase \
 	--include=systemd-sysv,udev,dbus,kmod,iproute2,iputils-ping,procps,openssh-server,nano,less,e2fsprogs,dosfstools,parted,ca-certificates,apt-utils,iw,wpasupplicant,pciutils,wireless-regdb,systemd-resolved,systemd-timesyncd \
@@ -28,6 +30,8 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook='ln -sf ../run/systemd/resolve/stub-resolv.conf "$1/etc/resolv.conf"' \
 	--customize-hook="install -m755 $P/out/s8-displayd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-displayd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-displayd.service" \
 	--customize-hook="mkdir -p \"\$1/etc/systemd/logind.conf.d\" && cp $P/scripts/rootfs-files/10-s8-powerkey.conf \"\$1/etc/systemd/logind.conf.d/\"" \
+	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
+	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules \"\$1/etc/udev/rules.d/\"" \
 	trixie "$OUT" http://deb.debian.org/debian
 
 ls -la "$OUT"

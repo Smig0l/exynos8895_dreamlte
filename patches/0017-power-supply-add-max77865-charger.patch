@@ -1,0 +1,722 @@
+power: supply: add MAX77865 charger and fuel gauge with a charge limit
+
+Two power supplies for the Galaxy S8's MAX77865:
+
+ - max77865-charger: input online (CHGIN valid), status and charge type
+   from the charger state machine, and writable input current limit,
+   fast charge current and float voltage (capped at the vendor values:
+   1.8 A input, 2.15 A charge, 4.35 V).
+ - max77865-battery: fuel gauge capacity (RepSOC), voltage, OCV, current,
+   charge counters, cycles and time to empty/full, plus
+   a charge limit through charge_control_end_threshold /
+   charge_control_start_threshold and charge_behaviour
+   (auto / inhibit-charge). The limit clears the charger enable bit, so
+   the system keeps running from the input while the battery rests.
+
+Nothing is reprogrammed at probe: the bootloader's currents stay until
+userspace writes new ones; the probe logs the charger registers it
+found. Capacity and current are scaled as 0.5 mAh / 156.25 uA per LSB: with
+the vendor's 5 mOhm values the gauge reported 5935 mAh design capacity
+for a 3000 mAh cell, and current and capacity share the same scale.
+
+A 5 s poll applies the limit, restarts a charger that stopped at
+"done" below 97 % (the vendor setup disables its auto restart), kicks
+the charger watchdog and sends uevents on changes.
+
+No temperature: the battery thermistor of this phone is read by an AP
+ADC, not by the fuel gauge.
+
+Register meanings from Samsung's vendor kernel
+(drivers/battery_v2/max77865_{charger,fuelgauge}.c,
+battery_data_dreamlte_common.dtsi).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ee7dc5f2617a4..cd374836d4050 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -642,6 +642,14 @@ config CHARGER_MAX77705
+ 	help
+ 	  Say Y to enable support for the Maxim MAX77705 battery charger.
+ 
++config CHARGER_MAX77865
++	tristate "Maxim MAX77865 charger and fuel gauge"
++	depends on MFD_MAX77865
++	help
++	  Say Y to enable the Maxim MAX77865 charger and fuel gauge: battery
++	  capacity, voltage and current, charger online state and limits, and
++	  a charge limit (charge_control_{start,end}_threshold).
++
+ config CHARGER_MAX77759
+ 	tristate "Maxim MAX77759 battery charger driver"
+ 	depends on MFD_MAX77759 && REGULATOR
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006c1a2..b049e997ddff6 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -87,6 +87,7 @@ obj-$(CONFIG_CHARGER_DETECTOR_MAX14656)	+= max14656_charger_detector.o
+ obj-$(CONFIG_CHARGER_MAX77650)	+= max77650-charger.o
+ obj-$(CONFIG_CHARGER_MAX77693)	+= max77693_charger.o
+ obj-$(CONFIG_CHARGER_MAX77705)	+= max77705_charger.o
++obj-$(CONFIG_CHARGER_MAX77865)	+= max77865_charger.o
+ obj-$(CONFIG_CHARGER_MAX77976)	+= max77976_charger.o
+ obj-$(CONFIG_CHARGER_MAX8971)	+= max8971_charger.o
+ obj-$(CONFIG_CHARGER_MAX8997)	+= max8997_charger.o
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+new file mode 100644
+index 0000000000000..f72258ea23077
+--- /dev/null
++++ b/drivers/power/supply/max77865_charger.c
+@@ -0,0 +1,651 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Maxim MAX77865 charger and fuel gauge (Samsung Galaxy S8).
++ *
++ * Two power supplies:
++ *  - max77865-charger: USB input online/offline, input current limit,
++ *    fast charge current and charge (float) voltage.
++ *  - max77865-battery: ModelGauge fuel gauge readings (capacity, voltage,
++ *    current, charge counters, cycles) and a charge limit:
++ *    charge_control_end_threshold stops charging at that capacity,
++ *    charge_control_start_threshold resumes it below that capacity, and
++ *    charge_behaviour can inhibit charging. While the limit holds, the
++ *    system keeps running from the input (buck mode, charger off).
++ *
++ * The driver does not reprogram charge currents or timers at probe: the
++ * bootloader's settings stay until userspace writes new ones. It polls
++ * every few seconds (no interrupts yet) and kicks the charger watchdog.
++ *
++ * Battery temperature on this phone is a thermistor on an AP ADC, not on
++ * the fuel gauge, so no temperature is reported.
++ *
++ * Register meanings from Samsung's vendor kernel
++ * (drivers/battery_v2/max77865_{charger,fuelgauge}.c).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/devm-helpers.h>
++#include <linux/mfd/max77865.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define POLL_INTERVAL		(5 * HZ)
++
++/* 0.5 mAh, 156.25 uA per LSB: the vendor's 5 mOhm scale gave 2x (5935 mAh design). */
++#define FG_CURRENT_UA_X10(raw)	((s64)(s16)(raw) * 3125 / 2)	/* 156.25 uA/LSB */
++#define FG_CAP_UAH(raw)		((int)(raw) * 500)		/* 0.5 mAh/LSB */
++#define FG_VOLT_UV(raw)		((int)div_u64((u64)(raw) * 78125, 1000))
++#define FG_TIME_S(raw)		((int)((raw) * 5625 / 1000))	/* 5.625 s/LSB */
++#define FG_STATUS_BST		BIT(3)		/* battery absent */
++
++/* DETAILS_00 */
++#define CHGIN_DTLS_MASK		GENMASK(6, 5)
++#define CHGIN_DTLS_VALID	3
++/* DETAILS_01 */
++#define CHG_DTLS_MASK		GENMASK(3, 0)
++#define CHG_DTLS_PREQUAL	0x0
++#define CHG_DTLS_FAST_CC	0x1
++#define CHG_DTLS_FAST_CV	0x2
++#define CHG_DTLS_TOPOFF		0x3
++#define CHG_DTLS_DONE		0x4
++/* CNFG_00 */
++#define CNFG_00_CHG		BIT(0)
++/* CNFG_02 */
++#define CNFG_02_CC_MASK		GENMASK(5, 0)
++#define CC_STEP_UA		50000
++#define CC_MAX_UA		2150000		/* vendor 9V TA charging current */
++/* CNFG_04 */
++#define CNFG_04_CV_MASK		GENMASK(5, 0)
++#define CV_MIN_UV		4050000
++#define CV_STEP_UV		12500
++#define CV_MAX_UV		4350000		/* vendor chg_float_voltage */
++/* CNFG_06 */
++#define CNFG_06_WDTCLR		BIT(0)
++#define CNFG_06_CHGPROT		GENMASK(3, 2)
++/* CNFG_09 */
++#define CNFG_09_ILIM_MASK	GENMASK(6, 0)
++#define ILIM_STEP_UA		25000
++#define ILIM_MIN_UA		100000
++#define ILIM_MAX_UA		1800000		/* vendor default_input_current */
++
++/* Without a limit, a charger that stopped at "done" restarts below this. */
++#define RECHARGE_CAPACITY	97
++
++struct max77865_charger {
++	struct device *dev;
++	struct regmap *chg;
++	struct regmap *fg;
++	struct power_supply *psy_chg;
++	struct power_supply *psy_bat;
++	struct delayed_work work;
++	struct mutex lock;
++
++	/* charge limit */
++	int start_threshold;
++	int end_threshold;
++	int behaviour;
++	bool limited;		/* end threshold reached, waiting for start */
++
++	/* last reported state, to send uevents on changes */
++	int last_online;
++	int last_status;
++	int last_capacity;
++};
++
++static int max77865_fg_read(struct max77865_charger *c, unsigned int reg,
++			    unsigned int *val)
++{
++	return regmap_read(c->fg, reg, val);
++}
++
++static int max77865_capacity(struct max77865_charger *c)
++{
++	unsigned int raw;
++	int ret;
++
++	ret = max77865_fg_read(c, MAX77865_FG_REG_REPSOC, &raw);
++	if (ret)
++		return ret;
++	return clamp(DIV_ROUND_CLOSEST((int)raw, 256), 0, 100);
++}
++
++static int max77865_online(struct max77865_charger *c)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(c->chg, MAX77865_CHG_REG_DETAILS_00, &val);
++	if (ret)
++		return ret;
++	return FIELD_GET(CHGIN_DTLS_MASK, val) == CHGIN_DTLS_VALID;
++}
++
++static int max77865_chg_dtls(struct max77865_charger *c)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(c->chg, MAX77865_CHG_REG_DETAILS_01, &val);
++	if (ret)
++		return ret;
++	return FIELD_GET(CHG_DTLS_MASK, val);
++}
++
++static int max77865_status(struct max77865_charger *c)
++{
++	int online, dtls, cap;
++
++	online = max77865_online(c);
++	if (online < 0)
++		return online;
++	if (!online)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++
++	dtls = max77865_chg_dtls(c);
++	if (dtls < 0)
++		return dtls;
++	switch (dtls) {
++	case CHG_DTLS_PREQUAL:
++	case CHG_DTLS_FAST_CC:
++	case CHG_DTLS_FAST_CV:
++		return POWER_SUPPLY_STATUS_CHARGING;
++	case CHG_DTLS_TOPOFF:
++	case CHG_DTLS_DONE:
++		return POWER_SUPPLY_STATUS_FULL;
++	}
++	/* Charger off: by the limit, by charge_behaviour, or by a fault. */
++	cap = max77865_capacity(c);
++	if (cap == 100)
++		return POWER_SUPPLY_STATUS_FULL;
++	return POWER_SUPPLY_STATUS_NOT_CHARGING;
++}
++
++static int max77865_unlock(struct max77865_charger *c)
++{
++	return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_06,
++				  CNFG_06_CHGPROT, CNFG_06_CHGPROT);
++}
++
++static int max77865_set_charge_enable(struct max77865_charger *c, bool en)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_00, &val);
++	if (ret)
++		return ret;
++	if (!!(val & CNFG_00_CHG) == en)
++		return 0;
++	dev_info(c->dev, "charging %s\n", en ? "enabled" : "disabled");
++	return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_00,
++				  CNFG_00_CHG, en ? CNFG_00_CHG : 0);
++}
++
++/* Called with c->lock held. */
++static void max77865_apply_limit(struct max77865_charger *c)
++{
++	bool want = true;
++	int cap, dtls;
++
++	cap = max77865_capacity(c);
++
++	if (c->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
++		want = false;
++	} else if (c->end_threshold < 100 && cap >= 0) {
++		if (cap >= c->end_threshold)
++			c->limited = true;
++		else if (cap < c->start_threshold)
++			c->limited = false;
++		want = !c->limited;
++	} else {
++		c->limited = false;
++	}
++
++	/*
++	 * The vendor setup disables the charger's own restart after "done";
++	 * restart it by hand, as Samsung's battery driver does.
++	 */
++	if (want && cap >= 0 && cap <= RECHARGE_CAPACITY &&
++	    max77865_online(c) > 0) {
++		dtls = max77865_chg_dtls(c);
++		if (dtls == CHG_DTLS_DONE) {
++			dev_info(c->dev, "recharge at %d%%\n", cap);
++			max77865_set_charge_enable(c, false);
++		}
++	}
++
++	max77865_set_charge_enable(c, want);
++}
++
++static void max77865_work(struct work_struct *work)
++{
++	struct max77865_charger *c = container_of(work, struct max77865_charger,
++						  work.work);
++	int online, status, cap;
++
++	/* Charger watchdog (if S-Boot enabled it): kick it. */
++	regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_06,
++			   CNFG_06_WDTCLR, CNFG_06_WDTCLR);
++
++	mutex_lock(&c->lock);
++	max77865_apply_limit(c);
++	mutex_unlock(&c->lock);
++
++	online = max77865_online(c);
++	status = max77865_status(c);
++	cap = max77865_capacity(c);
++	if (online != c->last_online || status != c->last_status ||
++	    cap != c->last_capacity) {
++		bool online_changed = online != c->last_online;
++
++		c->last_online = online;
++		c->last_status = status;
++		c->last_capacity = cap;
++		if (online_changed)
++			power_supply_changed(c->psy_chg);
++		power_supply_changed(c->psy_bat);
++	}
++
++	queue_delayed_work(system_power_efficient_wq, &c->work, POLL_INTERVAL);
++}
++
++/* ---------------- charger supply ---------------- */
++
++static enum power_supply_property max77865_chg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++};
++
++static int max77865_chg_get_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     union power_supply_propval *val)
++{
++	struct max77865_charger *c = power_supply_get_drvdata(psy);
++	unsigned int reg;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = max77865_online(c);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = max77865_status(c);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		ret = max77865_online(c);
++		if (ret <= 0) {
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
++			return ret;
++		}
++		ret = max77865_chg_dtls(c);
++		if (ret < 0)
++			return ret;
++		switch (ret) {
++		case CHG_DTLS_PREQUAL:
++		case CHG_DTLS_TOPOFF:
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++			break;
++		case CHG_DTLS_FAST_CC:
++		case CHG_DTLS_FAST_CV:
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
++			break;
++		default:
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		}
++		return 0;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_09, &reg);
++		if (ret)
++			return ret;
++		reg = FIELD_GET(CNFG_09_ILIM_MASK, reg);
++		val->intval = max_t(int, reg * ILIM_STEP_UA, ILIM_MIN_UA);
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_02, &reg);
++		if (ret)
++			return ret;
++		reg = FIELD_GET(CNFG_02_CC_MASK, reg);
++		val->intval = reg <= 2 ? 100000 : reg * CC_STEP_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		val->intval = CC_MAX_UA;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_04, &reg);
++		if (ret)
++			return ret;
++		val->intval = CV_MIN_UV + FIELD_GET(CNFG_04_CV_MASK, reg) * CV_STEP_UV;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		val->intval = CV_MAX_UV;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int max77865_chg_set_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     const union power_supply_propval *val)
++{
++	struct max77865_charger *c = power_supply_get_drvdata(psy);
++	unsigned int reg;
++	int ret;
++
++	ret = max77865_unlock(c);
++	if (ret)
++		return ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		if (val->intval < ILIM_MIN_UA || val->intval > ILIM_MAX_UA)
++			return -EINVAL;
++		reg = val->intval / ILIM_STEP_UA;
++		return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_09,
++					  CNFG_09_ILIM_MASK, reg);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		if (val->intval < 100000 || val->intval > CC_MAX_UA)
++			return -EINVAL;
++		reg = max(val->intval / CC_STEP_UA, 2);
++		return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_02,
++					  CNFG_02_CC_MASK, reg);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (val->intval < CV_MIN_UV || val->intval > CV_MAX_UV)
++			return -EINVAL;
++		reg = (val->intval - CV_MIN_UV) / CV_STEP_UV;
++		return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_04,
++					  CNFG_04_CV_MASK, reg);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int max77865_chg_writeable(struct power_supply *psy,
++				  enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
++	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT ||
++	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE;
++}
++
++static const struct power_supply_desc max77865_chg_desc = {
++	.name = "max77865-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = max77865_chg_props,
++	.num_properties = ARRAY_SIZE(max77865_chg_props),
++	.get_property = max77865_chg_get_property,
++	.set_property = max77865_chg_set_property,
++	.property_is_writeable = max77865_chg_writeable,
++};
++
++/* ---------------- battery supply ---------------- */
++
++static enum power_supply_property max77865_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_AVG,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_AVG,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++};
++
++static int max77865_bat_get_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     union power_supply_propval *val)
++{
++	struct max77865_charger *c = power_supply_get_drvdata(psy);
++	unsigned int raw;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = max77865_status(c);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_STATUS, &raw);
++		if (ret)
++			return ret;
++		val->intval = !(raw & FG_STATUS_BST);
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		ret = max77865_capacity(c);
++		if (ret < 0)
++			return ret;
++		val->intval = ret;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = c->start_threshold;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = c->end_threshold;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = c->behaviour;
++		return 0;
++	default:
++		break;
++	}
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_VCELL, &raw);
++		val->intval = FG_VOLT_UV(raw);
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_AVGVCELL, &raw);
++		val->intval = FG_VOLT_UV(raw);
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_VFOCV, &raw);
++		val->intval = FG_VOLT_UV(raw);
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_CURRENT, &raw);
++		val->intval = div_s64(FG_CURRENT_UA_X10(raw), 10);
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_AVG:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_AVGCURRENT, &raw);
++		val->intval = div_s64(FG_CURRENT_UA_X10(raw), 10);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_REPCAP, &raw);
++		val->intval = FG_CAP_UAH(raw);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_FULLCAPREP, &raw);
++		val->intval = FG_CAP_UAH(raw);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_DESIGNCAP, &raw);
++		val->intval = FG_CAP_UAH(raw);
++		break;
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_CYCLES, &raw);
++		val->intval = raw / 100;	/* 1 % of a cycle per LSB */
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_TTE, &raw);
++		if (!ret && raw == 0xffff)
++			return -ENODATA;
++		val->intval = FG_TIME_S(raw);
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
++		ret = max77865_fg_read(c, MAX77865_FG_REG_TTF, &raw);
++		if (!ret && raw == 0xffff)
++			return -ENODATA;
++		val->intval = FG_TIME_S(raw);
++		break;
++	default:
++		return -EINVAL;
++	}
++	return ret;
++}
++
++static int max77865_bat_set_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     const union power_supply_propval *val)
++{
++	struct max77865_charger *c = power_supply_get_drvdata(psy);
++	int v = val->intval, cap;
++
++	scoped_guard(mutex, &c->lock) {
++		switch (psp) {
++		case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++			if (v < 0 || v >= c->end_threshold)
++				return -EINVAL;
++			c->start_threshold = v;
++			break;
++		case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++			if (v < 1 || v > 100)
++				return -EINVAL;
++			c->end_threshold = v;
++			if (c->start_threshold >= v)
++				c->start_threshold = max(v - 5, 0);
++			break;
++		case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++			if (v != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++			    v != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++				return -EINVAL;
++			c->behaviour = v;
++			break;
++		default:
++			return -EINVAL;
++		}
++		/* New settings: decide again from the current capacity. */
++		cap = max77865_capacity(c);
++		c->limited = c->end_threshold < 100 && cap >= c->end_threshold;
++		max77865_apply_limit(c);
++	}
++
++	mod_delayed_work(system_power_efficient_wq, &c->work, 0);
++	return 0;
++}
++
++static int max77865_bat_writeable(struct power_supply *psy,
++				  enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
++}
++
++static const struct power_supply_desc max77865_bat_desc = {
++	.name = "max77865-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = max77865_bat_props,
++	.num_properties = ARRAY_SIZE(max77865_bat_props),
++	.get_property = max77865_bat_get_property,
++	.set_property = max77865_bat_set_property,
++	.property_is_writeable = max77865_bat_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
++	.no_thermal = true,
++};
++
++/* Log the charger state S-Boot left, for bring-up. */
++static void max77865_dump(struct max77865_charger *c)
++{
++	u8 dtls[4], cnfg[13];
++	unsigned int v;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dtls); i++)
++		dtls[i] = regmap_read(c->chg, MAX77865_CHG_REG_INT_OK + i, &v) ? 0xee : v;
++	for (i = 0; i < ARRAY_SIZE(cnfg); i++)
++		cnfg[i] = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_00 + i, &v) ? 0xee : v;
++	dev_info(c->dev, "INT_OK/DTLS_00..02 %*ph, CNFG_00..12 %*ph\n",
++		 (int)sizeof(dtls), dtls, (int)sizeof(cnfg), cnfg);
++	if (!max77865_fg_read(c, MAX77865_FG_REG_REPSOC, &v))
++		dev_info(c->dev, "fuel gauge RepSOC 0x%04x (%u%%)\n", v, v >> 8);
++}
++
++static int max77865_charger_probe(struct platform_device *pdev)
++{
++	struct max77865 *max = dev_get_drvdata(pdev->dev.parent);
++	struct power_supply_config cfg = { };
++	struct device *dev = &pdev->dev;
++	struct max77865_charger *c;
++	int ret;
++
++	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++	c->dev = dev;
++	c->chg = max->regmap_chg;
++	c->fg = max->regmap_fg;
++	c->start_threshold = 95;
++	c->end_threshold = 100;
++	c->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	c->last_online = c->last_status = c->last_capacity = -1;
++	platform_set_drvdata(pdev, c);
++
++	ret = devm_mutex_init(dev, &c->lock);
++	if (ret)
++		return ret;
++
++	max77865_dump(c);
++
++	ret = max77865_unlock(c);
++	if (ret)
++		return dev_err_probe(dev, ret, "charger not responding\n");
++
++	cfg.drv_data = c;
++	c->psy_chg = devm_power_supply_register(dev, &max77865_chg_desc, &cfg);
++	if (IS_ERR(c->psy_chg))
++		return dev_err_probe(dev, PTR_ERR(c->psy_chg), "charger supply\n");
++	c->psy_bat = devm_power_supply_register(dev, &max77865_bat_desc, &cfg);
++	if (IS_ERR(c->psy_bat))
++		return dev_err_probe(dev, PTR_ERR(c->psy_bat), "battery supply\n");
++
++	ret = devm_delayed_work_autocancel(dev, &c->work, max77865_work);
++	if (ret)
++		return ret;
++	queue_delayed_work(system_power_efficient_wq, &c->work, 0);
++	return 0;
++}
++
++static struct platform_driver max77865_charger_driver = {
++	.driver = {
++		.name = "max77865-charger",
++	},
++	.probe = max77865_charger_probe,
++};
++module_platform_driver(max77865_charger_driver);
++
++MODULE_DESCRIPTION("Maxim MAX77865 charger and fuel gauge");
++MODULE_ALIAS("platform:max77865-charger");
++MODULE_LICENSE("GPL");
