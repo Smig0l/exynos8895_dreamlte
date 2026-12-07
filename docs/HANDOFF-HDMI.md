@@ -289,3 +289,41 @@ S-Boot scans physical 0xCC000000 *(inferred)*. Check CTRL/VERSION at
 | M6 | monitor | DECON2 + DMA test pattern, vsync IRQs; then G1 with a CPU-filled CMA buffer |
 | M7 | monitor | full KMS: atomic, page flip, fbdev, `con2fbmap`, then sway/labwc |
 | M8 | monitor | both orientations, 4 lanes, underruns, a proper CMU_DPU1 clock driver |
+
+## Status update 4 (2026-12-07): the desktop side is ready (GPU G6/G7)
+
+The table under "Display output and GPU rendering are separate" is out of
+date: Panfrost now runs (HANDOFF-GPU.md §0), and a sway session renders on
+the Mali-G71 into simpledrm on the internal panel (HANDOFF-GPU.md §0.2f,
+`s8-desktop`, `systemctl start s8-desktop`). So M7 ("then sway/labwc") only
+needs the DP card to show up. The session is already set up for it:
+
+- `s8-desktop` leaves `WLR_DRM_DEVICES` unset, so wlroots opens every KMS
+  device and skips panfrost's card, which has no connectors.
+- `/etc/s8/sway.conf` has `output DP-1 scale 1 position 480,0` (to the right
+  of the panel, which is 480 logical pixels wide at scale 3) and keeps the
+  touchscreen on the panel (`map_to_output Unknown-1`).
+
+What the driver must provide for GPU rendering on the monitor:
+
+1. **Dumb buffers with PRIME export** (`drm_gem_dma` helpers +
+   `DRM_GEM_DMA_DRIVER_OPS`): contiguous, below 4 GiB (32-bit
+   `IN_BASE_ADDR_Y`), pitch = width × 4 (no stride register). wlroots
+   allocates scanout buffers on the DP card with GBM (Mesa's dumb-buffer
+   backend, as for simpledrm), and Panfrost imports and renders into them.
+   Put `dma-ranges`/a 32-bit DMA mask on the device so CMA stays low.
+2. **Formats:** XRGB8888 (+ ARGB8888) with modifier LINEAR only. In
+   atomic check, reject a framebuffer with pitch ≠ width × 4 (`-EINVAL`), so
+   wlroots tries the next option instead of showing a sheared picture.
+3. **Connector type DisplayPort**, so the name is `DP-1`. Hotplug through
+   `drm_kms_helper_hotplug_event` (OOB HPD from s2mm005). wlroots handles
+   connector hotplug on a card it already has open.
+4. Vblank events (SPI 172) and page flip completion: wlroots paces frames
+   on them. Without vblank IRQs it falls back to timers, which is fine for
+   M6 tests but not for M7.
+5. No Mesa change is needed for wlroots. Mesa's kmsro only matters for EGL
+   clients on the KMS card itself (`kmscube`, Xorg glamor), and only if the
+   driver is not named `exynos`.
+
+While waiting for M7, the pixman path (`S8_RENDERER=pixman s8-desktop`) is
+the fallback if the GPU-to-DP import turns out to be a problem.

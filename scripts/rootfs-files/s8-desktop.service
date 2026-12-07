@@ -1,0 +1,18 @@
+[Unit]
+Description=Galaxy S8 sway desktop on tty1 (start by hand; enable to start at boot)
+After=seatd.service systemd-user-sessions.service
+Wants=seatd.service
+Conflicts=getty@tty1.service
+
+[Service]
+ExecStart=/usr/local/bin/s8-desktop
+TTYPath=/dev/tty1
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+Restart=no
+# Bring the text console back when the desktop exits.
+ExecStopPost=/bin/systemctl --no-block start getty@tty1.service
+
+[Install]
+WantedBy=multi-user.target

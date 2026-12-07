@@ -268,6 +268,100 @@ docked (60 s of GPU load only reached 47 °C).
   88 °C was not reached while docked. The per-step log was lost (output
   buffering). No faults in dmesg.
 
+### 0.2e Step G6: Vulkan (PanVK, Mesa 26.1.6), userspace only
+
+No kernel change (kernel #41). On the phone: `apt install vulkan-tools vkmark`.
+
+```sh
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/panfrost_icd.json XDG_RUNTIME_DIR=/tmp
+PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 vulkaninfo --summary
+PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 vkmark --winsys headless -s 1440x2960 -b cube:duration=4
+dmesg | grep -c "js fault"
+```
+
+**Result (2026-12-07): works, with a sync bug.**
+
+- Without the env variable PanVK refuses v6 (`VK_ERROR_INCOMPATIBLE_DRIVER`).
+  With it: `Mali-G71 MC20`, driver panvk 26.1.6, **apiVersion 1.0**, 135
+  device extensions, among them `VK_KHR_swapchain`,
+  `VK_EXT_image_drm_format_modifier`, `VK_EXT_external_memory_dma_buf` and
+  `VK_KHR_dynamic_rendering`. `VK_KHR_display` is listed too.
+- `vkmark --winsys headless` at 1440×2960 with the GPU at 260 MHz (devfreq
+  idle): **score 523** (vertex 561-575, texture 628-632, gouraud 509,
+  blinn-phong 487, phong 393, cel 403 FPS).
+- **Job faults:** every draw scene logs `js fault, js=0/1,
+  status=DATA_INVALID_FAULT` at about 50-80 per second (roughly 1 frame in
+  8). The frames still finish and vkmark keeps running. The `clear` scene
+  logs none. **With `PANVK_DEBUG=sync` there are 0 faults** (cube: 493 FPS
+  against 733), and `-p fifo` doesn't help. So it is a race between
+  submits (a descriptor or buffer reused while the GPU still reads it),
+  either in PanVK on v6 or in vkmark's headless backend. GLES (glmark2,
+  sway) never faults, so the kernel side is fine. Not chased further:
+  nothing in the desktop uses Vulkan. Next step if needed: Mesa main, a
+  `deqp-vk` subset, and a Mesa issue with the G71 tag.
+- **Use:** GLES for everything (wlroots, browsers). Vulkan is for experiments
+  only, with `PANVK_DEBUG=sync` when correct output matters.
+
+### 0.2f Step G7: compositor on the GPU (sway, wlroots 0.18)
+
+Packages: `sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core`
+(no Xwayland). The session runs as root through **seatd**, because there is
+no logind session over ssh or from a systemd unit.
+
+```sh
+LIBSEAT_BACKEND=seatd WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 sway
+```
+
+**Result (2026-12-07): works on the internal panel.**
+
+- wlroots: KMS = card0 (simpledrm, connector `Unknown-1`, 1440×2960@60).
+  Renderer = GLES2 on renderD128, `Mali-G71 MC20 (Panfrost)`, GLES 3.1.
+  The GBM allocator opens **card0** (Mesa's dumb-buffer GBM backend for
+  simpledrm) and allocates LINEAR XR24 scanout buffers there. Panfrost
+  imports them as dmabufs and renders into them directly, so wlroots does no
+  extra copy. The only copy left is simpledrm's damage copy to the real
+  framebuffer in the kernel.
+- `Failed to parse EDID` (simpledrm has none) and `Failed to connect to user
+  bus` (swaybar tray) are harmless.
+- Load, foot running `top -d 0.2`, over 10 s: **sway 2.6 % CPU with Panfrost
+  against 4.6 % with pixman**. foot uses ~20 % either way (it draws its text
+  on the CPU). The GPU stays at 260 MHz. **0 job faults.**
+- Screenshots come from `grim` (`XDG_RUNTIME_DIR=/run/user/0
+  WAYLAND_DISPLAY=wayland-1 grim x.png`) and show the panel output.
+
+**Session files** (`scripts/rootfs-files/`, installed by `build-rootfs.sh`,
+copied to the phone by hand for now):
+
+| File | Installed as | What |
+|---|---|---|
+| `s8-desktop` | `/usr/local/bin/` | env (seatd, GLES on renderD128 or pixman with `S8_RENDERER=pixman`) + `sway -c /etc/s8/sway.conf`. `WLR_DRM_DEVICES` stays unset, so a new KMS device (DP) is picked up automatically |
+| `s8-sway.conf` | `/etc/s8/sway.conf` | `Unknown-1` scale 3, `DP-1` scale 1 to its right, touch mapped to the panel, tabbed layout, top bar 40 px |
+| `s8-bar` | `/usr/local/bin/` | swaybar status (i3bar JSON + click events): tap **term** = new foot, tap **kbd** = toggle wvkbd (SIGRTMIN), battery % (`+` charging, `=` full), clock |
+| `s8-desktop.service` | `/etc/systemd/system/` | `systemctl start s8-desktop` on tty1, conflicts with getty@tty1 and restarts it on stop. **Not enabled** |
+
+Tested: `systemctl start s8-desktop` → bar + foot + wvkbd shown, keyboard
+toggle works, `systemctl stop` brings getty back. Not tested yet: typing on
+wvkbd by touch, a USB keyboard/mouse in the session, s8-displayd blanking
+while sway runs. Next for the desktop: a browser (Firefox ESR on GLES), a
+non-root user, and the DP output (HANDOFF-HDMI.md part 3, requirements
+below).
+
+**What the DP KMS driver needs for this to work on the monitor** (also in
+HANDOFF-HDMI.md):
+
+- Dumb buffers that the DPP can scan out (contiguous below 4 GiB, pitch =
+  width × 4) and **PRIME export** of them: GEM DMA helpers give both.
+  wlroots then allocates on the DP card through GBM, exactly as on
+  simpledrm, and Panfrost renders into those buffers (Panfrost has its own
+  MMU, so any dmabuf works).
+- Reject framebuffers with modifiers other than LINEAR, or with pitch ≠
+  width × 4, in atomic check, so wlroots falls back cleanly.
+- No Mesa change is needed for wlroots. kmsro (EGL directly on the KMS card,
+  e.g. `kmscube`) only matters for other clients, and then only if the
+  driver is not called `exynos` (§4).
+- Connector type DisplayPort, so the name is `DP-1` and matches
+  `s8-sway.conf`.
+
 ### 0.3 Next steps
 
 | Step | What |
@@ -275,7 +369,8 @@ docked (60 s of GPU load only reached 47 °C).
 | G3b | OPP table 260-546 MHz on ACPM g3d (tests G3D DVFS through the APM), `simple_ondemand` devfreq; check the PLL_G3D readback (+0x140) per OPP; add a CMU readback for g3d to clk-acpm like the CPU one |
 | G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle |
 | G5 | done: patch 0038, passed on hardware (§0.2d) |
-| G6 | Vulkan (Mesa main), G7 compositor with `WLR_RENDER_DRM_DEVICE` |
+| G6 | done: PanVK runs (Vulkan 1.0, vkmark 523), job faults without `PANVK_DEBUG=sync` (§0.2e) |
+| G7 | done on the panel: sway on Panfrost + simpledrm, `s8-desktop` session (§0.2f). Monitor waits for the DP KMS driver |
 
 ## 1. Where we are today (original study, see §0)
 
