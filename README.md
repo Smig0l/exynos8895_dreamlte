@@ -14,7 +14,11 @@ top of clean upstream checkouts.
 | Area | Status | Notes |
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
-| CPUs / RAM | ✅ works | 8 cores, 4 GB |
+| CPUs / RAM | ✅ works | 8 cores (4× A53 cpu0-3, 4× Mongoose M2 cpu4-7), 4 GB |
+| CPU frequency scaling | ❌ none | Clocks stay where S-Boot left them. DVFS goes through the APM/ACPM firmware; mainline's gs101/850 ACPM stack looks reusable. See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) |
+| CPU idle | ❌ WFI only | PSCI core power-down state (param 0x10000) ready to add to the DT |
+| Thermal (TMU) | ❌ none | **No temperature reading or throttling.** 8895 multi-probe TMU needs a new `exynos_tmu` variant |
+| Scheduler (EAS) | ❌ | No capacities/energy model: M2 and A53 treated as equal |
 | Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no GPU/DRM driver) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761 |
@@ -26,13 +30,15 @@ top of clean upstream checkouts.
 | Debian on SD | ✅ boots (fallback) | SD partition 2; used when the UFS root is missing/broken, or with `s8.root=sd` |
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
-| Bluetooth, audio, modem, camera, GPU | ❌ not started | |
+| Bluetooth, audio, modem, camera | ❌ not started | |
+| GPU (Mali-G71 MP20) | ❌ not started, studied | Panfrost knows G71; needs DT node, G3D power domain, ACPM clock, fused-core mask. Mesa: GLES 3.1 / GL 3.1, Vulkan experimental. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
+| Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; register map follows mainline s5p-mfc v8/v10, firmware `mfc_fw.bin` from stock |
 | Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
 | **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
 | **Notification LED** | ✅ works | MAX77865 RGB LED (patch 0018), `s8-ledd`: red = charging, green = full/limit, blinking red = low battery |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
-| Suspend / runtime PM | ❌ none | |
+| Suspend / runtime PM | ❌ none | s2idle possible once cpuidle is in; suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §7) |
 
 Detailed engineering notes per subsystem are in the handoff files:
 
@@ -101,6 +107,28 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    (re-applied after VT switches: new VTs start unrotated), or the output
    transform in a Wayland session. No button toggle: rotation should follow
    the sensor only.
+6. **CPU power management: frequency, idle, thermal, scheduling.** Studied
+   2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). All DVFS
+   domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
+   running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
+   "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
+   `exynos850-mbox` and `clk-acpm` match the 8895 except for the SRAM
+   initdata offset (0x2850), so the plan is ACPM 8895 variant → clk-acpm
+   table → OPP tables + cpufreq-dt + schedutil. Little 455–1690 MHz, big
+   741–2314 MHz; voltages come from the ECT at 0xA0000000, which our dts
+   does not reserve yet. Then PSCI idle states, a TMU driver (none today:
+   no throttling at all), EAS (`capacity-dmips-mhz`, energy model), MIF
+   devfreq, s2idle. Note the vendor names are swapped: "CPUCL0" = big M2.
+7. **GPU and hardware video.** Studied 2026-12-07, see
+   [HANDOFF-GPU.md](docs/HANDOFF-GPU.md). Mali-G71 MP20 at 0x13900000
+   (SPI 60/61/59) with Panfrost + Mesa (GLES 3.1, GL 3.1, PanVK only with
+   `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`). Needs the ACPM work of goal 6
+   for its clock, the `pd_g3d` power domain (+ CMU_G3D steps), and a quirk
+   for the fused-off shader cores (vendor reads a fuse at 0x1000A024).
+   Mesa's kmsro does not pair with simpledrm, so on-screen 3D needs either
+   a GPU-render + copy compositor or the DECON driver of goal 1.
+   MFC v11 (0x13CE0000): new s5p-mfc variant based on v10, plus CMU_MFC
+   gates, `pd_mfc`, SysMMU and the stock `mfc_fw.bin`.
 
 ## How it boots
 

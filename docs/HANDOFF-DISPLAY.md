@@ -169,5 +169,12 @@ shutdown. ramoops did not survive the forced reset.
   levels, which need the vendor gamma computation from MTP.
 - Brightness 0 is the dimmest level (AOR 0x0B80), not off; use `bl_power`.
 - No suspend: "display off" saves the panel's power only.
+- **GPU rendering needs a KMS driver too**: Mesa's kmsro (which pairs the
+  render-only Mali/Panfrost with a display driver) lists `exynos` but not
+  `simpledrm`. A DECON driver that extends `drivers/gpu/drm/exynos` gets
+  GPU-accelerated scanout for free; a new driver name needs one line in
+  Mesa's kmsro list. Until then: offscreen GPU tests, or a compositor that
+  renders on the GPU and copies to simpledrm. See
+  [HANDOFF-GPU.md](HANDOFF-GPU.md) §4.
 - The halted "off" state while charging busy-waits on one CPU (the others
   are stopped).
