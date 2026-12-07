@@ -138,3 +138,154 @@ orientation if the CC lines change while attached
 tested by the user.
 
 Next: part 3 (DECON + DisplayPort TX DRM driver), needs a monitor.
+
+## Plan for part 3 and the desktop (2026-12-07)
+
+### Display output and GPU rendering are separate
+
+| | Job | State |
+|---|---|---|
+| Display (KMS) | scans a finished image out | internal panel: `simpledrm` on the S-Boot framebuffer (already a KMS device). External: DECON + DP TX, **this part** |
+| Rendering | draws the image | Mali-G71 MP20, no driver (`DRM_PANFROST` off). CPU rendering (pixman, llvmpipe) is enough for a desktop at 1080p |
+
+A Wayland compositor needs KMS, not a GPU. The DP driver comes first and the
+session renders on the CPU. The GPU is its own goal (README "Next goals" 6).
+
+### Desktop choice
+
+- **sway or labwc with `WLR_RENDERER=pixman`**, plus foot, waybar/sfwbar,
+  wvkbd, Firefox or Chromium (both rasterize on the CPU themselves). No
+  GNOME/KDE: they assume a GPU (llvmpipe works but is slow) and are heavy for
+  4 GB.
+- wlroots drives several DRM devices at once: internal panel (simpledrm,
+  portrait, touch) and monitor (new DP driver). Idea: monitor = main screen,
+  phone = keyboard/touchpad. Mixing two devices with the pixman renderer
+  still needs a test; fallback: a monitor-only session.
+- The same session can be tried on the internal panel before HDMI works
+  (goal 4), once `INPUT_UINPUT` is on.
+
+### Steps
+
+1. **Research, no monitor:** map the vendor DPU (`decon_*`, `dpp_*`,
+   `displayport_*`): which DECON and DPP channel drive DP, the DECON→DP path,
+   the DP pixel clock source, CMU gates and power domains (and what the
+   mainline `clk-exynos8895.c` lacks), whether the DPU sysmmu can stay in
+   bypass for CMA buffers, AUX/SBU switch polarity per orientation.
+2. **Minimal KMS driver:** 1 CRTC, 1 plane, XRGB8888 dumb buffers, DP
+   encoder + connector: AUX over SBU (gpi1-3 / gpe7-5), EDID, link training,
+   HPD from the s2mm005 driver (patch 0025) via the DRM bridge/HPD path.
+   Register access and clock checks can be tested without a monitor; AUX,
+   EDID and training need one.
+3. **First picture:** fbcon on the monitor (`con2fbmap` or fbdev emulation on
+   the new device), then `modetest`.
+4. **Session:** sway/labwc with pixman on both outputs; `s8-displayd` may
+   turn the internal panel off while docked.
+5. **Later (goal 6):** panfrost + Mesa, see the GPU handoff.
+
+Bandwidth: pin D (2 lanes + USB 3) carries 1080p60 and 1440p60, 4K only at
+30 Hz. 4K60 needs `dp_4lane=1` (pin C), which leaves the hub at USB 2.
+
+## Step 1 result: hardware map for the DP KMS driver (2026-12-07)
+
+Read from the vendor sources only, nothing tested. *(inferred)* marks guesses.
+`DPU` = `vendor-kernel/drivers/video/fbdev/exynos/dpu/`, `DTS` =
+`vendor-kernel/arch/arm64/boot/dts/exynos/`.
+
+**Reuse:** no mainline driver fits. The 8895 DECON/DPP are not
+register-compatible with decon5433/decon7, and the DP TX only shares a few
+link offsets with analogix_dp. Plan: a small standalone DRM driver using
+`drm_dp_helper` (AUX, DPCD, training), `drm_edid`, GEM DMA helpers +
+`drm_fbdev_dma`, and `drm_connector_oob_hotplug_event` for HPD.
+
+### Blocks
+
+| block | where | notes |
+|---|---|---|
+| DECON2 (`decon_t`) | 0x12A40000, SPI 171-175 (fifo, vsync, frame start, frame done, extra), `pd_dpu1` | hard-wired to DP, no output mux; video mode only, HW trigger |
+| window/blender | DECON0's space (0x1000 + win×0x30) *(inferred: shared)* | vendor writes DECON2's windows via `decon_write(0, …)`. S-Boot uses win 5 / G0 for the panel; vendor uses win 3 for DP |
+| DPP G1 (channel 3) | DPP 0x1285n000, IDMA 0x128Bn000, DMA common 0x128B0000; IRQ 184/181; `pd_dpu0` | chosen plane: no scaler/CSC, not on S-Boot's sysmmu (G0 = channel 5 is the panel's) |
+| DP TX | 0x11090000 (BLK_FSYS0), SPI 340 | PHY registers inside it at 0x900-0x9A0; "DP PHY" node 0x11090904 is only PMU+0x72C bit 0 (isolation) |
+| power domains | `pd_dpu0` PMU 0x4060/0x4064 (on, panel; never power down), `pd_dpu1` 0x4080/0x4084 (child) | same scheme as mainline `samsung,exynos5433-pd` *(inferred)* |
+| CMUs | DPU0 0x12800000, DPU1 0x12A00000, FSYS0 0x11000000 | mainline clk-exynos8895 has **no CMU_DPU0/1**; FSYS0 DP_LINK gates exist but get disabled as unused unless claimed |
+
+### Programming summary
+
+- **DECON2** (`DPU/decon_reg.c` `decon_reg_init` 2031, `configure_lcd`
+  1902, `start` 2097): clock gating (0xF0), `SRAM_SHARE_ENABLE` 0x30 = FF1|FF2,
+  BG size 0x200/0x204, HW trigger 0x70, IRQ enables 0x40/0x44, `DISPIF_CONTROL`
+  0x140 (free-running clock, sync polarity written inverted), porches
+  0x150-0x15C, sizes 0x160/0x164 + splitter/FIFO/formatter = w×h,
+  `DATA_PATH_CONTROL_2` = 0x008, window enable 0x214 bit 4*win, channel map
+  0x218. Start: `GLOBAL_CONTROL` EN|EN_F, `SHADOW_REG_UPDATE_REQ` 0x60, poll
+  RUN_STATUS. The vendor starts DECON2 only after a window is configured and
+  the DP stream is up.
+- **G1 plane** (`DPU/dpp_reg.c` 1488-1577): IDMA `IN_CON` format 4
+  (XRGB8888), `SRC_SIZE` = full width in pixels (**no stride register**: pitch
+  must be width×4), `IMG_SIZE`, `IN_BASE_ADDR_Y` 0x40 (**32-bit**: buffers
+  below 4 GiB). Page flip = new address + DECON2 shadow update, latched at
+  vsync; vblank from SPI 172.
+- **DP TX init** (`displayport_reg.c` 1327, on every HPD high): PMU isolation
+  off, SW reset 0x100, fixed PHY table, `Phy_Enable` 0xF0 | lanes, the
+  CMN/PHY reset sequence with PLL lock, `Function_En_1/2/4`, `Lane_Map`.
+- **AUX** (0x3000+, `displayport_reg.c` 858-1270): `Req_Addr_0` 0x3030 =
+  len-1 | cmd | 20-bit addr, 16-byte data buffers at 0x3100/0x3200, kick
+  `AUX_OP_EN`. Maps 1:1 to `drm_dp_aux.transfer()`.
+- **Training** (`displayport_drv.c` 164-560): standard DP 1.2 CR/EQ,
+  RBR/HBR/HBR2, 1/2/4 lanes; swing/pre-emphasis also go to the PHY lane
+  registers.
+- **Video:** the TX measures timing from the DECON stream and computes M/N
+  itself, so no timing registers. `VIDEO_EN` = `Video_Control_1` bit 7.
+- **Pixel clock:** the DP driver writes CMU_DPU1 directly: `PLL_CON0_PLL_DPU`
+  0x140 (P/M/S, 26 MHz ref, e.g. 148.5 MHz = 13/594/3) and DECON2 divider
+  0x1800. Order: pixel clock → video config → `VIDEO_EN` → DECON start.
+
+### Orientation, lanes, HPD
+
+| | plug A (gpi1-7 = 1) | plug B (gpi1-7 = 0) |
+|---|---|---|
+| pin D DP lanes (PHY LN) | LN0+LN1 | LN2+LN3 |
+| `Lane_Map` (C/D/E/F) | 0,1,2,3 | 3,2,1,0 |
+| `sbu_sw_sel` gpe7-5 | 0 | 1 |
+
+LN0/1 = combo PHY port 1 *(inferred)*, which matches our USB 3 on port 0 for
+plug A. `aux_sw_oe` gpi1-3 is **active low**: 1 at probe, 0 on DP attach.
+Vendor HPD comes only from the CCIC (VDM Status/Attention), so patch 0025's
+HPD has to go to DRM (`drm_connector_oob_hotplug_event`). gpa3-1 func 3
+(`dp_irq`) may be a hardware HPD input; if AUX needs HPD, force it with
+`DP_System_Control_HPD` 0x608 bits 4+5 *(inferred)*.
+
+**Test patterns:** the DP TX BIST colour bars work without DECON. The DPU
+DMA can map a channel to a test pattern (`DPU_DMA_CH_MAP` 0x128B0004) without
+a buffer. Each block can be checked on its own.
+
+**IOMMU:** vendor maps through the DPU sysmmus. Bypass is very likely, since
+S-Boot scans physical 0xCC000000 *(inferred)*. Check CTRL/VERSION at
+0x12910000/0x12920000.
+
+### Risks
+
+1. The shared window block: can writing DECON2's windows disturb the panel?
+2. `SRAM_SHARE` conflict: if S-Boot gave DECON0 all FIFOs, DECON2 gets a
+   resource-conflict IRQ; changing DECON0 under simpledrm is risky.
+3. Hardware HPD vs AUX.
+4. The lane mapping is inferred from vendor tables.
+5. No CMU_DPU1 clock driver; PLL_DPU sequencing.
+6. Without ACPM, MIF/bus rates stay at bootloader values. The vendor
+   raises them above 148.5 MHz, so 1080p60 may underrun.
+7. 32-bit scanout addresses (CMA in 0x80000000-0xBC800000 or
+   0xC0000000-0xFFFFFFFF).
+8. Ordering against the USB PHY CR overrides (patch 0024) on replug.
+
+### Milestones
+
+| | needs | what |
+|---|---|---|
+| M0 | phone only | devmem reads: pd_dpu1 status 0x16484084, CMU_DPU1 PLL, DECON0 0x30 and 0x214/0x218, sysmmu CTRL/VERSION, DECON2 `GLOBAL_CONTROL`, DP regs after enabling the FSYS0 gates |
+| M1 | phone only | DT nodes + probe-only driver: pd_dpu1 on, isolation off, DP reset, PHY PLL lock |
+| M2 | hub, no monitor | AUX switch on Configure, AUX reads end cleanly in timeout/NACK (maybe the hub's branch device answers DPCD) |
+| M3 | monitor | HPD → OOB hotplug, DPCD caps, EDID, modes in `modetest` |
+| M4 | monitor | link training 2 lanes (pin D), then 4 (pin C) |
+| M5 | monitor | **first picture**: DP BIST colour bars |
+| M6 | monitor | DECON2 + DMA test pattern, vsync IRQs; then G1 with a CPU-filled CMA buffer |
+| M7 | monitor | full KMS: atomic, page flip, fbdev, `con2fbmap`, then sway/labwc |
+| M8 | monitor | both orientations, 4 lanes, underruns, a proper CMU_DPU1 clock driver |

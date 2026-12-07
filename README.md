@@ -78,6 +78,12 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    through the S2MM005, the 8895 DisplayPort controller + PHY
    (`vendor-kernel/drivers/video/fbdev/exynos/dpu/displayport*`) and a DECON
    output, so it mostly depends on the full display driver from goal 1.
+   **3b. HDMI:** alt mode entry, pin assignment, orientation and the
+   USB/DP lane mux are done (patches 0024–0026). Part 3, the DECON + DP
+   KMS driver, is planned in [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md): a
+   minimal KMS output, then a light Wayland session (sway or labwc with the
+   pixman CPU renderer) across the monitor and the internal panel. No full
+   desktop environment and no GPU needed for that.
 4. **Later: on-screen keyboard / touch UI.** Touch already works at the evdev
    level. Plan: a minimal Wayland session (cage or sway with
    `WLR_RENDERER=pixman`, foot, wvkbd) with a black theme. For the text
@@ -99,6 +105,13 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    (re-applied after VT switches: new VTs start unrotated), or the output
    transform in a Wayland session. No button toggle: rotation should follow
    the sensor only.
+6. **Later: GPU (Mali-G71 MP20) and CPU/GPU frequency scaling.** Mainline
+   panfrost knows the G71; missing are the G3D power domain, its PMIC rail
+   and clock (set through Samsung's ACPM firmware), devfreq and thermal
+   protection. Mesa's panfrost would give OpenGL ES / GL; Vulkan (PanVK) is
+   unlikely on this first-generation Bifrost GPU. CPU frequency scaling and
+   thermal (`CPU_FREQ`, `THERMAL`) are also still off. Research is in
+   progress.
 
 ## How it boots
 
