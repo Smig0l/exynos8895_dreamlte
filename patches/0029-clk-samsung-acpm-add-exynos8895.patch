@@ -1,0 +1,265 @@
+clk: samsung: acpm: add exynos8895
+
+Add the Exynos8895 ACPM DVFS domains (mif, int, cpucl0, cpucl1, g3d,
+intcam, cam, disp, g3dm, cp) on channel 0, and a dt-bindings header.
+
+The 8895 firmware answers FREQ_GET with 0 (the vendor kernel never uses
+it). Read the CPU cluster rates from their CMUs instead: PLL_CON0
+(M, P, S from the 26 MHz oscillator), the PLL/switch mux and the CPU
+divider. While the mux is on the switch clock, and for the other domains,
+report the last rate set.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/clk/samsung/clk-acpm.c                     | 119 ++++++++++++++++++++-
+ .../dt-bindings/clock/samsung,exynos8895-acpm.h    |  23 ++++
+ 2 files changed, 137 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/clk/samsung/clk-acpm.c b/drivers/clk/samsung/clk-acpm.c
+index d5f1e73..d3b3d0b 100644
+--- a/drivers/clk/samsung/clk-acpm.c
++++ b/drivers/clk/samsung/clk-acpm.c
+@@ -6,15 +6,19 @@
+  */
+ 
+ #include <linux/array_size.h>
++#include <linux/bitfield.h>
+ #include <linux/clk-provider.h>
+ #include <linux/container_of.h>
+ #include <linux/device/devres.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/firmware/samsung/exynos-acpm-protocol.h>
++#include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/sizes.h>
+ #include <linux/types.h>
++#include <linux/units.h>
+ 
+ struct acpm_clk {
+ 	u32 id;
+@@ -22,18 +26,35 @@ struct acpm_clk {
+ 	unsigned int mbox_chan_id;
+ 	struct acpm_handle *handle;
+ 	const struct acpm_clk_driver_data *drv_data;
++	/* Read-back SoCs: CMU of this clock (or NULL) and last rate set */
++	void __iomem *cmu;
++	u32 div_offset;
++	unsigned long rate;
+ };
+ 
+ struct acpm_clk_variant {
+ 	const char *name;
+ };
+ 
++/*
++ * For SoCs whose firmware answers FREQ_GET with 0: the clock's CMU, read
++ * to find the rate the firmware set.
++ */
++struct acpm_clk_readback {
++	unsigned int id;
++	phys_addr_t cmu;
++	u32 div_offset;
++};
++
+ struct acpm_clk_driver_data {
+ 	const struct acpm_clk_variant *clks;
+ 	unsigned int nr_clks;
+ 	unsigned int mbox_chan_id;
+ 	/* For SoCs where ACPM firmware doesn't implement get_rate call */
+ 	unsigned long (*get_rate)(struct clk_hw *clk, unsigned long parent_rate);
++	/* Read the rate from the CMU (or the last rate set) instead */
++	const struct acpm_clk_readback *readback;
++	unsigned int nr_readback;
+ };
+ 
+ #define to_acpm_clk(clk) container_of(clk, struct acpm_clk, hw)
+@@ -72,6 +93,39 @@ static const struct acpm_clk_variant gs101_acpm_clks[] = {
+ 	ACPM_CLK("bo"),
+ };
+ 
++static const struct acpm_clk_variant exynos8895_acpm_clks[] = {
++	ACPM_CLK("mif"),
++	ACPM_CLK("int"),
++	ACPM_CLK("cpucl0"),
++	ACPM_CLK("cpucl1"),
++	ACPM_CLK("g3d"),
++	ACPM_CLK("intcam"),
++	ACPM_CLK("cam"),
++	ACPM_CLK("disp"),
++	ACPM_CLK("g3dm"),
++	ACPM_CLK("cp"),
++};
++
++/*
++ * Exynos8895 CPU clusters: PLL_CPUCLx -> MUX_CLK_CPUCLx_PLL (0: PLL,
++ * 1: switch clock while the PLL relocks) -> DIV_CLK_CPUCLx_CPU. CPUCL0 is
++ * the big cluster (CMU 0x16800000), CPUCL1 the little one (0x16900000).
++ */
++#define EXYNOS8895_OSC_HZ		(26 * HZ_PER_MHZ)
++#define EXYNOS8895_PLL_CON0		0x0120
++#define EXYNOS8895_PLL_ENABLE		BIT(31)
++#define EXYNOS8895_PLL_M		GENMASK(25, 16)
++#define EXYNOS8895_PLL_P		GENMASK(13, 8)
++#define EXYNOS8895_PLL_S		GENMASK(2, 0)
++#define EXYNOS8895_MUX_CPU_PLL		0x1000
++#define EXYNOS8895_MUX_SELECT		BIT(0)
++#define EXYNOS8895_DIV_RATIO		GENMASK(11, 0)
++
++static const struct acpm_clk_readback exynos8895_acpm_readback[] = {
++	{ .id = 2, .cmu = 0x16800000, .div_offset = 0x180c },
++	{ .id = 3, .cmu = 0x16900000, .div_offset = 0x1814 },
++};
++
+ static unsigned long bypass_acpm_exynos850_get_rate(struct clk_hw *hw,
+ 						    unsigned long parent_rate)
+ {
+@@ -85,17 +139,51 @@ static const struct acpm_clk_driver_data acpm_clk_exynos850 = {
+ 	.get_rate = bypass_acpm_exynos850_get_rate,
+ };
+ 
++static const struct acpm_clk_driver_data acpm_clk_exynos8895 = {
++	.clks = exynos8895_acpm_clks,
++	.nr_clks = ARRAY_SIZE(exynos8895_acpm_clks),
++	.mbox_chan_id = 0,
++	.readback = exynos8895_acpm_readback,
++	.nr_readback = ARRAY_SIZE(exynos8895_acpm_readback),
++};
++
+ static const struct acpm_clk_driver_data acpm_clk_gs101 = {
+ 	.clks = gs101_acpm_clks,
+ 	.nr_clks = ARRAY_SIZE(gs101_acpm_clks),
+ 	.mbox_chan_id = 0,
+ };
+ 
++static unsigned long acpm_clk_readback_rate(struct acpm_clk *clk)
++{
++	u32 pll, m, p, s, div;
++
++	if (!clk->cmu)
++		return clk->rate;
++
++	pll = readl(clk->cmu + EXYNOS8895_PLL_CON0);
++	m = FIELD_GET(EXYNOS8895_PLL_M, pll);
++	p = FIELD_GET(EXYNOS8895_PLL_P, pll);
++	s = FIELD_GET(EXYNOS8895_PLL_S, pll);
++
++	/* On the switch clock (mid-change) or PLL off: trust the last set. */
++	if (!(pll & EXYNOS8895_PLL_ENABLE) || !p ||
++	    (readl(clk->cmu + EXYNOS8895_MUX_CPU_PLL) & EXYNOS8895_MUX_SELECT))
++		return clk->rate;
++
++	div = FIELD_GET(EXYNOS8895_DIV_RATIO,
++			readl(clk->cmu + clk->div_offset)) + 1;
++
++	return div_u64((u64)EXYNOS8895_OSC_HZ * m, (p << s) * div);
++}
++
+ static unsigned long acpm_clk_recalc_rate(struct clk_hw *hw,
+ 					  unsigned long parent_rate)
+ {
+ 	struct acpm_clk *clk = to_acpm_clk(hw);
+ 
++	if (clk->drv_data->readback)
++		return acpm_clk_readback_rate(clk);
++
+ 	if (clk->drv_data->get_rate)
+ 		return clk->drv_data->get_rate(hw, parent_rate);
+ 
+@@ -107,9 +195,14 @@ static int acpm_clk_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			     unsigned long parent_rate)
+ {
+ 	struct acpm_clk *clk = to_acpm_clk(hw);
++	int ret;
++
++	ret = clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
++					      clk->id, rate);
++	if (!ret)
++		clk->rate = rate;
+ 
+-	return clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
+-					       clk->id, rate);
++	return ret;
+ }
+ 
+ static const struct clk_ops acpm_clk_ops = {
+@@ -128,8 +221,11 @@ static int acpm_clk_register(struct device *dev, struct acpm_clk *aclk,
+ 	init.ops = &acpm_clk_ops;
+ 	aclk->hw.init = &init;
+ 
+-	/* If get_rate is set, the SoC relies on parent topology */
+-	if (drv_data->get_rate) {
++	if (drv_data->readback) {
++		/* Rate follows the hardware, which the firmware changes */
++		init.flags = CLK_GET_RATE_NOCACHE;
++	} else if (drv_data->get_rate) {
++		/* If get_rate is set, the SoC relies on parent topology */
+ 		pdata.fw_name = name;
+ 		init.parent_data = &pdata;
+ 		init.num_parents = 1;
+@@ -149,7 +245,7 @@ static int acpm_clk_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct acpm_clk *aclks;
+ 	unsigned int mbox_chan_id;
+-	int i, err, count;
++	int i, j, err, count;
+ 
+ 	acpm_handle = devm_acpm_get_by_node(dev, dev->parent->of_node);
+ 	if (IS_ERR(acpm_handle))
+@@ -188,6 +284,18 @@ static int acpm_clk_probe(struct platform_device *pdev)
+ 		aclk->handle = acpm_handle;
+ 		aclk->mbox_chan_id = mbox_chan_id;
+ 
++		for (j = 0; j < drv_data->nr_readback; j++) {
++			const struct acpm_clk_readback *rb = &drv_data->readback[j];
++
++			if (rb->id != i)
++				continue;
++
++			aclk->cmu = devm_ioremap(dev, rb->cmu, SZ_8K);
++			if (!aclk->cmu)
++				return -ENOMEM;
++			aclk->div_offset = rb->div_offset;
++		}
++
+ 		hws[i] = &aclk->hw;
+ 
+ 		err = acpm_clk_register(dev, aclk, drv_data->clks[i].name, drv_data);
+@@ -202,6 +310,7 @@ static int acpm_clk_probe(struct platform_device *pdev)
+ 
+ static const struct platform_device_id acpm_clk_id[] = {
+ 	{ .name = "exynos850-acpm-clk", (kernel_ulong_t)&acpm_clk_exynos850 },
++	{ .name = "exynos8895-acpm-clk", (kernel_ulong_t)&acpm_clk_exynos8895 },
+ 	{ .name = "gs101-acpm-clk", (kernel_ulong_t)&acpm_clk_gs101 },
+ 	{ }
+ };
+diff --git a/include/dt-bindings/clock/samsung,exynos8895-acpm.h b/include/dt-bindings/clock/samsung,exynos8895-acpm.h
+new file mode 100644
+index 0000000..5877496
+--- /dev/null
++++ b/include/dt-bindings/clock/samsung,exynos8895-acpm.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * Device Tree binding constants for the Exynos8895 ACPM clock controller.
++ *
++ * The IDs are the ACPM DVFS domain numbers. CPUCL0 is the big Mongoose M2
++ * cluster (cpu4-7), CPUCL1 the Cortex-A53 cluster (cpu0-3).
++ */
++
++#ifndef _DT_BINDINGS_CLOCK_SAMSUNG_EXYNOS8895_ACPM_H
++#define _DT_BINDINGS_CLOCK_SAMSUNG_EXYNOS8895_ACPM_H
++
++#define EXYNOS8895_CLK_ACPM_DVFS_MIF			0
++#define EXYNOS8895_CLK_ACPM_DVFS_INT			1
++#define EXYNOS8895_CLK_ACPM_DVFS_CPUCL0			2
++#define EXYNOS8895_CLK_ACPM_DVFS_CPUCL1			3
++#define EXYNOS8895_CLK_ACPM_DVFS_G3D			4
++#define EXYNOS8895_CLK_ACPM_DVFS_INTCAM			5
++#define EXYNOS8895_CLK_ACPM_DVFS_CAM			6
++#define EXYNOS8895_CLK_ACPM_DVFS_DISP			7
++#define EXYNOS8895_CLK_ACPM_DVFS_G3DM			8
++#define EXYNOS8895_CLK_ACPM_DVFS_CP			9
++
++#endif /* _DT_BINDINGS_CLOCK_SAMSUNG_EXYNOS8895_ACPM_H */

@@ -3,12 +3,251 @@
 Study file (2026-12-07). Nothing here is implemented yet: it records what
 the current kernel does for the CPUs, what the vendor kernel does, what
 mainline (7.4-rc5, `linux/` @ d14d00a5fea1) already has that can be reused,
-and the work list to get there. It was written from the sources only (no
-phone at hand), so every "runtime check" below still has to be run on the
-device before code is written against it.
+and the work list to get there. It was first written from the sources only. The §8 runtime checks
+were then run on the phone (2026-12-07), and **§0 records the results. Where §0
+and the later sections disagree, §0 is right.**
 
 References used: `vendor-kernel/` (Samsung 4.4, lineage-20.0, fetched with
 `scripts/fetch-sources.sh --with-vendor`) and `linux/`.
+
+## 0. Runtime findings on the phone (2026-12-07)
+
+The phone was on kernel #29 (patches 0001-0026), with `clk_ignore_unused
+pd_ignore_unused`, over ssh. All of this was done with `busybox devmem`;
+no kernel change was needed. `dd`/`read()` on `/dev/mem` fail with EFAULT
+for MMIO, so SRAM was dumped word by word with `devmem` (45 KB in about 30 s).
+
+### 0.1 Boot clocks (§8 check 1)
+
+| PLL_CON0 | Raw | M/P/S | Rate | fvmap `init_lv` |
+|---|---|---|---|---|
+| 0x16800120 big (M2) | 0xA1EC0312 | 492/3/2 | **1066 MHz** | lv 14 = 1066000 ✅ |
+| 0x16900120 little (A53) | 0xA0F30311 | 243/3/1 | **1053 MHz** | lv 6 = 1053000 ✅ |
+
+Both PLLs are enabled and locked (bits 31 and 29). S-Boot leaves the CPUs at
+these mid levels, so without DVFS the big cluster runs at 46 % of 2314 MHz.
+
+### 0.2 ACPM framework (§8 check 2)
+
+`initdata` @ SRAM+0x2850 (`struct acpm_framework`): plugins 0x22F8,
+num_plugins 6, ipc_channels 0x2058, num_ipc_channels 9, **ipc_ap_max 7**
+(= mainline `num_chans` at +0x18 ✅), ipc_max 10, irq_max 0x17,
+log_buf 0x2CD8.., ipc_base 0x28D0, total_size 0x8450, fw_size 0x2850.
+
+Channels (72-byte `struct ipc_channel`, verified layout = mainline
+`acpm_chan_shmem`):
+
+| ch | type | qlen×mlen | ap_poll | Vendor user |
+|---|---|---|---|---|
+| 0 | 1 queue | 7×16 | 1 | `clock` node → cal-if → **all DVFS set_rate** |
+| 1 | 1 queue | 3×16 | 1 | devfreq (MIF/INT…) |
+| 2 | 1 queue | 3×16 | 1 | S2MPS17 PMIC over SPEEDY (= mainline `exynos-acpm-pmic`) |
+| 3 | 2 buffer | 1×16 | 0 | ? |
+| 4 | 1 queue | 3×16 | 1 | `acpm` core: plugin attach/detach |
+| 5 | 2 buffer | 1×16 | 0 | `acpm_dvfs`: MIF notification **from** the APM (callback only) |
+| 6 | 2 buffer | 1×16 | 0 | ? |
+
+The 5 the old §2/§3 named was wrong. Requests go on **channel 0**, a polled
+queue, so mainline's "polling only" transport is enough. The type-2 channels
+with qlen 1 cannot carry AP→APM requests anyway: `(front+1) % 1 == rear`
+always reads as full. All queues were at 0/0 after boot, so S-Boot never used
+the IPC.
+
+Mailbox 0x16440000 (the `exynos850-mbox` layout is right): doorbell
+`INTGR0 = (1 << ch) << 16`, and the APM answer sets `INTSR1` bit ch. The
+mailbox clock was on (with `clk_ignore_unused`).
+
+### 0.3 The DVFS plugin is NOT resident: Linux must load it
+
+The plugin table (`struct plugin`, 44 bytes: id, base_addr, acpm_ops,
+plugin_ops, extern_func_mask, timer{period,multiplier}, is_attached(u8,
+padded), size, stay_attached(u8, padded), fw_name):
+
+| id | base | attached | stay | size | fw_name |
+|---|---|---|---|---|---|
+| 0, 1, 4, 5 | resident | 1 | 1 | — | — |
+| 2 | 0x3801 | **1** | **0** | 0x5C00 | — (boot-time plugin in the shared slot) |
+| 3 | 0x3801 | **0** | **1** | 0x5C00 | SRAM+0x1ED9 = `"exynos8895_acpm_dvfs.fw"` |
+
+The vendor `plugins_init()` does this (`acpm.c`, `fs_initcall_sync`), in
+table order:
+
+1. Plugin 2 (attached, stay 0) → **detach** on ch 4.
+2. Plugin 3 (not attached, stay 1) → `request_firmware(fw_name)`, copy it
+   to SRAM + (base_addr & ~1) = **0x3800**, then **attach** on ch 4.
+
+The firmware is **not** on the stock SYSTEM/vendor partition. It ships in
+the kernel source: `vendor-kernel/firmware/exynos8895_acpm_dvfs.fw.ihex`
+(`objcopy -I ihex -O binary` → 23552 bytes = exactly 0x5C00, md5
+6b9c7bb8f0eff924d71a151d1562ea31). Lineage builds it into the kernel.
+
+Plugin attach/detach message on ch 4, with a response:
+`cmd[0] = (1<<25 attach | 1<<24 detach) | id << 26 | seq << 16`, cmd[1..3] = 0.
+The reply echoes the bits: detach 2 → `0x09010000`, attach 3 → `0x0E020000`.
+
+### 0.4 DVFS by hand: it works ✅
+
+After detach 2, copying the plugin to 0x16503800 and attach 3, these were
+sent on ch 0 (`cmd = {id | seq<<16, kHz, 0 FREQ_REQ, 0}`):
+
+| Request | Reply cmd[1] | PLL after |
+|---|---|---|
+| little (id 3) 1248000 | 0x130B00 = 1248000 | 0xA0900310 → 1248 MHz ✅ |
+| big (id 2) 1469000 | 0x166A48 = 1469000 | 0xA1530311 → 1469 MHz ✅ |
+| back to 1053000 / 1066000 | echoed | boot values ✅ |
+
+- The APM answers within the 100 ms the script waited; no hang, the system
+  stayed fine.
+- **FREQ_GET (cmd[2] = 1) returns 0**, before and after the attach. The
+  vendor never uses it: `cal_dfs_get_rate()` reads the CMU (`vclk_recalc_rate`).
+  So mainline `clk-acpm` needs an 8895 `get_rate` that does not use FREQ_GET.
+  Either decode PLL_CON0 of 0x16800000/0x16900000 (needs those regs; simple,
+  and it is the truth), or cache the last set rate and seed it from the
+  PLL at probe.
+- Before the attach, FREQ_GET also replied (rate 0): the framework itself
+  answers on ch 0 even with no DVFS plugin.
+
+### 0.5 fvmap: the per-chip voltages are already in SRAM
+
+S-Boot (or boot plugin 2) has already written the fvmap at **SRAM + 0x9400**
+(= 0x3800 + 0x5C00, where the vendor's `fvmap_init()` looks).
+`struct fvmap_header` is 24 bytes per domain, and `o_ratevolt` points to
+{kHz, µV} pairs. Values of **this** phone:
+
+| Domain (id) | levels kHz:µV (init level in bold) |
+|---|---|
+| big cpucl0 (2) | 2808000:1225000 2704000:1181250 2652000:1150000 2574000:1106250 2496000:1056250 2314000:981250 2158000:925000 2002000:881250 1937000:862500 1807000:825000 1703000:793750 1469000:743750 1261000:712500 1170000:693750 **1066000:675000** 962000:662500 858000:650000 741000:631250 |
+| little cpucl1 (3) | 2002000:1137500 1898000:1137500 1794000:1137500 1690000:1062500 1456000:937500 1248000:831250 **1053000:775000** 949000:743750 832000:712500 715000:675000 598000:643750 455000:618750 |
+| mif (0) | 2093000:0 2002000:0 **1794000:750000** 1540000:700000 1352000:668750 1014000:625000 845000:593750 676000:581250 546000:575000 421000:575000 286000:575000 208000:575000 |
+| int (1) | 667000:762500 533000:743750 **400000:631250** 333000:612500 267000:587500 178000:575000 107000:575000 |
+| g3d (4) | 839000:625000 764000:625000 683000:625000 572000:737500 546000:712500 455000:706250 385000:706250 338000:706250 **260000:706250** |
+| intcam (5) | 690000:806250 680000:681250 670000:631250 **640000:575000** |
+| cam (6) | 690000:781250 680000:781250 670000:743750 660000:681250 650000:681250 640000:575000 **630000:575000** |
+| disp (7) | 630000:737500 **533000:700000** 356000:625000 214000:581250 134000:575000 |
+| g3dm (8) | same rates as g3d, 718750-731250 µV, init 260000 |
+| cp (9) | 1500000:837500 **1066000:725000** 800000:725000 |
+
+The OPP voltages for the energy model come from here, so the ECT dump
+(§8 check 3) is **no longer needed** for the CPUs. Notes: the little
+1794-2002 MHz levels all sit at 1137.5 mV (not usable, and the vendor caps
+at 1690 MHz); g3d 683-839 MHz at 625 mV looks unfilled (GPU work, later);
+MIF 2093/2002 show 0 µV (not used).
+
+### 0.6 PSCI, timer, TMU (§8 checks 4-6)
+
+- **PSCI v0.1** ("Using PSCI v0.1 Function IDs from DT"): cpu_suspend
+  0xC4000001, cpu_off 0x84000002, cpu_on 0xC4000003 (the same as the vendor DT).
+  So there is no OSI, no SYSTEM_SUSPEND and no AFFINITY_INFO. The idle
+  `arm,psci-suspend-param` uses the original power_state format (0x00010000
+  = core power down).
+- **Hotplug: cpu_off works, cpu_on afterwards fails** (cpu7 and cpu3 tried:
+  `failed to come online`). The vendor uses plain PSCI too, so the cause is
+  not known yet (it might be EL3 state or the PMU CPU sequencer). **Risk for
+  idle C2**: core power down through cpu_suspend might also not come back.
+  Test idle carefully: first one state on one CPU type, with a reboot ready.
+- Broadcast clockevent: **`mct-comp` is the broadcast device** ✅ (needed for C2).
+- TMU 0x10080000: TRIMINFO 0x0082970B; CONTROL 0x00000403 (core enabled,
+  set up by S-Boot; also 0x10084020 = 0x403); CONTROL1 0x00050000
+  (probe count field = 5); STATUS 0x0003F0B0; AVG_CON 0x00010000;
+  CURRENT_TEMP 0x40=0x00022310 0x44=0x0446210F 0x48=0x00000110;
+  0x10084040 = 0x0002391B. Raw codes are about 0x10F-0x123 (≈ 271-291), so
+  trimming is needed to turn them into °C (TMU work, §5).
+
+### 0.7 What this changes in the plan (§3, §9)
+
+1. **ACPM patch (b)** needs more than an initdata offset: an 8895 hook that
+   detaches stay-0 plugins and loads and attaches the stay-1 plugin from
+   `request_firmware(<fw_name read from SRAM>)` over ch 4, before the clock
+   device is registered. The firmware must be **built in**
+   (`CONFIG_EXTRA_FIRMWARE="exynos8895_acpm_dvfs.fw"`, made from the
+   vendor ihex by the build script), because ACPM probes before the rootfs.
+2. **clk-acpm (c)**: an 8895 table with `mbox_chan_id = 0`; FREQ_GET does not
+   work → read back from the PLL registers or cache the last set rate.
+3. **Mailbox (a)**: no CMU_APM driver → the pclk must be optional for the 8895.
+4. **DT (e)**: OPP voltages from §0.5.
+5. Mainline `set_rate` puts `ktime_ms` in cmd[3] (the vendor sends 0). It was
+   not tested with a timestamp, so test it once in the kernel.
+
+### 0.8 Status: CPU DVFS works on hardware (2026-12-07)
+
+Patches 0027-0030 and the config are written and build cleanly. The image
+is `out/new-boot-cpufreq.img` (flashed and tested), also copied to the SD card as
+`/mnt/sdlogs/new-boot-cpufreq.img` (md5 120593d6d55ba4d2679f7694a9900fb9),
+ready to flash from TWRP.
+
+| Patch | What |
+|---|---|
+| 0027 mailbox | `samsung,exynos8895-mbox`: Exynos850 register layout, `pclk` optional (no CMU_APM driver) |
+| 0028 ACPM | `samsung,exynos8895-acpm-ipc` (initdata 0x2850, clk device `exynos8895-acpm-clk`). Plugin loader: request every "not attached, stay" plugin's file first (name read from SRAM), then detach the "attached, not stay" plugins on ch 4, copy into the slot, attach. A missing file leaves boot plugin 2 attached. A static flag stops a re-probe from reloading. Logs `plugin N detached/attached (reply 0x…)` |
+| 0029 clk-acpm | 10 domains on ch 0 + `dt-bindings/clock/samsung,exynos8895-acpm.h`. `recalc_rate` for CPUCL0/1 reads the CMU (PLL_CON0 M/P/S × 26 MHz, MUX_CLK_CPUCLx_PLL at 0x1000 must be 0 = PLL, DIV_CLK_CPUCLx_CPU at 0x180c/0x1814); other domains and the switch-mux case return the last rate set. `CLK_GET_RATE_NOCACHE` |
+| 0030 DT | mailbox@16440000 (SPI 39), sram@16500000 (0xb400), `firmware/power-management`, `clocks` + `operating-points-v2` on all CPUs, OPP tables with the §0.5 voltages, `clock-latency-ns` 500000 (as gs101; not measured) |
+
+Config: `MAILBOX EXYNOS_MBOX EXYNOS_ACPM_PROTOCOL EXYNOS_ACPM_CLK
+CPU_FREQ CPU_FREQ_STAT CPUFREQ_DT` + governors (schedutil default),
+`PM_OPP ENERGY_MODEL`, `EXTRA_FIRMWARE="exynos8895_acpm_dvfs.fw"` from
+`out/firmware/`. `build-all.sh` makes that file from the vendor ihex
+(md5-checked) and needs `fetch-sources.sh --with-vendor`. **After a config
+script change, move `linux/out/.config` aside** (build-all only runs the
+config script when it is missing).
+
+**Safety cap until thermal exists:** big 1807-2314 MHz and little 1690 MHz
+are `turbo-mode` OPPs, so they are not used unless
+`echo 1 > /sys/devices/system/cpu/cpufreq/boost`. Without boost the
+maximum is big 1703 MHz and little 1456 MHz.
+
+Not done yet: cmd[3] still carries mainline's ms timestamp (the vendor
+sends 0; to check in the first test); no `capacity-dmips-mhz` or
+`dynamic-power-coefficient` (EAS stays off); no idle states; no TMU.
+
+#### Test plan for new-boot-cpufreq.img
+
+1. `dmesg | grep -i "acpm\|plugin\|cpufreq\|mbox"`: expect `plugin 3: loading
+   exynos8895_acpm_dvfs.fw (23552 bytes at 0x3800)`, `plugin 2 detached
+   (reply 0x09…)`, `plugin 3 attached (reply 0x0E…)`, no timeouts.
+2. `cat /sys/kernel/debug/clk/cpucl{0,1}/clk_rate` and
+   `/sys/devices/system/cpu/cpufreq/policy{0,4}/{scaling_cur_freq,scaling_available_frequencies,scaling_governor}`.
+   Expect policy0 = little 455000…1456000, policy4 = big 741000…1703000, schedutil.
+3. Userspace governor on policy4, set 741000, 1469000, 1703000 and check
+   each with `busybox devmem 0x16800120 32` (and 0x16900120 for policy0).
+   If this works, the timestamp in cmd[3] is harmless.
+4. Under load (`taskset -c 4 sh -c 'while :; do :; done'`), schedutil
+   should go to 1703000 on policy4, then back down when idle.
+   `cat .../stats/time_in_state`.
+5. Boost: `echo 1 > /sys/devices/system/cpu/cpufreq/boost`, check that
+   2314000 appears and works (short test only; no thermal yet), then set it back to 0.
+6. If ACPM fails: the CPUs stay at the S-Boot clocks (1066/1053 MHz) and
+   the system should still boot. Send the dmesg.
+
+#### Test results (2026-12-07, kernel #30): all passed ✅
+
+1. Boot log: `plugin 3: loading exynos8895_acpm_dvfs.fw (23552 bytes at
+   0x3800)`, `plugin 2 detached (reply 0x09010000)`, `plugin 3 attached
+   (reply 0x0e020000)`, the same replies as the manual test. No timeouts. All 8 CPUs online.
+2. Two policies, schedutil, `cpuinfo_transition_latency` 500000. Boost
+   levels are listed in `scaling_boost_frequencies`; boost is 0 at boot.
+3. Userspace governor: little 455/832/1248/1456 MHz and big
+   741/1066/1469/1703 MHz all match exactly in `scaling_cur_freq`,
+   `cpuinfo_cur_freq`, debugfs `clk_rate` and the decoded PLL_CON0. So the
+   ms timestamp in cmd[3] is harmless.
+4. schedutil: idle little 455-949 / big 741-1170 MHz; one busy loop per
+   cluster → little 1456, big 1703 within 1 s, back down after. A shell
+   loop on a big core: 4.52 s at 741 MHz, 1.97 s at 1703 MHz (×2.29, clock
+   ratio ×2.30), 1.41 s at 2314 MHz. The CPU really runs at those clocks.
+5. Boost on: little 1690 and big 2314 MHz match the PLL. **Turning boost
+   off leaves `scaling_max_freq`/`cpuinfo_max_freq` showing the boost
+   values**, but the governor still stops at 1703 MHz (cpufreq skips the
+   boost entries). It's only the sysfs value; write the old max back
+   (`1456000` policy0, `1703000` policy1) or reboot.
+
+**CPU numbering (correction):** Linux's logical numbers are not the DT
+labels. The boot CPU (A53, MPIDR 0x100) is cpu0. The rest follow DT order,
+which lists the M2 cores first. So **policy0 = little = cpu0,5,6,7**
+(`CPU part 0xd03`) and **policy1 = big = cpu1-4** (`CPU part 0x001`). The
+DT labels `cpu0`…`cpu7` and "cpu4-7" in this document mean DT nodes, not
+logical CPUs. Use cpu1 (not cpu4) for big-core `taskset` tests.
+
+Next: capacity-dmips-mhz + dynamic-power-coefficient (EAS), the TMU
+driver + thermal zones (then the cap can go), idle states, MIF devfreq.
 
 ## 1. Where we are today
 
@@ -20,7 +259,7 @@ References used: `vendor-kernel/` (Samsung 4.4, lineage-20.0, fetched with
 | Timer | ✅ | arch timer 26 MHz + MCT (`samsung,exynos8895-mct`) |
 | CPU frequency scaling | ❌ | `config-dreamlte.sh` does `-d CPU_FREQ`. CPUs stay at whatever S-Boot left (unknown, see §8) |
 | CPU idle (beyond WFI) | ❌ | `-d CPU_IDLE`, no `idle-states` in DT. Only WFI |
-| CPU hotplug | ✅ (generic) | PSCI `cpu_off`/`cpu_on`, `echo 0 > /sys/devices/system/cpu/cpuN/online` should work (untested) |
+| CPU hotplug | ⚠️ off only | `online=0` works, but `online=1` fails (`CPUn: failed to come online`, `failed in unknown state : 0x0`) for both clusters. The core stays offline until a reboot. See §0.6 |
 | Thermal (TMU) | ❌ | `-d THERMAL`. **No temperature reading and no throttling at all** |
 | Scheduler | generic CFS/EEVDF, no EAS | no `capacity-dmips-mhz`, no energy model, so the scheduler treats M2 and A53 as equal |
 | Suspend (s2idle / mem) | ❌ | `-d SUSPEND -d HIBERNATION` |
@@ -99,7 +338,7 @@ ACPM hardware (vendor DT):
 | AP2APM mailbox | 0x16440000, SPI 39 | INTGR0 0x08 (AP→APM: `(1 << ch) << 16`), INTCR1 0x20, INTMR1 0x24, INTSR1 0x28 |
 | APM SRAM | 0x16500000, 0xB400 bytes | `initdata-base = 0x2850` (struct `acpm_framework`) |
 | PMU (APM reset/config) | 0x16488000 | `EXYNOS_PMU_CORTEX_APM_CONFIGURATION` |
-| IPC channels used by Linux | 0 clock, 1 DVFS manager/devfreq, 4 acpm core, 5 acpm_dvfs | |
+| IPC channels used by Linux | 0 clock/**CPU+all DVFS requests** (cal-if uses the `clock` node's channel), 1 devfreq, 2 S2MPS17 over SPEEDY, 4 acpm core (plugin attach/detach), 5 MIF notification APM→AP | see §0.2 |
 
 The ACPM framework image is loaded into SRAM **by the bootloader**; Linux
 only reads `initdata`. The vendor driver can additionally load "dynamic
@@ -120,7 +359,7 @@ no `dynamic-plugins` node, so most likely everything is resident, but this
 | Mailbox register layout | gs101: INTGR1 0x40; **exynos850-mbox**: INTGR0 0x08 bits [31:16], INTMR1 0x24 | INTGR0 0x08, `(1<<ch)<<16` | `samsung,exynos850-mbox` layout matches. Add `samsung,exynos8895-mbox` falling back to it |
 | initdata offset | 0xa000 | 0x2850 | new `acpm_match_data` |
 | top-level shmem struct | `reserved[2], chans, reserved1[3], num_chans` (chans @0x08, num_chans @0x18) | `plugins @0x00, num_plugins @0x04, ipc_channels @0x08, num_ipc_channels @0x0C, pid_framework @0x10, pid_max @0x14, ipc_ap_max @0x18, ...` | **same**: mainline's `num_chans` is the vendor `ipc_ap_max` (number of AP channels) at the same offset. Verify on the phone that `ipc_ap_max` ≥ 6 (§8 check 2) |
-| per-channel struct | `id, reserved[3], rx_rear, rx_front, rx_base, reserved1[3], tx_rear, tx_front, tx_base, qlen, mlen, reserved2[2], poll_completion` | `id, field, owner, type, {rx_rear, rx_front, rx_base, rx_indr_buf, rx_indr_buf_base, rx_indr_buf_size, tx_rear, tx_front, tx_base, q_len, q_elem_size, credit, mbox_addr}, ap_poll` | **same layout** (68 bytes; rx_rear @0x10, tx_rear @0x28, qlen/mlen @0x34/0x38, poll flag @0x44); gs101's "reserved" words are the 8895's field/owner/type, indirection buffer and credit/mbox_addr. The AP uses the APM's `rx_*` as its TX queue and `tx_*` as its RX queue, exactly like mainline (`acpm_chans_shmem_init`) |
+| per-channel struct | `id, reserved[3], rx_rear, rx_front, rx_base, reserved1[3], tx_rear, tx_front, tx_base, qlen, mlen, reserved2[2], poll_completion` | `id, field, owner, type, {rx_rear, rx_front, rx_base, rx_indr_buf, rx_indr_buf_base, rx_indr_buf_size, tx_rear, tx_front, tx_base, q_len, q_elem_size, credit, mbox_addr}, ap_poll` | **same layout** (72 bytes = 18 words, verified on the phone; rx_rear @0x10, tx_rear @0x28, qlen/mlen @0x34/0x38, poll flag @0x44); gs101's "reserved" words are the 8895's field/owner/type, indirection buffer and credit/mbox_addr. The AP uses the APM's `rx_*` as its TX queue and `tx_*` as its RX queue, exactly like mainline (`acpm_chans_shmem_init`) |
 | seq number | bits [21:16] | bits [21:16] (`ACPM_IPC_PROTOCOL_SEQ_NUM` 16) | same |
 | DVFS message | cmd[0]=id, cmd[1]=kHz, cmd[2]=0/1, cmd[3]=ms timestamp | cmd[0]=idx, cmd[1]=kHz, cmd[2]=0/1, cmd[3]=0 | same (timestamp probably ignored; verify) |
 | clocks list | gs101 / exynos850 tables | mif, int, cpucl0, cpucl1, g3d, intcam, cam, disp, g3dm, cp | new `exynos8895-acpm-clk` table |

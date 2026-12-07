@@ -14,8 +14,8 @@ top of clean upstream checkouts.
 | Area | Status | Notes |
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
-| CPUs / RAM | ✅ works | 8 cores (4× A53 cpu0-3, 4× Mongoose M2 cpu4-7), 4 GB |
-| CPU frequency scaling | ❌ none | Clocks stay where S-Boot left them. DVFS goes through the APM/ACPM firmware; mainline's gs101/850 ACPM stack looks reusable. See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) |
+| CPUs / RAM | ✅ works | 8 cores (4× A53 = logical cpu0,5,6,7; 4× Mongoose M2 = cpu1-4), 4 GB |
+| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). Little 455–1456 MHz, big 741–1703 MHz; little 1690 and big up to 2314 MHz only with `cpufreq/boost` = 1 until thermal exists. See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.8 |
 | CPU idle | ❌ WFI only | PSCI core power-down state (param 0x10000) ready to add to the DT |
 | Thermal (TMU) | ❌ none | **No temperature reading or throttling.** 8895 multi-probe TMU needs a new `exynos_tmu` variant |
 | Scheduler (EAS) | ❌ | No capacities/energy model: M2 and A53 treated as equal |
@@ -51,7 +51,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
-| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | Study (not implemented): CPU DVFS through the APM/ACPM firmware, OPPs, PSCI idle states, TMU thermal, EAS, suspend; runtime checks and patch plan |
+| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done) and the plan for PSCI idle states, TMU thermal, EAS, suspend; runtime findings and test results |
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Study (not implemented): Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
 
 ## Next goals
@@ -108,7 +108,8 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    transform in a Wayland session. No button toggle: rotation should follow
    the sensor only.
 6. **CPU power management: frequency, idle, thermal, scheduling.** Studied
-   2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). All DVFS
+   2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). **CPU frequency
+   scaling is done** (patches 0027–0030, §0.8); the rest below is open. All DVFS
    domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
    running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
    "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
@@ -169,7 +170,8 @@ linux/          torvalds/linux @ d14d00a5fea1 (7.4-rc5+): clean upstream, never 
 uniLoader/      ivoszbg/uniLoader @ 667b7696e7fb: clean upstream
 busybox/        mirror/busybox @ 1a64f6a20aaf (1.36.1, static arm64 build)
 vendor-kernel/  8890q/android_kernel_samsung_universal8895 @ 75a068570871 (lineage-20.0),
-                Samsung 4.4 kernel, used only as a register/sequence reference
+                Samsung 4.4 kernel: register/sequence reference, and the
+                source of the ACPM DVFS plugin that build-all.sh builds in
                 (the four above are fetched by scripts/fetch-sources.sh)
 repack/         stock boot.img (from the official firmware or a TWRP backup),
                 stockfw/ (downloaded firmware), ufs-backup-*/; never commit
@@ -206,6 +208,10 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0021-power-supply-max77865-add-otg-vbus-regulator.patch` | Charger boost as the `usb-otg-vbus` regulator (5 V for OTG devices) |
 | `0022-usb-typec-add-s2mm005.patch` | S2MM005 Type-C/PD driver: USB role switch, VBUS, typec port; power negotiation start |
 | `0023-arm64-dts-exynos8895-dreamlte-usb-c-dual-role.patch` | USI12 I2C1 + `hsi2c_30` + `typec@33` with a `usb-c-connector`, dwc3 dual role, OTG regulator |
+| `0027-mailbox-exynos-add-exynos8895.patch` | AP→APM mailbox (`samsung,exynos8895-mbox`): Exynos850 layout, optional pclk |
+| `0028-firmware-samsung-acpm-add-exynos8895.patch` | ACPM IPC for the 8895 (initdata 0x2850) + loader for the DVFS plugin (`exynos8895_acpm_dvfs.fw`, built in) |
+| `0029-clk-samsung-acpm-add-exynos8895.patch` | ACPM DVFS clocks; CPU rates read back from the cluster PLLs (firmware FREQ_GET returns 0) |
+| `0030-arm64-dts-exynos8895-add-acpm-and-cpu-opp-tables.patch` | Mailbox, APM SRAM, ACPM node, CPU clocks + OPP tables (top levels turbo-mode) |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -353,7 +359,7 @@ above:
 
 ```sh
 git clone <this repo> s8 && cd s8
-sh scripts/fetch-sources.sh                 # linux, uniLoader, busybox at pinned commits
+sh scripts/fetch-sources.sh --with-vendor   # linux, uniLoader, busybox, vendor kernel (ACPM DVFS plugin)
 mkdir -p out && sh scripts/build-all.sh 2>&1 | tee out/build.log
 sh scripts/fetch-stock-fw.sh                   # official firmware → repack/boot.img, Wi-Fi blobs
 sh scripts/repack.sh repack/boot.img           # → out/new-boot.img
@@ -368,7 +374,7 @@ Details: firmware (step 5), install routes (step 6), SD card (step 8).
 ## Getting the sources
 
 ```sh
-sh scripts/fetch-sources.sh                 # add --with-vendor for the Samsung reference kernel
+sh scripts/fetch-sources.sh --with-vendor   # the vendor kernel is needed: build-all.sh takes the ACPM DVFS plugin from it
 ```
 
 The commits are pinned in the script; it fetches each one with `--depth 1`.

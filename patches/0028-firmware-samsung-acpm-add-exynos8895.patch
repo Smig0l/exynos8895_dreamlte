@@ -1,0 +1,335 @@
+firmware: samsung: acpm: add exynos8895 and its DVFS plugin loader
+
+The Exynos8895 ACPM framework sits at SRAM offset 0x2850 with the gs101
+channel layout. DVFS requests go on channel 0 (polled), like gs101.
+
+The bootloader starts the framework with a boot-time plugin in the SRAM
+slot that the DVFS plugin needs. The plugin table marks the boot plugin
+"attached, not to stay" and the DVFS plugin "not attached, to stay", with
+the file name (exynos8895_acpm_dvfs.fw) in SRAM. As the vendor kernel
+does, request that file, detach the boot plugin over the ACPM core
+channel (4), copy the file into the slot and attach it. Without this,
+frequency requests are answered but change nothing. The file must be
+built in (CONFIG_EXTRA_FIRMWARE), because ACPM probes before the rootfs.
+
+Name the first two words of the framework header (plugin table offset
+and count), which gs101 left reserved.
+
+Assisted-by: Claude (Anthropic)
+---
+ .../bindings/firmware/google,gs101-acpm-ipc.yaml   |   4 +-
+ drivers/firmware/samsung/exynos-acpm.c             | 206 ++++++++++++++++++++-
+ 2 files changed, 207 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/firmware/google,gs101-acpm-ipc.yaml b/Documentation/devicetree/bindings/firmware/google,gs101-acpm-ipc.yaml
+index e68f9c3..e4f09d1 100644
+--- a/Documentation/devicetree/bindings/firmware/google,gs101-acpm-ipc.yaml
++++ b/Documentation/devicetree/bindings/firmware/google,gs101-acpm-ipc.yaml
+@@ -22,7 +22,9 @@ description: |
+ 
+ properties:
+   compatible:
+-    const: google,gs101-acpm-ipc
++    enum:
++      - google,gs101-acpm-ipc
++      - samsung,exynos8895-acpm-ipc
+ 
+   "#clock-cells":
+     const: 1
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index a575caf..e2682c4 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/find.h>
++#include <linux/firmware.h>
+ #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -40,16 +41,26 @@
+ #define ACPM_TX_TIMEOUT_US		500000
+ 
+ #define ACPM_GS101_INITDATA_BASE	0xa000
++#define ACPM_EXYNOS8895_INITDATA_BASE	0x2850
++
++/* Plugin attach/detach request, sent on the ACPM core channel. */
++#define ACPM_PLUGIN_DETACH		BIT(24)
++#define ACPM_PLUGIN_ATTACH		BIT(25)
++#define ACPM_PLUGIN_ID			GENMASK(31, 26)
++#define ACPM_PLUGIN_FW_NAME_MAX		48
++#define ACPM_PLUGINS_MAX		16
+ 
+ /**
+  * struct acpm_shmem - shared memory configuration information.
+- * @reserved:	unused fields.
++ * @plugins:	offset to array of struct acpm_plugin_shmem.
++ * @num_plugins: number of plugins.
+  * @chans:	offset to array of struct acpm_chan_shmem.
+  * @reserved1:	unused fields.
+  * @num_chans:	number of channels.
+  */
+ struct acpm_shmem {
+-	u32 reserved[2];
++	u32 plugins;
++	u32 num_plugins;
+ 	u32 chans;
+ 	u32 reserved1[3];
+ 	u32 num_chans;
+@@ -88,6 +99,28 @@ struct acpm_chan_shmem {
+ 	u32 poll_completion;
+ };
+ 
++/**
++ * struct acpm_plugin_shmem - descriptor of a firmware plugin.
++ *
++ * @id:			plugin ID.
++ * @base_addr:		SRAM offset of the plugin code; bit 0 is a flag.
++ * @reserved:		unused fields (ops, function mask, timer).
++ * @is_attached:	bits [7:0]: the plugin runs now.
++ * @size:		size of the plugin slot in bytes.
++ * @stay_attached:	bits [7:0]: the plugin must run after boot. A plugin
++ *			that is not attached yet is loaded by the AP.
++ * @fw_name:		SRAM offset of the plugin's firmware file name.
++ */
++struct acpm_plugin_shmem {
++	u32 id;
++	u32 base_addr;
++	u32 reserved[5];
++	u32 is_attached;
++	u32 size;
++	u32 stay_attached;
++	u32 fw_name;
++};
++
+ /**
+  * struct acpm_queue - exynos acpm queue.
+  *
+@@ -169,10 +202,12 @@ struct acpm_chan {
+  * @dev:	pointer to the exynos-acpm device.
+  * @handle:	instance of acpm_handle to send to clients.
+  * @num_chans:	number of channels available for this controller.
++ * @sram_size:	size of the SRAM mapping.
+  */
+ struct acpm_info {
+ 	struct acpm_shmem __iomem *shmem;
+ 	void __iomem *sram_base;
++	resource_size_t sram_size;
+ 	struct acpm_chan *chans;
+ 	struct device *dev;
+ 	struct acpm_handle handle;
+@@ -183,10 +218,15 @@ struct acpm_info {
+  * struct acpm_match_data - of_device_id data.
+  * @initdata_base:	offset in SRAM where the channels configuration resides.
+  * @acpm_clk_dev_name:	base name for the ACPM clocks device that we're registering.
++ * @load_plugins:	the AP has to load the plugins the firmware lists as
++ *			not attached yet (e.g. the DVFS plugin on Exynos8895).
++ * @plugin_chan_id:	channel of the ACPM core, for plugin attach/detach.
+  */
+ struct acpm_match_data {
+ 	loff_t initdata_base;
+ 	const char *acpm_clk_dev_name;
++	bool load_plugins;
++	unsigned int plugin_chan_id;
+ };
+ 
+ #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
+@@ -666,6 +706,148 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 	return 0;
+ }
+ 
++/**
++ * acpm_plugin_cmd() - attach or detach a firmware plugin.
++ * @acpm:	pointer to driver data.
++ * @chan_id:	channel of the ACPM core.
++ * @id:		plugin ID.
++ * @attach:	true to attach, false to detach.
++ *
++ * Return: 0 on success, -errno otherwise.
++ */
++static int acpm_plugin_cmd(struct acpm_info *acpm, unsigned int chan_id,
++			   u32 id, bool attach)
++{
++	struct acpm_xfer xfer;
++	u32 cmd[4] = {};
++	int ret;
++
++	cmd[0] = (attach ? ACPM_PLUGIN_ATTACH : ACPM_PLUGIN_DETACH) |
++		 FIELD_PREP(ACPM_PLUGIN_ID, id);
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), chan_id, true);
++
++	ret = acpm_do_xfer(&acpm->handle, &xfer);
++	if (ret)
++		dev_err(acpm->dev, "plugin %u %s failed: %d\n", id,
++			attach ? "attach" : "detach", ret);
++	else
++		dev_info(acpm->dev, "plugin %u %s (reply 0x%08x)\n", id,
++			 attach ? "attached" : "detached", cmd[0]);
++
++	return ret;
++}
++
++/**
++ * acpm_load_plugins() - load the plugins the firmware expects from the AP.
++ * @acpm:	pointer to driver data.
++ * @chan_id:	channel of the ACPM core.
++ *
++ * On Exynos8895 the bootloader starts the framework with a boot-time plugin
++ * (attached, not to stay attached) in the SRAM slot that the DVFS plugin
++ * (not attached, to stay attached) uses later. Like the vendor kernel,
++ * detach the boot-time plugins, copy each missing plugin into its slot and
++ * attach it. The firmware file is requested first, so a missing file
++ * leaves the firmware as the bootloader set it up.
++ *
++ * Return: 0 on success or when there is nothing to load, -errno otherwise.
++ */
++static int acpm_load_plugins(struct acpm_info *acpm, unsigned int chan_id)
++{
++	const struct firmware *fw[ACPM_PLUGINS_MAX] = {};
++	struct acpm_plugin_shmem __iomem *plugins;
++	static bool loaded;
++	struct device *dev = acpm->dev;
++	u32 i, n, off, base, size, nload = 0;
++	int ret = 0;
++
++	/* The firmware keeps the plugins across a driver re-probe. */
++	if (loaded)
++		return 0;
++
++	n = readl(&acpm->shmem->num_plugins);
++	off = readl(&acpm->shmem->plugins);
++	if (n > ARRAY_SIZE(fw) ||
++	    off + (u64)n * sizeof(*plugins) > acpm->sram_size) {
++		dev_err(dev, "bad plugin table (0x%x, %u)\n", off, n);
++		return -EINVAL;
++	}
++	plugins = acpm->sram_base + off;
++
++	for (i = 0; i < n; i++) {
++		char name[ACPM_PLUGIN_FW_NAME_MAX];
++
++		if ((readl(&plugins[i].is_attached) & 0xff) ||
++		    !(readl(&plugins[i].stay_attached) & 0xff))
++			continue;
++
++		off = readl(&plugins[i].fw_name);
++		base = readl(&plugins[i].base_addr) & ~1U;
++		size = readl(&plugins[i].size);
++		if (!off || !base || off + sizeof(name) > acpm->sram_size ||
++		    base + (u64)size > acpm->sram_size) {
++			dev_err(dev, "plugin %u: bad descriptor\n", i);
++			ret = -EINVAL;
++			goto out;
++		}
++
++		memcpy_fromio(name, acpm->sram_base + off, sizeof(name));
++		name[sizeof(name) - 1] = '\0';
++
++		ret = request_firmware(&fw[i], name, dev);
++		if (ret) {
++			dev_err(dev, "plugin %u: no firmware %s: %d\n", i,
++				name, ret);
++			goto out;
++		}
++		if (fw[i]->size > size) {
++			dev_err(dev, "plugin %u: %s is %zu bytes, slot %u\n",
++				i, name, fw[i]->size, size);
++			ret = -EINVAL;
++			goto out;
++		}
++		dev_info(dev, "plugin %u: loading %s (%zu bytes at 0x%x)\n",
++			 i, name, fw[i]->size, base);
++		nload++;
++	}
++
++	if (!nload)
++		goto out;
++
++	/* The boot-time plugins hold the slots: detach them first. */
++	for (i = 0; i < n; i++) {
++		if (!(readl(&plugins[i].is_attached) & 0xff) ||
++		    (readl(&plugins[i].stay_attached) & 0xff))
++			continue;
++
++		ret = acpm_plugin_cmd(acpm, chan_id,
++				      readl(&plugins[i].id), false);
++		if (ret)
++			goto out;
++	}
++
++	for (i = 0; i < n; i++) {
++		if (!fw[i])
++			continue;
++
++		base = readl(&plugins[i].base_addr) & ~1U;
++		memcpy_toio(acpm->sram_base + base, fw[i]->data, fw[i]->size);
++		/* Make the copy visible to the APM before the doorbell. */
++		wmb();
++
++		ret = acpm_plugin_cmd(acpm, chan_id,
++				      readl(&plugins[i].id), true);
++		if (ret)
++			goto out;
++	}
++
++	loaded = true;
++out:
++	for (i = 0; i < ARRAY_SIZE(fw); i++)
++		release_firmware(fw[i]);
++
++	return ret;
++}
++
+ static void acpm_clk_pdev_unregister(void *data)
+ {
+ 	platform_device_unregister(data);
+@@ -720,6 +902,7 @@ static int acpm_probe(struct platform_device *pdev)
+ 				     "Failed to get shared memory.\n");
+ 
+ 	size = resource_size(&res);
++	acpm->sram_size = size;
+ 	acpm->sram_base = devm_ioremap(dev, res.start, size);
+ 	if (!acpm->sram_base)
+ 		return dev_err_probe(dev, -ENOMEM,
+@@ -739,6 +922,13 @@ static int acpm_probe(struct platform_device *pdev)
+ 
+ 	acpm->handle.ops = &exynos_acpm_driver_ops;
+ 
++	if (match_data->load_plugins) {
++		ret = acpm_load_plugins(acpm, match_data->plugin_chan_id);
++		if (ret)
++			dev_warn(dev, "plugins not loaded (%d), DVFS may not work\n",
++				 ret);
++	}
++
+ 	platform_set_drvdata(pdev, acpm);
+ 
+ 	acpm_clk_pdev = platform_device_register_data(dev,
+@@ -880,14 +1070,26 @@ static const struct acpm_match_data acpm_gs101 = {
+ 	.acpm_clk_dev_name = "gs101-acpm-clk",
+ };
+ 
++static const struct acpm_match_data acpm_exynos8895 = {
++	.initdata_base = ACPM_EXYNOS8895_INITDATA_BASE,
++	.acpm_clk_dev_name = "exynos8895-acpm-clk",
++	.load_plugins = true,
++	.plugin_chan_id = 4,
++};
++
+ static const struct of_device_id acpm_match[] = {
+ 	{
+ 		.compatible = "google,gs101-acpm-ipc",
+ 		.data = &acpm_gs101,
+ 	},
++	{
++		.compatible = "samsung,exynos8895-acpm-ipc",
++		.data = &acpm_exynos8895,
++	},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, acpm_match);
++MODULE_FIRMWARE("exynos8895_acpm_dvfs.fw");
+ 
+ static struct platform_driver acpm_driver = {
+ 	.probe	= acpm_probe,
