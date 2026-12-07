@@ -1,0 +1,47 @@
+arm64: dts: exynos8895: use the 8895 power off driver
+
+Disable the generic syscon-poweroff from exynos-syscon-restart.dtsi and
+add the Exynos 8895 power off node (patch 0013), with the dreamlte power
+key so it can wait for its release and boot from the halted state.
+syscon-reboot (SWRESET) is kept as is.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index d6395a3d9bbef..804099e690e45 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -170,6 +170,11 @@ touchscreen@48 {
+ 	};
+ };
+ 
++&pmu_poweroff {
++	/* read only (gpio-keys owns it): wait for release, boot from halt */
++	power-key-gpios = <&gpa2 4 GPIO_ACTIVE_LOW>;
++};
++
+ &oscclk {
+ 	clock-frequency = <26000000>;
+ };
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 8a1d698f6d484..2fee0560d1a89 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1667,3 +1667,17 @@ timer {
+ 
+ #include "exynos8895-pinctrl.dtsi"
+ #include "arm/samsung/exynos-syscon-restart.dtsi"
++
++/*
++ * PS_HOLD alone cannot power off while the power key is held or a charger
++ * is plugged in; use the 8895 driver that handles both.
++ */
++&poweroff {
++	status = "disabled";
++};
++
++&pmu_system_controller {
++	pmu_poweroff: poweroff {
++		compatible = "samsung,exynos8895-poweroff";
++	};
++};

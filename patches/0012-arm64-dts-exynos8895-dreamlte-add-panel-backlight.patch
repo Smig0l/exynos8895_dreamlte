@@ -1,0 +1,28 @@
+arm64: dts: exynos8895-dreamlte: add the panel backlight
+
+Describe the S6E3HA6 panel brightness/on-off device (patch 0011) on the
+DSIM registers that S-Boot leaves running.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index bd92fb0174679..d6395a3d9bbef 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -95,6 +95,16 @@ wink-key {
+ 		};
+ 	};
+ 
++	/*
++	 * S6E3HA6 panel brightness and on/off. S-Boot sets up DECON + DSIM
++	 * (command mode, DSC) and simpledrm scans out the framebuffer; this
++	 * only sends DCS commands through the running DSIM.
++	 */
++	backlight: backlight@12870000 {
++		compatible = "samsung,s6e3ha6-sboot-backlight";
++		reg = <0x0 0x12870000 0x100>;
++	};
++
+ 	/* TODO: Remove once PMIC is implemented  */
+ 	reg_placeholder: regulator-0 {
+ 		compatible = "regulator-fixed";

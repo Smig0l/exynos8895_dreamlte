@@ -9,15 +9,17 @@ into a normal Android `boot.img`.
 All kernel and uniLoader changes are kept as patch files in `patches/`, on
 top of clean upstream checkouts.
 
-## Status (2026-12-06)
+## Status (2026-12-07)
 
 | Area | Status | Notes |
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
 | CPUs / RAM | ✅ works | 8 cores, 4 GB |
 | Display | ✅ works | simpledrm on the framebuffer S-Boot sets up (no GPU/DRM driver) |
+| **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761 |
-| Buttons | ✅ works | gpio-keys |
+| Buttons | ✅ works | Power: short = display on/off, 2 s hold = power off. Volume = brightness (`s8-displayd`) |
+| Power off / reboot | ✅ works | Power off waits for the key release and stays halted while a charger is plugged in (patches 0013–0015) |
 | USB gadget | ✅ works | CDC NCM network (always on) + CDC ACM serial (optional, off by default) |
 | microSD | ✅ works | High speed (≈41 MHz). No UHS: no driver to switch the I/O voltage |
 | **Debian on internal UFS** | ✅ boots | trixie arm64 on USERDATA (sda24), the default root since 2026-12-06. See [Internal UFS](#internal-ufs) |
@@ -38,28 +40,20 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-SDCARD.md](docs/HANDOFF-SDCARD.md) | SD card power fix, Debian rootfs, card layout |
 | [HANDOFF-WIFI.md](docs/HANDOFF-WIFI.md) | Exynos 8895 PCIe host, brcmfmac BCM4361, firmware, Wi-Fi setup |
 | [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: vendor references, driver choices (patches 0007–0010), bring-up history, read-only setup, Debian on USERDATA |
+| [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015) |
 
 ## Next goals
 
 The phone is mostly used **docked** (on external power), in **portrait only**
 (landscape is not a goal).
 
-1. **Screen dimming and display on/off.** Today the AMOLED panel stays at the
-   brightness S-Boot left it, and it can never be turned off: no
-   `/sys/class/backlight` device, no blanking. This wastes power and risks
-   OLED burn-in from static content.
-   - Hardware: Samsung **S6E3HA6** panel ("dream1") on the Exynos 8895 DECON
-     + DSIM (command mode). Brightness and display on/off are MIPI DCS
-     commands sent over DSI, not a PWM backlight. Vendor references:
-     `vendor-kernel/drivers/video/fbdev/exynos/panel/` (s6e3ha6, panel_bl,
-     dimming) and `.../dpu/`.
-   - Cheap path to try first: keep simpledrm, and send a few DCS commands
-     (brightness `0x51`, display off/on `0x28`/`0x29`, sleep in/out) through
-     the DSIM that S-Boot already configured. Expose them as a small
-     backlight-class driver, so `/sys/class/backlight` and normal
-     blanking tools work.
-   - Full path (large job): an 8895 DECON/DSIM DRM driver plus an S6E3HA6
-     panel driver. Mainline has no driver for either.
+1. ~~**Screen dimming and display on/off.**~~ Done 2026-12-07 (the "cheap
+   path"): a backlight-class driver sends DCS commands through the DSIM that
+   S-Boot configured, and `s8-displayd` handles the power key, volume keys
+   and idle blanking. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md).
+   Still open: the full path, an 8895 DECON/DSIM DRM driver plus an S6E3HA6
+   panel driver (mainline has neither), for the panel's full brightness
+   range and to stop DECON while the panel sleeps.
 2. **Battery level and charging control.** The charger and fuel gauge are in
    the **MAX77865** (I2C 0x66, also MUIC/haptics/RGB LED); no driver yet.
    - Goal: a `power_supply` battery with capacity, voltage, current and
@@ -175,6 +169,11 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0008-scsi-ufs-exynos-add-exynos8895.patch` | UFS host variant (`samsung,exynos8895-ufs`), FSD-like; EL3 SMU init; `ufs_exynos.max_hs_gear` / `max_lanes` bring-up params |
 | `0009-arm64-dts-exynos8895-add-ufs.patch` | UFS host + PHY nodes, dreamlte UFS VCC (gpg0-0) |
 | `0010-scsi-ufs-exynos8895-upmcrs-from-unipro.patch` | Power mode change result read from UniPro (8895 doesn't update HCS.UPMCRS), new core `get_upmcrs()` variant op; skip the generic sync pattern mask |
+| `0011-backlight-add-s6e3ha6-sboot-dsim-backlight.patch` | Backlight-class driver for the S6E3HA6 panel: AOR brightness and sleep in/out as DCS packets through the DSIM S-Boot left running |
+| `0012-arm64-dts-exynos8895-dreamlte-add-panel-backlight.patch` | Its DT node on the DSIM registers |
+| `0013-power-reset-add-exynos8895-poweroff.patch` | Power off: waits for the power key release, drops PS_HOLD, stays halted while a charger keeps the PMIC on (power key then boots) |
+| `0014-arm64-dts-exynos8895-use-exynos8895-poweroff.patch` | Uses it instead of the generic `syscon-poweroff`; dreamlte power key line |
+| `0015-scsi-ufs-exynos8895-keep-core-clk-on-for-hci-gating.patch` | Fixes an oops in UFS shutdown (HCI clock-stop register read after its bus clock was off), which broke power off |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -198,6 +197,8 @@ adds a Signed-off-by.
 | `scripts/extract-stock-fw.sh` | Takes `boot.img` and the Wi-Fi blobs out of an official `AP_*.tar.md5` (no root, no phone). Tested with G950FXXUCDZE7 |
 | `scripts/build-heimdall.sh` | Builds heimdall v2.2.2 (Grimler's fork, command line only) → `out/tools/heimdall` |
 | `scripts/rootfs-files/brcmfmac-bind.service` | Re-binds brcmfmac once the rootfs (and firmware) is mounted |
+| `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
+| `scripts/rootfs-files/10-s8-powerkey.conf` | logind drop-in: leave the power key to `s8-displayd` (5 s hold = power off as a fallback) |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
 | `scripts/make-ufs-image.sh` | Builds `out/userdata.img` (sparse ext4, for Download mode) and `out/debian-ufs-rootfs.tar` (for TWRP) from the rootfs tarball, with UFS fstab, marker, Wi-Fi firmware and first-boot grow; no root needed |
 | `scripts/rootfs-files/s8-growfs.service` | First boot of the UFS image: grows the filesystem to the whole USERDATA, once |
@@ -620,6 +621,27 @@ printf '[Match]\nName=wlp1s0\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/60
 systemctl enable --now wpa_supplicant@wlp1s0
 systemctl restart systemd-networkd
 ```
+
+### Screen and buttons
+
+| Input | Action |
+|---|---|
+| Power, short press | display off / on |
+| Power, hold 2 s | power off (see below) |
+| Volume up / down | brightness up / down (display on) |
+| No input for 5 min | dims at 4:50, display off at 5:00 |
+
+From a shell:
+
+```sh
+echo 120 > /sys/class/backlight/panel/brightness   # 0..255, kept across reboots
+echo 4 > /sys/class/backlight/panel/bl_power       # display off (0 = on)
+systemctl edit s8-displayd                          # change timings, e.g. -i 0 = never blank
+```
+
+**Power off while docked:** a charger keeps the PMIC on, so the phone
+can't switch itself off. It stays halted with the screen dark instead; it
+switches off when unplugged, and a power key press boots it again.
 
 ## Known issues and limits
 

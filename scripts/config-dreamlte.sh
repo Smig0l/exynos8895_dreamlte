@@ -67,6 +67,11 @@ $C -e MMC -e MMC_DW -e MMC_DW_EXYNOS -e MMC_BLOCK
 # No BSG: keeps userspace (ufs-utils) from writing descriptors/attributes.
 $C -e SCSI -e BLK_DEV_SD -e SCSI_UFSHCD -e SCSI_UFSHCD_PLATFORM -e SCSI_UFS_EXYNOS -e PHY_SAMSUNG_UFS
 $C -d SCSI_UFS_CRYPTO -d SCSI_UFS_BSG
+# Panel brightness + on/off over the S-Boot DSIM (patches 0011-0012).
+# Power off that copes with a held power key and a charger (0013-0014);
+# reboot is mainline's syscon-reboot (SWRESET).
+$C -e BACKLIGHT_CLASS_DEVICE -e BACKLIGHT_S6E3HA6_SBOOT
+$C -e POWER_RESET -e POWER_RESET_SYSCON -e POWER_RESET_EXYNOS8895
 # Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
 $C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
 $C -e PARTITION_ADVANCED -e EFI_PARTITION

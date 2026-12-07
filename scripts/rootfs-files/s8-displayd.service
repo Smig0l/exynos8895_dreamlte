@@ -1,0 +1,16 @@
+[Unit]
+Description=Galaxy S8 power key (display on/off, long press = poweroff) and idle blanking
+# Needs the panel backlight device from kernel patch 0011
+ConditionPathExists=/sys/class/backlight/panel/bl_power
+After=systemd-backlight@backlight:panel.service
+
+[Service]
+# Options: -l long-press ms, -i idle seconds (0 = never), -d dim seconds
+# before off, -b dim brightness, -w touch wakes the display.
+# Override with: systemctl edit s8-displayd
+ExecStart=/usr/local/sbin/s8-displayd -l 2000 -i 300 -d 10
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

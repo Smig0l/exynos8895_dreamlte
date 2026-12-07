@@ -1,0 +1,406 @@
+backlight: add S6E3HA6 brightness/on-off over a bootloader-set-up DSIM
+
+Mainline has no DECON/DSIM driver for the Exynos 8895. On the Galaxy S8,
+S-Boot sets up DECON + DSIM (command mode, DSC) for the S6E3HA6 AMOLED
+panel, and simpledrm scans out the framebuffer it leaves. The panel keeps
+the brightness S-Boot chose and can never be turned off.
+
+This driver leaves that setup alone and only sends MIPI DCS packets
+through the DSIM SFR packet FIFO, as a backlight class device:
+
+ - brightness 0..255 sets the panel's AOR (register 0xB1, lines per
+   frame the OLEDs stay dark) between the vendor table's 2-nit and
+   maximum values, keeping S-Boot's gamma. Luminance is linear in the
+   value. The current AOR is read back at probe, so probing does not
+   change the brightness.
+ - bl_power / blank: display off + sleep in; sleep out + display on.
+ - shutdown: panel off, so poweroff/reboot leave it dark.
+
+Register layout and command sequences come from Samsung's vendor kernel
+(dpu/dsim_*.c, panel/s6e3ha6/s6e3ha6_dream_a3_da_panel.h).
+
+Verified on SM-G950F by sending the same packets from userspace through
+/dev/mem: AOR steps change the brightness, display off/on and sleep
+in/out blank and restore the screen, DCS 0x0A reads back 0x9C.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index dbf4ca23a9b6d..d37256df31255 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -497,6 +497,15 @@ config BACKLIGHT_GPIO
+ 	  If you have a LCD backlight adjustable by GPIO, say Y to enable
+ 	  this driver.
+ 
++config BACKLIGHT_S6E3HA6_SBOOT
++	tristate "Samsung S6E3HA6 brightness via bootloader-initialised Exynos DSIM"
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	help
++	  Brightness (AOR) and display on/off for the S6E3HA6 AMOLED panel of
++	  the Galaxy S8, sent as DCS commands through the Exynos 8895 DSIM
++	  that the bootloader left running. For use with simpledrm until a
++	  real DECON/DSIM DRM driver exists.
++
+ config BACKLIGHT_LV5207LP
+ 	tristate "Sanyo LV5207LP Backlight"
+ 	depends on I2C
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index 34469711c6cd9..cb2134cc1edec 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_BACKLIGHT_DA903X)		+= da903x_bl.o
+ obj-$(CONFIG_BACKLIGHT_DA9052)		+= da9052_bl.o
+ obj-$(CONFIG_BACKLIGHT_EP93XX)		+= ep93xx_bl.o
+ obj-$(CONFIG_BACKLIGHT_GPIO)		+= gpio_backlight.o
++obj-$(CONFIG_BACKLIGHT_S6E3HA6_SBOOT)	+= s6e3ha6-sboot-bl.o
+ obj-$(CONFIG_BACKLIGHT_HP680)		+= hp680_bl.o
+ obj-$(CONFIG_BACKLIGHT_HP700)		+= jornada720_bl.o
+ obj-$(CONFIG_BACKLIGHT_IPAQ_MICRO)	+= ipaq_micro_bl.o
+diff --git a/drivers/video/backlight/s6e3ha6-sboot-bl.c b/drivers/video/backlight/s6e3ha6-sboot-bl.c
+new file mode 100644
+index 0000000000000..1f645fb4312b1
+--- /dev/null
++++ b/drivers/video/backlight/s6e3ha6-sboot-bl.c
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Brightness and on/off for the Samsung S6E3HA6 AMOLED panel of the Galaxy S8
++ * (dreamlte), driven through the Exynos 8895 DSIM that the bootloader left
++ * running.
++ *
++ * Mainline has no DECON/DSIM driver for this SoC. S-Boot initialises the
++ * display pipeline (DECON + DSIM in command mode, DSC) and simpledrm scans
++ * out of the framebuffer it leaves behind. This driver does not touch that
++ * setup: it only pushes MIPI DCS packets through the DSIM SFR packet FIFO,
++ * which works while DECON keeps sending frames.
++ *
++ *  - Brightness: the panel's AOR (AMOLED off ratio, register 0xB1) sets how
++ *    many lines of each frame the OLEDs stay dark. The gamma S-Boot loaded
++ *    is kept; only AOR changes. Luminance is linear in the brightness value.
++ *  - bl_power / blank: display off + sleep in, and sleep out + display on.
++ *
++ * Register layout and command sequences follow Samsung's vendor kernel
++ * (drivers/video/fbdev/exynos/dpu/dsim_*.c and panel/s6e3ha6/).
++ */
++
++#include <linux/backlight.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <video/mipi_display.h>
++
++#define DSIM_LINK_STATUS3		0x14
++#define DSIM_LINK_STATUS3_PLL_STABLE	BIT(0)
++#define DSIM_CONFIG			0x4c
++#define DSIM_CONFIG_VIDEO_MODE		BIT(18)
++#define DSIM_INTSRC			0x50
++#define DSIM_INTSRC_RX_DATA_DONE	BIT(18)
++#define DSIM_PKTHDR			0x58
++#define DSIM_PAYLOAD			0x5c
++#define DSIM_RXFIFO			0x60
++#define DSIM_FIFOCTRL			0x68
++#define DSIM_FIFOCTRL_EMPTY_RX		BIT(12)
++#define DSIM_FIFOCTRL_EMPTY_PH_SFR	BIT(10)
++#define DSIM_FIFOCTRL_FULL_PL_SFR	BIT(9)
++
++#define DSIM_PKTHDR_BTA			BIT(24)
++
++#define DSI_RX_DCS_SHORT_1		0x21
++#define DSI_RX_DCS_SHORT_2		0x22
++
++/* AOR in lines per frame, from the vendor dimming table (2 nit .. max) */
++#define AOR_DARK			0x0b80
++#define AOR_BRIGHT			0x000c
++#define AOR_DEFAULT			0x047d	/* what S-Boot leaves on a G950F */
++#define MAX_BRIGHTNESS			255
++
++#define S6E3HA6_AOR			0xb1
++#define S6E3HA6_GAMMA_UPDATE		0xf7
++#define S6E3HA6_POWER_MODE_DISPLAY_ON	BIT(2)	/* DCS 0x0A response */
++
++static const u8 key1_on[]  = { 0x9f, 0xa5, 0xa5 };
++static const u8 key1_off[] = { 0x9f, 0x5a, 0x5a };
++static const u8 key2_on[]  = { 0xf0, 0x5a, 0x5a };
++static const u8 key2_off[] = { 0xf0, 0xa5, 0xa5 };
++
++struct s6e3ha6_bl {
++	struct device *dev;
++	void __iomem *base;
++	struct mutex lock;	/* serialises DSIM packet FIFO users */
++	bool panel_on;
++	int brightness;
++};
++
++static int s6e3ha6_wait_ph_empty(struct s6e3ha6_bl *ctx)
++{
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(ctx->base + DSIM_FIFOCTRL, val,
++				 val & DSIM_FIFOCTRL_EMPTY_PH_SFR, 10, 50000);
++	if (ret)
++		dev_err(ctx->dev, "DSIM header FIFO stuck (fifoctrl 0x%08x)\n", val);
++	return ret;
++}
++
++static int s6e3ha6_short(struct s6e3ha6_bl *ctx, u8 type, u8 d0, u8 d1, bool bta)
++{
++	writel((bta ? DSIM_PKTHDR_BTA : 0) | (d1 << 16) | (d0 << 8) | type,
++	       ctx->base + DSIM_PKTHDR);
++	return s6e3ha6_wait_ph_empty(ctx);
++}
++
++static int s6e3ha6_dcs(struct s6e3ha6_bl *ctx, const u8 *buf, size_t len)
++{
++	size_t i;
++
++	if (len == 1)
++		return s6e3ha6_short(ctx, MIPI_DSI_DCS_SHORT_WRITE, buf[0], 0, false);
++	if (len == 2)
++		return s6e3ha6_short(ctx, MIPI_DSI_DCS_SHORT_WRITE_PARAM,
++				     buf[0], buf[1], false);
++
++	for (i = 0; i < len; i += 4) {
++		u32 word = 0;
++		size_t j;
++
++		for (j = 0; j < 4 && i + j < len; j++)
++			word |= buf[i + j] << (8 * j);
++		if (readl(ctx->base + DSIM_FIFOCTRL) & DSIM_FIFOCTRL_FULL_PL_SFR)
++			return -EBUSY;
++		writel(word, ctx->base + DSIM_PAYLOAD);
++	}
++	return s6e3ha6_short(ctx, MIPI_DSI_DCS_LONG_WRITE, len & 0xff, len >> 8,
++			     false);
++}
++
++#define DCS(ctx, ...) ({						\
++	static const u8 __d[] = { __VA_ARGS__ };			\
++	s6e3ha6_dcs(ctx, __d, sizeof(__d));				\
++})
++
++/* Read up to 2 bytes with a DCS read; returns the number of bytes read */
++static int s6e3ha6_dcs_read(struct s6e3ha6_bl *ctx, u8 cmd, u8 *out, int len)
++{
++	u32 val;
++	int ret, i;
++
++	/* drop stale responses */
++	for (i = 0; i < 64; i++) {
++		if (readl(ctx->base + DSIM_FIFOCTRL) & DSIM_FIFOCTRL_EMPTY_RX)
++			break;
++		readl(ctx->base + DSIM_RXFIFO);
++	}
++	writel(DSIM_INTSRC_RX_DATA_DONE, ctx->base + DSIM_INTSRC);
++
++	ret = s6e3ha6_short(ctx, MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE, len, 0,
++			    false);
++	if (ret)
++		return ret;
++	ret = s6e3ha6_short(ctx, MIPI_DSI_DCS_READ, cmd, 0, true);
++	if (ret)
++		return ret;
++	ret = readl_poll_timeout(ctx->base + DSIM_INTSRC, val,
++				 val & DSIM_INTSRC_RX_DATA_DONE, 10, 50000);
++	if (ret)
++		return ret;
++
++	val = readl(ctx->base + DSIM_RXFIFO);
++	switch (val & 0xff) {
++	case DSI_RX_DCS_SHORT_2:
++		if (len > 1)
++			out[1] = val >> 16;
++		fallthrough;
++	case DSI_RX_DCS_SHORT_1:
++		out[0] = val >> 8;
++		return (val & 0xff) == DSI_RX_DCS_SHORT_2 ? 2 : 1;
++	default:
++		dev_dbg(ctx->dev, "unexpected DSI response 0x%08x\n", val);
++		return -EIO;
++	}
++}
++
++static unsigned int brightness_to_aor(int b)
++{
++	return AOR_DARK - DIV_ROUND_CLOSEST((AOR_DARK - AOR_BRIGHT) * b,
++					    MAX_BRIGHTNESS);
++}
++
++static int aor_to_brightness(unsigned int aor)
++{
++	aor = clamp_t(unsigned int, aor, AOR_BRIGHT, AOR_DARK);
++	return DIV_ROUND_CLOSEST((AOR_DARK - aor) * MAX_BRIGHTNESS,
++				 AOR_DARK - AOR_BRIGHT);
++}
++
++static int s6e3ha6_set_aor(struct s6e3ha6_bl *ctx, int brightness)
++{
++	unsigned int aor = brightness_to_aor(brightness);
++	u8 pkt[] = { S6E3HA6_AOR, aor >> 8, aor & 0xff };
++	int ret;
++
++	ret = s6e3ha6_dcs(ctx, key2_on, sizeof(key2_on));
++	ret = ret ?: s6e3ha6_dcs(ctx, pkt, sizeof(pkt));
++	/* latch the new AOR at the next frame */
++	ret = ret ?: DCS(ctx, S6E3HA6_GAMMA_UPDATE, 0x03);
++	ret = ret ?: s6e3ha6_dcs(ctx, key2_off, sizeof(key2_off));
++	return ret;
++}
++
++static int s6e3ha6_panel_off(struct s6e3ha6_bl *ctx)
++{
++	int ret;
++
++	ret = s6e3ha6_dcs(ctx, key1_on, sizeof(key1_on));
++	ret = ret ?: DCS(ctx, MIPI_DCS_SET_DISPLAY_OFF);
++	ret = ret ?: s6e3ha6_dcs(ctx, key1_off, sizeof(key1_off));
++	if (ret)
++		return ret;
++	msleep(20);	/* one frame */
++	ret = DCS(ctx, MIPI_DCS_ENTER_SLEEP_MODE);
++	if (ret)
++		return ret;
++	msleep(120);
++	ctx->panel_on = false;
++	return 0;
++}
++
++static int s6e3ha6_panel_on(struct s6e3ha6_bl *ctx, int brightness)
++{
++	int ret;
++
++	ret = DCS(ctx, MIPI_DCS_EXIT_SLEEP_MODE);
++	if (ret)
++		return ret;
++	msleep(120);
++	ret = s6e3ha6_set_aor(ctx, brightness);
++	ret = ret ?: s6e3ha6_dcs(ctx, key1_on, sizeof(key1_on));
++	ret = ret ?: DCS(ctx, MIPI_DCS_SET_DISPLAY_ON);
++	ret = ret ?: s6e3ha6_dcs(ctx, key1_off, sizeof(key1_off));
++	if (!ret)
++		ctx->panel_on = true;
++	return ret;
++}
++
++static int s6e3ha6_bl_update_status(struct backlight_device *bl)
++{
++	struct s6e3ha6_bl *ctx = bl_get_data(bl);
++	int brightness = bl->props.brightness;
++	int ret = 0;
++
++	guard(mutex)(&ctx->lock);
++
++	if (backlight_is_blank(bl)) {
++		if (ctx->panel_on)
++			ret = s6e3ha6_panel_off(ctx);
++	} else if (!ctx->panel_on) {
++		ret = s6e3ha6_panel_on(ctx, brightness);
++	} else if (brightness != ctx->brightness) {
++		ret = s6e3ha6_set_aor(ctx, brightness);
++	}
++	if (!ret)
++		ctx->brightness = brightness;
++	return ret;
++}
++
++static const struct backlight_ops s6e3ha6_bl_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = s6e3ha6_bl_update_status,
++};
++
++static int s6e3ha6_bl_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct backlight_properties props = {};
++	struct backlight_device *bl;
++	struct s6e3ha6_bl *ctx;
++	u8 buf[2];
++	u32 cfg;
++	int ret;
++
++	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	ctx->dev = dev;
++	mutex_init(&ctx->lock);
++
++	ctx->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ctx->base))
++		return PTR_ERR(ctx->base);
++
++	/* Only usable if the bootloader left the DSIM up in command mode */
++	cfg = readl(ctx->base + DSIM_CONFIG);
++	if (!(readl(ctx->base + DSIM_LINK_STATUS3) & DSIM_LINK_STATUS3_PLL_STABLE) ||
++	    !cfg || (cfg & DSIM_CONFIG_VIDEO_MODE))
++		return dev_err_probe(dev, -ENODEV,
++				     "DSIM not running in command mode (config 0x%08x)\n",
++				     cfg);
++
++	/* Start from what the panel shows now, so probing causes no jump */
++	ctx->panel_on = true;
++	props.brightness = aor_to_brightness(AOR_DEFAULT);
++	scoped_guard(mutex, &ctx->lock) {
++		ret = s6e3ha6_dcs(ctx, key2_on, sizeof(key2_on));
++		if (!ret && s6e3ha6_dcs_read(ctx, S6E3HA6_AOR, buf, 2) == 2)
++			props.brightness = aor_to_brightness(buf[0] << 8 | buf[1]);
++		else
++			dev_warn(dev, "could not read AOR, assuming boot default\n");
++		s6e3ha6_dcs(ctx, key2_off, sizeof(key2_off));
++		if (s6e3ha6_dcs_read(ctx, MIPI_DCS_GET_POWER_MODE, buf, 1) == 1 &&
++		    !(buf[0] & S6E3HA6_POWER_MODE_DISPLAY_ON))
++			ctx->panel_on = false;
++	}
++	ctx->brightness = props.brightness;
++
++	props.type = BACKLIGHT_RAW;
++	props.scale = BACKLIGHT_SCALE_LINEAR;
++	props.max_brightness = MAX_BRIGHTNESS;
++	props.power = ctx->panel_on ? BACKLIGHT_POWER_ON : BACKLIGHT_POWER_OFF;
++
++	bl = devm_backlight_device_register(dev, "panel", dev, ctx,
++					    &s6e3ha6_bl_ops, &props);
++	if (IS_ERR(bl))
++		return dev_err_probe(dev, PTR_ERR(bl), "backlight register failed\n");
++
++	platform_set_drvdata(pdev, ctx);
++	dev_info(dev, "S6E3HA6 panel %s, brightness %d/%d\n",
++		 ctx->panel_on ? "on" : "off", props.brightness, MAX_BRIGHTNESS);
++	return 0;
++}
++
++/* Leave the panel dark rather than frozen when PS_HOLD drops or on reboot */
++static void s6e3ha6_bl_shutdown(struct platform_device *pdev)
++{
++	struct s6e3ha6_bl *ctx = platform_get_drvdata(pdev);
++
++	if (!ctx)
++		return;
++	guard(mutex)(&ctx->lock);
++	if (ctx->panel_on)
++		s6e3ha6_panel_off(ctx);
++}
++
++static const struct of_device_id s6e3ha6_bl_of_match[] = {
++	{ .compatible = "samsung,s6e3ha6-sboot-backlight" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s6e3ha6_bl_of_match);
++
++static struct platform_driver s6e3ha6_bl_driver = {
++	.driver = {
++		.name = "s6e3ha6-sboot-bl",
++		.of_match_table = s6e3ha6_bl_of_match,
++	},
++	.probe = s6e3ha6_bl_probe,
++	.shutdown = s6e3ha6_bl_shutdown,
++};
++module_platform_driver(s6e3ha6_bl_driver);
++
++MODULE_DESCRIPTION("S6E3HA6 brightness/on-off over a bootloader-initialised Exynos DSIM");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,115 @@
+scsi: ufs: exynos: Exynos8895: keep core_clk on while gating HCI clocks
+
+Power off oopsed in the UFS device shutdown:
+
+  Internal error: synchronous external abort: 0000000096000210 [#1] SMP
+  pc : exynos_ufs_ctrl_clkstop+0x10/0xa0
+  lr : exynos_ufs_setup_clocks+0xb8/0x100
+   ufshcd_setup_clocks
+   ufshcd_suspend.part.0
+   ufshcd_wl_shutdown
+   device_shutdown
+   kernel_power_off
+
+ufshcd_setup_clocks() turns the listed clocks off and then calls the
+variant hook with POST_CHANGE, which reads HCI_CLKSTOP_CTRL. On the 8895
+core_clk is UFS_EMBD_I_ACLK, the bus clock of the HCI registers, so the
+read faults. The oops killed the poweroff, leaving the phone hung with
+the UFS gone.
+
+Add EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK: with it, the HCI clock-stop
+setup is done before the clocks go off (PRE_CHANGE) and undone after
+they come back (POST_CHANGE). Other SoCs keep the old order. pre_link
+calls the "on" half directly, as before.
+
+Captured over netconsole on SM-G950F (sysrq poweroff).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 278e396a7cf5b..dc720528072d4 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -1109,24 +1109,43 @@ static void exynos_ufs_config_intr(struct exynos_ufs *ufs, u32 errs, u8 index)
+ 	}
+ }
+ 
++static void exynos_ufs_hci_clks_on(struct exynos_ufs *ufs)
++{
++	if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
++		exynos_ufs_disable_auto_ctrl_hcc(ufs);
++	exynos_ufs_ungate_clks(ufs);
++}
++
++static void exynos_ufs_hci_clks_off(struct exynos_ufs *ufs)
++{
++	exynos_ufs_gate_clks(ufs);
++	if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
++		exynos_ufs_enable_auto_ctrl_hcc(ufs);
++}
++
+ static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
+ 				   enum ufs_notify_change_status status)
+ {
+ 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
++	enum ufs_notify_change_status hci_on = PRE_CHANGE, hci_off = POST_CHANGE;
+ 
+ 	if (!ufs)
+ 		return 0;
+ 
+-	if (on && status == PRE_CHANGE) {
+-		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
+-			exynos_ufs_disable_auto_ctrl_hcc(ufs);
+-		exynos_ufs_ungate_clks(ufs);
+-	} else if (!on && status == POST_CHANGE) {
+-		exynos_ufs_gate_clks(ufs);
+-		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
+-			exynos_ufs_enable_auto_ctrl_hcc(ufs);
++	/*
++	 * Where core_clk is the HCI bus clock (Exynos8895), the HCI registers
++	 * fault while it is off: program clock stop while it still runs.
++	 */
++	if (ufs->opts & EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK) {
++		hci_on = POST_CHANGE;
++		hci_off = PRE_CHANGE;
+ 	}
+ 
++	if (on && status == hci_on)
++		exynos_ufs_hci_clks_on(ufs);
++	else if (!on && status == hci_off)
++		exynos_ufs_hci_clks_off(ufs);
++
+ 	return 0;
+ }
+ 
+@@ -1140,7 +1159,7 @@ static int exynos_ufs_pre_link(struct ufs_hba *hba)
+ 	exynos_ufs_config_intr(ufs, DFES_DEF_L4_ERRS, UNIPRO_L4);
+ 	exynos_ufs_set_unipro_pclk_div(ufs);
+ 
+-	exynos_ufs_setup_clocks(hba, true, PRE_CHANGE);
++	exynos_ufs_hci_clks_on(ufs);
+ 
+ 	/* unipro */
+ 	exynos_ufs_config_unipro(ufs);
+@@ -2240,7 +2259,8 @@ static const struct exynos_ufs_drv_data exynos8895_ufs_drvs = {
+ 				  EXYNOS_UFS_OPT_UFSPR_SECURE |
+ 				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT |
+ 				  EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO |
+-				  EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK,
++				  EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK |
++				  EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK,
+ 	.iocc_mask		= EXYNOS8895_UFS_SHARABLE,
+ 	.drv_init		= exynos8895_ufs_drv_init,
+ 	.pre_link		= exynos8895_ufs_pre_link,
+diff --git a/drivers/ufs/host/ufs-exynos.h b/drivers/ufs/host/ufs-exynos.h
+index abc449daced26..633a8597a4736 100644
+--- a/drivers/ufs/host/ufs-exynos.h
++++ b/drivers/ufs/host/ufs-exynos.h
+@@ -247,6 +247,7 @@ struct exynos_ufs {
+ #define EXYNOS_UFS_OPT_TIMER_TICK_SELECT	BIT(7)
+ #define EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO	BIT(8)
+ #define EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK	BIT(9)
++#define EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK	BIT(10)
+ };
+ 
+ #define for_each_ufs_rx_lane(ufs, i) \
