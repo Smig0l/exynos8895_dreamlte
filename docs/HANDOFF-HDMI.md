@@ -370,3 +370,98 @@ Consequences:
 - **IOMMU:** none needed while the sysmmus stay in bypass.
 - **simpledrm quick fix** (HANDOFF-DISPLAY.md): `format = "x8r8g8b8"` is safe,
   because window 5 copies without blending.
+
+## M1 from userspace (2026-12-08): `dptool`, AUX times out
+
+Monitor: Samsung TV through the Anker hub (HDMI). The alt-mode side works
+with a real sink: plug A, pin D, lanes on PHY port 1, and about 29 s after
+Configure a `DP Attention ... HPD high` (the TV came up). "No signal" was
+expected: nothing drives DECON2/DP TX yet.
+
+`scripts/dptool.c` (static, `/usr/local/sbin/dptool` on the phone) does the
+vendor sequence from `/dev/mem`: AUX switch GPIOs (gpi1-7 → dp_sw_sel,
+gpe7-5 = !dp_sw_sel, gpi1-3 = 0), PMU+0x72C bit 0, TX SW reset, PHY table,
+Phy_Enable 0xFC (pin D, plug A: LN0+LN1), CMN reset, lane reset,
+Function_En, Lane_Map 0xE4; then DPCD/EDID/training/BIST colour bars
+(`dptool status|init|dpcd|edid|train|bist [secs] [mode]|off`, env
+`DP_SWSEL DP_SBU DP_OE DP_AUXINV DP_LANES DP_RATE DP_HPD`).
+
+Result on kernel #47:
+
+| check | result |
+|---|---|
+| DP TX/PMU writes | fine, nothing hung |
+| PHY PLL (`Phy_Lock_Mon` 0x950) | **never locks** (0; `Cmn_Debug_Mon` 0x954 = 8) |
+| AUX DPCD read | **AUX_Status_0 = 2 (no reply)** for gpe7-5 = 0/1 × AUX_PN_INV 0/1 |
+| FSYS0 DP clocks | PCLK + GTC gates on, DPGTC user mux on CMU, CMU_TOP DPGTC mux 1 / div 3 / gate on |
+
+Suspect: **LDO37 `VDD_DP_3P3`** (S2MPS17 reg 0x62, 1.8 V + 25 mV steps,
+3.3 V on = 0xFC). Vendor `dp,aux_vdd` turns it on before gpi1-3 = 0; no
+Linux driver turns it on, and S-Boot probably leaves it off. Its consumer is
+the AUX/SBU switch; whether it also explains the PLL is open.
+
+Test image `out/new-boot-dp-pmic.img` (md5 814add30…, also on SD p1 as
+`/mnt/sdlogs/new-boot-dp-pmic.img`): series 0001-0041 +
+`patches/debug/0042-DEBUG-acpm-debugfs-pmic-rw.patch` (debugfs PMIC read +
+write, LDO control registers only), built with the new
+`EXTRA_PATCHES=...` option of `build-all.sh`. Fallback: `new-boot-panel-kms5.img`.
+Next, after booting it:
+
+```sh
+echo "1 62" > /sys/kernel/debug/exynos-acpm/pmic; cat /sys/kernel/debug/exynos-acpm/pmic   # LDO37 now
+echo "1 62 fc" > /sys/kernel/debug/exynos-acpm/pmic                                       # on, 3.3 V
+dptool dpcd; dptool edid; dptool train; dptool bist 20
+```
+
+### Result with LDO37 on (kernel #48, 2026-12-08)
+
+LDO37 read **0x00 (off)** after boot. `echo "1 62 fc" > .../pmic` → both
+problems gone: **PHY PLL locks** (`Phy_Lock_Mon` 0x3) and **AUX works**.
+So `VDD_DP_3P3` is needed for the DP PHY as well, not only the AUX switch.
+
+| step | result |
+|---|---|
+| DPCD | rev 1.2, max HBR2, 2 lanes, enhanced framing, TPS3, downstream port type 2 (HDMI): the hub's DP→HDMI converter; sink count 1 |
+| EDID (I2C over AUX) | Samsung TV `SAM 07d0`, 2 blocks, preferred 1360×768@60 (85.5 MHz), CEA block lists 1080p60 |
+| training | HBR × 2 lanes (pin D, plug A), CR on try 2 (vs 2 pe 0), EQ + symbol lock + align on the first try |
+| BIST 1080p60 | PLL_DPU 0xb2520d13 locked (148.5 MHz), TX measures 1125/1080 lines, sink lanes still locked |
+
+The kernel driver must therefore enable LDO37 (ACPM `pmic.update_reg`,
+type 1, reg 0x62, 0xC0 enable bits, vsel 60 = 3.3 V) before the PHY init,
+and turn it off on unplug.
+
+### M5 + M6 done from userspace (2026-12-08)
+
+- **M5:** `dptool bist 20 0`: colour bars on the TV (seen by the user).
+- **M6:** `dptool scan 15 0`: DECON2 + DPP G1 scan out the panel's current
+  sway buffer (G0 base, 1440 wide) as a 1440×1080 window centred in
+  1920×1080. The user saw the mirrored top of the phone screen. Status:
+  DECON2 `GLOBAL_CONTROL` 0x13 (running), pending only frame done + vsync
+  (no underflow, no extra/conflict IRQ), `RESOURCE_OCCUPANCY_INFO_1` G1 field
+  = 2 (owned by DECON2), G1 IDMA frame done with `CFG_ERR` 0, and the DP TX
+  measures a 2200×1125 / 1920×1080 stream from DECON2. The panel (DECON0)
+  was not disturbed.
+
+What the working sequence needs (all in `scripts/dptool.c`):
+
+1. LDO37 on (S2MPS17 0x62 = 0xFC), AUX switch GPIOs, PMU+0x72C bit 0, DP TX
+   init (vendor `displayport_reg_init`), training (2 lanes HBR, vs 2 pe 0).
+2. PLL_DPU P/M/S (148.5 MHz = 0xD/0x252/3) + MUX_SEL, DIV_DECON2 0; DP video
+   config (no BIST, timing from the stream), `VIDEO_EN`.
+3. CMU_DPU1 user muxes BUSD/BUSP (0x100/0x120) bit 4 → CMU_DPU0's
+   CLKCMU_DPU1_BUSD/P (they were on OSCCLK).
+4. DECON2: sync polarity written inverted into DISPIF_CONTROL, CLOCK_CONTROL_0
+   |= 0x00511000, SRAM_SHARE = FF1|FF2 (0x110000; DECON0 keeps
+   FLOATING|FF0), RGB IF, BG size, HW_TRIG_EN, IRQ enables, underrun scheme 3
+   + VCLK free run, porches, DATA_PATH_CONTROL_2 = 0x008, frame FIFO 0 /
+   formatter 0 / DISPIF sizes.
+5. G1: IDMA IRQ 1, IN_CON 0x02002000 (IC_MAX 64, XRGB), OUT_CON alpha 0xFF,
+   SRC/OFFSET/IMG sizes, base, QoS LUT, gating 0xFF; DPP IRQ 1, IMG_SIZE;
+   SFR_UPDATE_FORCE on both.
+6. Window 0 registers in **DECON0's** window block (0x12861000), as the vendor
+   does: CTRL0 0x102 (copy), start/end, pixel count; DECON2 0x214 WIN_EN,
+   0x218 chmap = 3 (G1).
+7. DECON2 EN|EN_F + shadow update (global + windows), RUN_STATUS in < 1 ms.
+
+Next: M7, the kernel driver (DP encoder/connector + DECON2 CRTC + G1 plane,
+LDO37 via ACPM `pmic.update_reg`, HPD from s2mm005 via OOB hotplug).

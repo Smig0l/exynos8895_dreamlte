@@ -1,0 +1,101 @@
+DEBUG: firmware: samsung: acpm: debugfs PMIC register read/write
+
+Test only, never in the series: read S2MPS17 registers (e.g. BUCK6 =
+vdd_g3d, type 1 reg 0x24) through the APM, and write the LDO control
+registers (type 1, 0x3d-0x68 only; e.g. LDO37 = VDD_DP_3P3 for the DP AUX
+switch). Replaces 0038-DEBUG-acpm-debugfs-pmic-read.patch (don't apply both).
+
+Assisted-by: Claude (Anthropic)
+---
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -697,6 +697,79 @@
+ 	},
+ };
+ 
++/*
++ * DEBUG ONLY (patches/debug, not for the series): read one PMIC register
++ * through the APM (ACPM PMIC channel 2 on the Exynos8895).
++ *   echo "1 24" > /sys/kernel/debug/exynos-acpm/pmic   # type, reg (hex)
++ *   cat /sys/kernel/debug/exynos-acpm/pmic               # type reg val
++ * Write (S2MPS17 LDO control registers only, type 1, 0x3d-0x68):
++ *   echo "1 62 fc" > /sys/kernel/debug/exynos-acpm/pmic # LDO37 on, 3.3 V
++ */
++#include <linux/debugfs.h>
++
++#define ACPM_DBG_PMIC_CHAN	2
++
++static u8 acpm_dbg_type = 1, acpm_dbg_reg = 0x24;
++
++static ssize_t acpm_dbg_pmic_write(struct file *f, const char __user *ubuf,
++				   size_t len, loff_t *ppos)
++{
++	struct acpm_info *acpm = f->private_data;
++	char buf[32];
++	unsigned int type, reg, val;
++	int n, ret;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++	n = sscanf(buf, "%x %x %x", &type, &reg, &val);
++	if (n < 2 || type > 0xf || reg > 0xff)
++		return -EINVAL;
++	acpm_dbg_type = type;
++	acpm_dbg_reg = reg;
++	if (n == 3) {
++		if (type != 1 || reg < 0x3d || reg > 0x68 || val > 0xff)
++			return -EPERM;
++		ret = acpm->handle.ops->pmic.write_reg(&acpm->handle,
++						       ACPM_DBG_PMIC_CHAN,
++						       type, reg, 0, val);
++		pr_info("acpm debug: pmic write %x %02x = %02x: %d\n",
++			type, reg, val, ret);
++		if (ret)
++			return ret;
++	}
++	return len;
++}
++
++static ssize_t acpm_dbg_pmic_read(struct file *f, char __user *ubuf,
++				  size_t len, loff_t *ppos)
++{
++	struct acpm_info *acpm = f->private_data;
++	char buf[48];
++	u8 val = 0;
++	int ret, n;
++
++	if (*ppos)
++		return 0;
++	ret = acpm->handle.ops->pmic.read_reg(&acpm->handle, ACPM_DBG_PMIC_CHAN,
++					      acpm_dbg_type, acpm_dbg_reg, 0, &val);
++	if (ret)
++		n = scnprintf(buf, sizeof(buf), "%x %02x err %d\n",
++			      acpm_dbg_type, acpm_dbg_reg, ret);
++	else
++		n = scnprintf(buf, sizeof(buf), "%x %02x %02x\n",
++			      acpm_dbg_type, acpm_dbg_reg, val);
++	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
++}
++
++static const struct file_operations acpm_dbg_pmic_fops = {
++	.open = simple_open,
++	.read = acpm_dbg_pmic_read,
++	.write = acpm_dbg_pmic_write,
++};
++
+ static int acpm_probe(struct platform_device *pdev)
+ {
+ 	const struct acpm_match_data *match_data;
+@@ -741,6 +814,9 @@
+ 
+ 	platform_set_drvdata(pdev, acpm);
+ 
++	debugfs_create_file("pmic", 0600, debugfs_create_dir("exynos-acpm", NULL),
++			    acpm, &acpm_dbg_pmic_fops);
++
+ 	acpm_clk_pdev = platform_device_register_data(dev,
+ 						match_data->acpm_clk_dev_name,
+ 						PLATFORM_DEVID_NONE, NULL, 0);

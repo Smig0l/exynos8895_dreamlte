@@ -170,7 +170,8 @@ README.md
 docs/           per-subsystem engineering notes (HANDOFF-*.md)
 patches/        kernel patches (*.patch), applied only during the build
 patches/uniloader/  uniLoader patches
-patches/debug/  bring-up patches, not applied by the build
+patches/debug/  bring-up patches, not applied by the build (add one with
+                EXTRA_PATCHES="patches/debug/NNNN-....patch" sh scripts/build-all.sh)
 scripts/        build and setup scripts (see below)
 initramfs/init  the initramfs init script
 ```

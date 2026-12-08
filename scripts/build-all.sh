@@ -34,6 +34,15 @@ mkdir -p $P/out
 apply_dir $P/linux $P/patches
 apply_dir $P/uniLoader $P/patches/uniloader
 
+# Test-only kernel patches on top of the series, e.g.
+# EXTRA_PATCHES="patches/debug/0042-DEBUG-acpm-debugfs-pmic-rw.patch"
+# (paths relative to the project root). Removed again on exit like the rest.
+for p in $EXTRA_PATCHES; do
+	case $p in /*) ;; *) p=$P/$p ;; esac
+	(cd $P/linux && git apply "$p") && echo "applied extra $(basename $p) to linux"
+	APPLIED="$P/linux:$p $APPLIED"
+done
+
 # ACPM DVFS plugin, built into the kernel (CONFIG_EXTRA_FIRMWARE): the APM
 # firmware only scales CPU clocks once Linux loads it (HANDOFF-CPU.md §0.3).
 # It ships in Samsung's kernel source as Intel hex.
