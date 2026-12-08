@@ -465,3 +465,58 @@ What the working sequence needs (all in `scripts/dptool.c`):
 
 Next: M7, the kernel driver (DP encoder/connector + DECON2 CRTC + G1 plane,
 LDO37 via ACPM `pmic.update_reg`, HPD from s2mm005 via OOB hotplug).
+
+## M7: kernel driver, works (2026-12-08)
+
+The panel driver from patch 0040 is now one DRM device (`exynos8895`) with
+two CRTCs: CRTC 0 = panel (`DSI-1`, unchanged behaviour), CRTC 1 = DECON2 +
+G1 (`DP-1`). The module keeps its name `exynos8895_decon`; sources are
+`exynos8895_kms.c` (both CRTCs, PLL_DPU) and `exynos8895_dp.c` (DP TX,
+AUX, training, connector, HPD).
+
+| patch | what |
+|---|---|
+| 0042 drm: exynos8895: add the DisplayPort output | the dptool sequence as KMS: LDO37 via ACPM `pmic.write_reg` (type 1, 0x62, 0xFC/0x3C), AUX switch GPIOs, PMU+0x72C via the PMU syscon, TX init, `drm_dp_aux` (EDID through `drm_edid_read_ddc`), DP 1.2 training at the lowest rate that fits (RBR/HBR/HBR2), PLL_DPU P/M/S + DECON2 divider computed for any mode (vendor values where they exist, ≤0.5 % error), DECON2 init/start, G1 + DPP + window 0, flips via DECON2 shadow update, vblank from VSTATUS (SPI 172). Commit tail `rpm` (CRTC on before planes). Params: `max_lanes` (2), `max_link_rate` (540000), `dp` (1) |
+| 0043 usb: typec: s2mm005: report DP HPD to DRM | `drm_connector_oob_hotplug_event()` on the node from the connector's `displayport` phandle; waits (500 ms steps, ≤60 s) until the display driver is bound; IRQ_HPD = repeated "connected" |
+| 0044 dts: dreamlte: DP output | extra regs/IRQs/clocks/GPIOs/syscon/ACPM on `display-controller@12860000`; `displayport = <&display>` in the USB-C connector |
+
+HPD flow: s2mm005 HPD high → `hpd_work`: LDO37 on, switch, TX init, DPCD
+(5 tries, 100 ms apart). A branch device (the hub's HDMI converter) with
+sink count 0 counts as disconnected. Then `drm_kms_helper_hotplug_event`.
+HPD low → disconnected; TX + LDO37 off once the CRTC is off.
+
+Image: `out/new-boot-dp-kms.img` (md5 442180008cc8…), series 0001-0044, no
+debug patches. Fallback: `new-boot-dp-pmic.img` or `new-boot-panel-kms5.img`.
+
+### Test plan (each step ≤60 s)
+
+1. Boot without the hub: panel as before (`DSI-1`, sway). `dmesg | grep -i
+   -E "exynos8895|DECON2|DP"`: expect `DECON2 ctrl ... DisplayPort output on`
+   and `panel scanout taken over from S-Boot, DisplayPort ready`.
+   `ls /sys/class/drm/` shows `card*-DP-1`, status `disconnected`.
+2. Plug the hub + TV: s2mm005 `DP: HPD high to the display driver`, then
+   `TX on: plug A ...`, `DPCD 1.2, max 540000 kHz x 2 lanes, downstream port
+   yes, sink count 1`, `DP-1 connected`. `cat /sys/class/drm/card*-DP-1/modes`.
+3. `modetest -M exynos8895 -c` / `-s <DP conn>@<crtc 1>:1920x1080 -v`:
+   expect `link trained`, `DP-1: 1920x1080@60, pixel clock 148500 kHz (P 13
+   M 594 S 3 div 1)`, picture on the TV, ~60 fps flips, SPI 172 counting in
+   `/proc/interrupts`.
+4. sway: `systemctl restart s8-desktop`, DP-1 to the right of the panel.
+5. Unplug: `DP-1 disconnected`, sway drops the output, `TX` off (LDO37 off).
+   Replug, then plug B.
+
+### M7 result on hardware (kernel #50, `new-boot-dp-kms.img`)
+
+| test | result |
+|---|---|
+| boot without hub | panel as before (takeover 2.15 s, sway on `DSI-1`); `card1-DP-1` disconnected; DECON2 IRQs registered. Probe deferred twice (ACPM/GPIO), fine. The gpiolib (gpio-keys shared line) and brcmf workqueue WARNINGs are older |
+| hub + TV, plug A | HPD → driver in 6 ms; hub now reports DPCD 1.4, max HBR3 × 2 lanes, sink count 1; EDID via DRM (preferred 1360×768, CEA 1080p modes). sway lit DP-1 as a second desktop (workspace 2) at 1360×768@60: **RBR × 2**, vs 2 pe 0, PLL 13/342/3. G1 scans sway's buffer (zero copy), `dp-vstatus` 60/s, no underrun/FIFO/extra IRQ |
+| `swaymsg output DP-1 mode 1920x1080@60Hz` | retrained **HBR × 2**, PLL 13/594/3, 60 Hz, clean |
+| unplug / replug | `DP-1 disconnected` 53 ms after detach; replug → picture again 1.6 s after attach, sway restores 1080p by itself |
+| plug B (flipped) | `PHY lanes 0x3, lane map 0x1b`, SBU switch 1, HBR × 2 first try, picture OK; hub + card reader still at 5000M (USB 3 on PHY port 1 next to DP) |
+
+Open (M8): 4 lanes (pin C, `max_lanes=4` + `s2mm005.dp_4lane=1`), HBR2
+modes (1440p), retrain on IRQ_HPD link loss (only logged now), a CMU_DPU1
+clock driver instead of the direct PLL_DPU writes, fbdev/fbcon size when
+the TV comes after boot, s2mm005 should use `system_percpu_wq`/`dfl_wq`
+(dmesg notes the deprecated `system_wq`).

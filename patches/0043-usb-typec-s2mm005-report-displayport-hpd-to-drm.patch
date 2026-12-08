@@ -1,0 +1,172 @@
+usb: typec: s2mm005: report DisplayPort HPD to DRM
+
+Send the DP alternate mode HPD state (and IRQ_HPD, as a repeated
+"connected") to the DRM connector of the node the usb-c-connector's
+"displayport" property points to, with drm_connector_oob_hotplug_event(),
+as the generic DP altmode driver does. HPD often comes before the display
+driver has bound at boot, and the event would be lost, so a work item
+waits for the device to be bound (every 500 ms, up to a minute).
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/usb/typec/Kconfig   |  1 +
+ drivers/usb/typec/s2mm005.c | 66 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 67 insertions(+)
+
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index f665633..c52e10e 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -92,6 +92,7 @@ config TYPEC_S2MM005
+ 	tristate "Samsung S2MM005 Type-C/PD controller driver"
+ 	depends on I2C
+ 	depends on USB_ROLE_SWITCH
++	depends on DRM || DRM=n
+ 	help
+ 	  Say Y or M here if your system has the Samsung S2MM005 USB Type-C
+ 	  and Power Delivery controller (Galaxy S8 and similar phones). The
+diff --git a/drivers/usb/typec/s2mm005.c b/drivers/usb/typec/s2mm005.c
+index ac4cd73..5d8dd54 100644
+--- a/drivers/usb/typec/s2mm005.c
++++ b/drivers/usb/typec/s2mm005.c
+@@ -31,6 +31,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/seq_file.h>
+@@ -40,6 +41,8 @@
+ #include <linux/usb/typec_dp.h>
+ #include <linux/workqueue.h>
+ 
++#include <drm/drm_connector.h>
++
+ /* SRAM map: 16-bit big-endian address, 32-bit little-endian words */
+ #define S2MM005_REG_HW_VER		0x0000
+ #define S2MM005_REG_SW_VER		0x0008
+@@ -179,6 +182,12 @@ struct s2mm005 {
+ 	u32 dp_status;		/* last DP Status Update / Attention VDO */
+ 	bool dp_entered;
+ 	bool dp_configured;
++
++	/* HPD to the DRM connector of the "displayport" node */
++	struct fwnode_handle *dp_fwnode;
++	struct delayed_work hpd_work;
++	bool dp_hpd;		/* last HPD state queued for DRM */
++	unsigned int hpd_tries;
+ };
+ 
+ static int s2mm005_read(struct s2mm005 *s, u16 reg, void *buf, u16 len)
+@@ -463,6 +472,52 @@ static void s2mm005_dp_mux(struct s2mm005 *s)
+ 		dev_err(s->dev, "set mux mode %lu failed: %d\n", mode, ret);
+ }
+ 
++/*
++ * Tell the DP driver about HPD (and IRQ_HPD, as a repeated "connected"):
++ * drm_connector_oob_hotplug_event() on the connector of the "displayport"
++ * node. Sent from a work item, which waits for the DRM driver to bind: HPD
++ * often comes before it at boot, and the event is lost if no connector has
++ * the node yet.
++ */
++static void s2mm005_dp_hpd(struct s2mm005 *s)
++{
++	bool hpd = s->dp_configured && (s->dp_status & DP_STATUS_HPD_STATE);
++	bool irq = hpd && (s->dp_status & DP_STATUS_IRQ_HPD);
++
++	if (!s->dp_fwnode || (hpd == s->dp_hpd && !irq))
++		return;
++	s->dp_hpd = hpd;
++	s->hpd_tries = 0;
++	mod_delayed_work(system_wq, &s->hpd_work, 0);
++}
++
++static void s2mm005_hpd_work(struct work_struct *work)
++{
++	struct s2mm005 *s = container_of(work, struct s2mm005, hpd_work.work);
++	struct device *dp_dev;
++	bool bound, hpd;
++
++	dp_dev = bus_find_device_by_fwnode(&platform_bus_type, s->dp_fwnode);
++	bound = dp_dev && device_is_bound(dp_dev);
++	put_device(dp_dev);
++
++	mutex_lock(&s->lock);
++	hpd = s->dp_hpd;
++	if (!bound && hpd && s->hpd_tries++ < 120)
++		schedule_delayed_work(&s->hpd_work, msecs_to_jiffies(500));
++	mutex_unlock(&s->lock);
++	if (!bound)
++		return;
++
++	dev_info(s->dev, "DP: HPD %s to the display driver\n",
++		 hpd ? "high" : "low");
++#if IS_REACHABLE(CONFIG_DRM)
++	drm_connector_oob_hotplug_event(s->dp_fwnode,
++					hpd ? connector_status_connected :
++					      connector_status_disconnected);
++#endif
++}
++
+ /* Forget the DP state (detach, Exit Mode, new Discover Identity). */
+ static void s2mm005_dp_reset(struct s2mm005 *s)
+ {
+@@ -483,6 +538,7 @@ static void s2mm005_dp_reset(struct s2mm005 *s)
+ 	s->dp_pins = 0;
+ 	s->dp_pin = 0;
+ 	s->dp_status = 0;
++	s2mm005_dp_hpd(s);
+ }
+ 
+ /*
+@@ -537,6 +593,7 @@ static void s2mm005_dp_status(struct s2mm005 *s, u32 status, const char *what)
+ 	/* HPD changes go to the mux too (data.status), for a future DP driver */
+ 	if (s->dp_configured && status != old)
+ 		s2mm005_dp_mux(s);
++	s2mm005_dp_hpd(s);
+ }
+ 
+ static void s2mm005_vdm(struct s2mm005 *s, u32 irq)
+@@ -637,6 +694,7 @@ static void s2mm005_vdm(struct s2mm005 *s, u32 irq)
+ 		if (s->dp_pin) {
+ 			s->dp_configured = true;
+ 			s2mm005_dp_mux(s);
++			s2mm005_dp_hpd(s);
+ 		}
+ 	}
+ 
+@@ -883,6 +941,8 @@ static void s2mm005_cleanup(void *data)
+ 	struct s2mm005 *s = data;
+ 
+ 	cancel_delayed_work_sync(&s->poll_work);
++	cancel_delayed_work_sync(&s->hpd_work);
++	fwnode_handle_put(s->dp_fwnode);
+ 	s2mm005_set_vbus(s, false);
+ 	if (s->partner_dp)
+ 		typec_unregister_altmode(s->partner_dp);
+@@ -917,6 +977,7 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&s->poll_work, s2mm005_poll);
++	INIT_DELAYED_WORK(&s->hpd_work, s2mm005_hpd_work);
+ 
+ 	s2mm005_wake(s);
+ 	ret = s2mm005_read(s, S2MM005_REG_HW_VER, hw, sizeof(hw));
+@@ -958,11 +1019,16 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
+ 	cap.orientation_aware = true;
+ 	cap.fwnode = connector;
++	/* optional: the DisplayPort controller behind the SS lanes */
++	s->dp_fwnode = fwnode_find_reference(connector, "displayport", 0);
++	if (IS_ERR(s->dp_fwnode))
++		s->dp_fwnode = NULL;
+ 	s->port = typec_register_port(dev, &cap);
+ 	fwnode_handle_put(connector);
+ 	if (IS_ERR(s->port)) {
+ 		ret = PTR_ERR(s->port);
+ 		usb_role_switch_put(s->role_sw);
++		fwnode_handle_put(s->dp_fwnode);
+ 		return dev_err_probe(dev, ret, "typec port\n");
+ 	}
+ 

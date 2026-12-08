@@ -1,0 +1,74 @@
+arm64: dts: exynos8895-dreamlte: add the DisplayPort output
+
+Describe DECON2, DPU DMA G1 + DPP, the window block, CMU_DPU1, the DP TX,
+the DECON2 interrupts (SPI 171-175, vendor order), the FSYS0 DP_LINK
+clocks, the AUX/SBU switch GPIOs, the PMU (DP PHY isolation) and the APM
+(VDD_DP_3P3) for the exynos8895 KMS driver (patch 0042), and point the
+USB-C connector at it for HPD (patch 0043).
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 40 +++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 19bd4de..2eda55d 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -109,14 +109,42 @@
+ 	 * Zero-copy KMS on the same S-Boot pipeline: DECON0 window 5 <- DPU
+ 	 * DMA G0. Page flips repoint G0; simpledrm is removed at probe.
+ 	 * Interrupts: frame start, frame done (vendor decon_f order).
++	 *
++	 * Second output, DisplayPort over USB-C: DECON2 (video mode) <- window
++	 * 0 (registers in DECON0's window block) <- DPU DMA G1 + DPP, pixel
++	 * clock from PLL_DPU (CMU_DPU1), DP TX in BLK_FSYS0. VDD_DP_3P3
++	 * (S2MPS17 LDO37) through the APM; AUX over SBU through a switch:
++	 * gpi1-7 = plug orientation, gpi1-3 = switch enable, gpe7-5 = SBU pair.
++	 * HPD comes from the s2mm005 ("displayport" in its connector).
+ 	 */
+-	display-controller@12860000 {
++	display: display-controller@12860000 {
+ 		compatible = "samsung,exynos8895-decon-sboot";
+-		reg = <0x0 0x12860000 0x1000>, <0x0 0x128b1000 0x100>;
+-		reg-names = "decon", "idma";
++		reg = <0x0 0x12860000 0x1000>, <0x0 0x128b1000 0x100>,
++		      <0x0 0x12a40000 0x1000>, <0x0 0x128b2000 0x100>,
++		      <0x0 0x12852000 0x100>, <0x0 0x12861000 0x100>,
++		      <0x0 0x12a00000 0x2000>, <0x0 0x11090000 0x4000>;
++		reg-names = "decon", "idma",
++			    "decon2", "idma-g1",
++			    "dpp-g1", "win",
++			    "cmu-dpu1", "dp";
+ 		interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>,
+-			     <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "frame-start", "frame-done";
++			     <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 171 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 175 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "frame-start", "frame-done",
++				  "dp-fifo", "dp-vstatus", "dp-frame-start",
++				  "dp-frame-done", "dp-extra";
++		clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_DP_LINK_I_PCLK>,
++			 <&cmu_fsys0 CLK_GOUT_FSYS0_DP_LINK_I_GTC_EXT_CLK>;
++		clock-names = "dp-pclk", "dp-gtc";
++		dp-con-sel-gpios = <&gpi1 7 GPIO_ACTIVE_HIGH>;
++		dp-aux-oe-gpios = <&gpi1 3 GPIO_ACTIVE_LOW>;
++		dp-sbu-sel-gpios = <&gpe7 5 GPIO_ACTIVE_HIGH>;
++		samsung,pmu-syscon = <&pmu_system_controller>;
++		samsung,acpm-ipc = <&acpm_ipc>;
+ 		memory-region = <&cont_splash_mem>;
+ 	};
+ 
+@@ -224,6 +252,8 @@
+ 			power-role = "dual";
+ 			try-power-role = "sink";
+ 			vbus-supply = <&usb_otg_vbus>;
++			/* HPD from DP alternate mode goes to this DRM connector */
++			displayport = <&display>;
+ 
+ 			ports {
+ 				#address-cells = <1>;
