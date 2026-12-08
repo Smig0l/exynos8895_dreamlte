@@ -1,0 +1,169 @@
+usb: typec: s2mm005: data role from the chip, DR_Swap requests
+
+A dock attached before Linux boots left DisplayPort off until it was
+replugged: the driver took the data role from the power role (sink =
+device), but the dock had already done its DR_Swap under the bootloader
+and the chip was DFP (FUNC_STATE IS_DFP). Its Discover SVIDs/Modes
+interrupts were then ignored as UFP. Take the data role at attach from
+IS_DFP; the Discover Modes handling as DFP then continues alternate mode
+(03 32 → Enter Mode → DP Configure) as on a fresh plug.
+
+For a DisplayPort dock that really leaves us UFP: the firmware still flags
+Discover Modes; if the partner's DP mode is UFP_D (a display sink), send
+DR_Swap (03 11, Samsung's REQ_DR_SWAP) once per attach. A PC, with no DP
+mode or as a DFP_D source, is left alone so the USB gadget keeps working.
+
+Also implement the typec dr_set operation: writing host/device to
+/sys/class/typec/port0/data_role sends a DR_Swap request (refused while
+DisplayPort is entered) and waits up to a second for the swap.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/usb/typec/s2mm005.c | 84 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 79 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/typec/s2mm005.c b/drivers/usb/typec/s2mm005.c
+index 443eaf7..a01a930 100644
+--- a/drivers/usb/typec/s2mm005.c
++++ b/drivers/usb/typec/s2mm005.c
+@@ -111,6 +111,8 @@
+ 
+ /* Mode interface commands (03 xx) */
+ #define CMD_MODE_INTERFACE		0x03
++#define CMD_PR_SWAP_REQ			0x10	/* send PR_Swap */
++#define CMD_DR_SWAP_REQ			0x11	/* send DR_Swap */
+ #define CMD_DP_PIN_SELECT		0x30	/* + pin assignment bit */
+ #define CMD_ALT_MODE_START		0x31
+ #define CMD_CLEAR_DISCOVER_MODE		0x32
+@@ -166,6 +168,7 @@ struct s2mm005 {
+ 	enum typec_role power_role;
+ 	enum typec_data_role data_role;
+ 	unsigned int dr_swaps;
++	bool dr_swap_asked;	/* DR_Swap sent to a display partner, this attach */
+ 	bool nego_kicked;	/* power nego start resent for this attach */
+ 	bool alt_kicked;	/* alternate mode start resent for this attach */
+ 	enum typec_orientation orientation;
+@@ -596,6 +599,34 @@ static void s2mm005_dp_status(struct s2mm005 *s, u32 status, const char *what)
+ 	s2mm005_dp_hpd(s);
+ }
+ 
++/*
++ * As UFP the firmware still flags Discover SVIDs/Modes (seen when a dock was
++ * attached before Linux, and so never sent its own DR_Swap). If the partner
++ * is a DisplayPort sink (UFP_D), ask it for DR_Swap: alternate mode only
++ * runs with us as DFP. A PC (no DP mode, or a DFP_D source) is left alone,
++ * so the USB gadget keeps working there.
++ */
++static void s2mm005_ufp_vdm(struct s2mm005 *s, u32 irq)
++{
++	u32 w[S2MM005_VDM_LEN / 4];
++	u16 svid;
++
++	dev_info(s->dev, "VDM irq 0x%08x as UFP\n", irq);
++	if (!(irq & VDM_IRQ_DISCOVER_MODES) || s->dr_swap_asked ||
++	    s2mm005_read_vdm(s, S2MM005_REG_RX_MODE, w))
++		return;
++
++	svid = FIELD_GET(VDM_HDR_SVID, w[1]);
++	dev_info(s->dev, "UFP: modes for %04x: vdm 0x%08x vdo 0x%08x\n", svid,
++		 w[1], w[2]);
++	if (svid != USB_TYPEC_DP_SID || !(DP_CAP_CAPABILITY(w[2]) & DP_CAP_UFP_D))
++		return;
++
++	s->dr_swap_asked = true;
++	dev_info(s->dev, "partner is a DisplayPort sink: asking for DR_Swap\n");
++	s2mm005_mode_cmd(s, CMD_DR_SWAP_REQ, -1);
++}
++
+ static void s2mm005_vdm(struct s2mm005 *s, u32 irq)
+ {
+ 	u32 w[S2MM005_VDM_LEN / 4];
+@@ -781,6 +812,7 @@ static void s2mm005_update(struct s2mm005 *s)
+ 			dev_info(s->dev, "detached\n");
+ 			s->attached = false;
+ 			s->dr_swaps = 0;
++			s->dr_swap_asked = false;
+ 			s2mm005_dp_reset(s);
+ 			s2mm005_set_orientation(s, TYPEC_ORIENTATION_NONE);
+ 			s2mm005_set_vbus(s, false);
+@@ -808,10 +840,17 @@ static void s2mm005_update(struct s2mm005 *s)
+ 			return;	/* still starting up, wait for the next IRQ */
+ 		s->attached = true;
+ 		s->power_role = pe_is_source(pe) ? TYPEC_SOURCE : TYPEC_SINK;
+-		s->data_role = pe_is_source(pe) ? TYPEC_HOST : TYPEC_DEVICE;
+-		dev_info(s->dev, "attached as %s/%s\n",
++		/*
++		 * The data role from the chip, not from the power role: a dock
++		 * attached before Linux has already done its DR_Swap (sink and
++		 * DFP), and alternate mode only runs as DFP.
++		 */
++		s->data_role = func & FUNC_IS_DFP ? TYPEC_HOST : TYPEC_DEVICE;
++		dev_info(s->dev, "attached as %s/%s%s\n",
+ 			 s->power_role == TYPEC_SOURCE ? "source" : "sink",
+-			 s->data_role == TYPEC_HOST ? "host" : "device");
++			 s->data_role == TYPEC_HOST ? "host" : "device",
++			 pe_is_source(pe) != (s->data_role == TYPEC_HOST) ?
++			 " (data role swapped before)" : "");
+ 		if (s->port)
+ 			typec_set_pwr_role(s->port, s->power_role);
+ 		s2mm005_set_vbus(s, s->power_role == TYPEC_SOURCE);
+@@ -868,8 +907,7 @@ static void s2mm005_update(struct s2mm005 *s)
+ 		if (s->data_role == TYPEC_HOST)
+ 			s2mm005_vdm(s, vdm_irq);
+ 		else
+-			dev_info(s->dev, "VDM irq 0x%08x ignored as UFP\n",
+-				 vdm_irq);
++			s2mm005_ufp_vdm(s, vdm_irq);
+ 	}
+ 
+ 	/* The firmware lost "alternate mode start": send it again */
+@@ -954,6 +992,40 @@ static void s2mm005_cleanup(void *data)
+ 	usb_role_switch_put(s->role_sw);
+ }
+ 
++/* data_role in sysfs: ask the partner for DR_Swap, wait for the result */
++static int s2mm005_dr_set(struct typec_port *port, enum typec_data_role role)
++{
++	struct s2mm005 *s = typec_get_drvdata(port);
++	int i, ret;
++
++	mutex_lock(&s->lock);
++	if (!s->attached)
++		ret = -ENOTCONN;
++	else if (role == s->data_role)
++		ret = 1;
++	else if (s->dp_entered)
++		ret = -EBUSY;	/* DR_Swap is ignored in DisplayPort mode */
++	else
++		ret = s2mm005_mode_cmd(s, CMD_DR_SWAP_REQ, -1);
++	mutex_unlock(&s->lock);
++	if (ret)
++		return ret > 0 ? 0 : ret;
++
++	dev_info(s->dev, "DR_Swap to %s requested\n",
++		 role == TYPEC_HOST ? "host" : "device");
++	for (i = 0; i < 20; i++) {
++		msleep(50);
++		if (READ_ONCE(s->data_role) == role)
++			return 0;
++	}
++	dev_info(s->dev, "DR_Swap: no swap (rejected by the partner?)\n");
++	return -ETIMEDOUT;
++}
++
++static const struct typec_operations s2mm005_ops = {
++	.dr_set = s2mm005_dr_set,
++};
++
+ static int s2mm005_probe(struct i2c_client *client)
+ {
+ 	static const u8 lpm_enable[] = { 0x0f, 0x06 };
+@@ -1019,6 +1091,8 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
+ 	cap.orientation_aware = true;
+ 	cap.fwnode = connector;
++	cap.driver_data = s;
++	cap.ops = &s2mm005_ops;
+ 	/* optional: the DisplayPort controller behind the SS lanes */
+ 	s->dp_fwnode = fwnode_find_reference(connector, "displayport", 0);
+ 	if (IS_ERR(s->dp_fwnode))

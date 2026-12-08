@@ -21,7 +21,8 @@ apply_dir() { # <tree> <patch dir>
 	[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "$1 has local changes; move them to patches/ first"; exit 1; }
 	for p in $2/*.patch; do
 		[ -e "$p" ] || continue
-		git apply "$p" && echo "applied $(basename $p) to $(basename $1)"
+		git apply "$p" || exit 1
+		echo "applied $(basename $p) to $(basename $1)"
 		APPLIED="$1:$p $APPLIED"
 	done
 }
@@ -39,7 +40,8 @@ apply_dir $P/uniLoader $P/patches/uniloader
 # (paths relative to the project root). Removed again on exit like the rest.
 for p in $EXTRA_PATCHES; do
 	case $p in /*) ;; *) p=$P/$p ;; esac
-	(cd $P/linux && git apply "$p") && echo "applied extra $(basename $p) to linux"
+	(cd $P/linux && git apply "$p") || exit 1
+	echo "applied extra $(basename $p) to linux"
 	APPLIED="$P/linux:$p $APPLIED"
 done
 
