@@ -520,3 +520,105 @@ modes (1440p), retrain on IRQ_HPD link loss (only logged now), a CMU_DPU1
 clock driver instead of the direct PLL_DPU writes, fbdev/fbcon size when
 the TV comes after boot, s2mm005 should use `system_percpu_wq`/`dfl_wq`
 (dmesg notes the deprecated `system_wq`).
+
+## M8: 4 lanes, HBR2 modes, retraining (2026-12-08)
+
+Patch **0045** (drm: exynos8895: DP 4 lanes, link retraining, link
+debugfs), plus 0043 now queues on `system_percpu_wq`.
+
+| item | how |
+|---|---|
+| lanes | min(`max_lanes`, sink DPCD `MAX_LANE_COUNT`). A UFP_D reports the lanes of the configured pin (2 for pin D, 4 for pin C), as mainline DP drivers assume. `max_lanes` default is now **4**; pin C still needs `s2mm005.dp_4lane=1` + replug. TX init enables only the 2-lane PHY set (same PHY lanes for pin C and D); each training try sets the PHY lanes (in reset while the PLL relocks). No rate trains on 4 lanes → 2 lanes |
+| link rate | lowest that fits; `min_link_rate` (kHz) forces a higher one, to test HBR2 with a 1080p sink. Pin D (2 lanes) carries up to 360 MHz at HBR2: 1440p60 (241.5) and 4K30 (297); 4K60 (533/594) needs pin C |
+| IRQ_HPD | ack `DEVICE_SERVICE_IRQ_VECTOR`; lanes out of CR/EQ/lock while streaming → retrain in place (video off, same rate and lanes, else a new search, video on; DECON2 keeps running), as the vendor does. Failure → connector `link-status` BAD + hotplug, so the compositor redoes the modeset |
+| debugfs | `/sys/kernel/debug/dri/1/DP-1/exynos_dp_link`: link, PHY, TX-measured timing, sink lane status, DECON2 underruns. Write `retrain`, or `drop` (PHY lanes in reset 50 ms: the sink should lose the link and raise IRQ_HPD) |
+
+Not done: a CMU_DPU1 clock driver, fbcon size when the TV comes after boot,
+MIF/INT/DISP QoS (the vendor raises them above 148.5 MHz and much more for
+≥533 MHz; watch the underrun counter at 4K).
+
+Image `out/new-boot-dp-m8.img` (md5 779e5a85…), series 0001-0045, copied
+to `/root/` on the phone. Test EDID (`/root/m8-test.edid`, from
+`mkedid.py`: DTDs 4K60 594 MHz, 4K30 297 MHz, 1440p60 CVT-RB 241.5 MHz,
+std 1080p60) for modes the TV may not list:
+`cat /root/m8-test.edid > /sys/kernel/debug/dri/1/DP-1/edid_override;
+echo detect > /sys/class/drm/card1-DP-1/status` (remove: `echo reset >
+.../edid_override`). The TV may show "not supported"; the check is our side:
+training, TX-measured totals, vblank rate, no underruns.
+
+### Test plan (each step ≤60 s)
+
+1. Boot, hub + TV (plug A): as M7; `cat .../exynos_dp_link`: 2 lanes (pin D).
+2. **Retrain:** `echo retrain > .../exynos_dp_link` → `retrained (debugfs)`;
+   `echo drop > ...` → s2mm005 Attention with IRQ_HPD → `retrained (link
+   lost)`, picture back. If no IRQ_HPD arrives, the sink does not report the
+   loss through the converter (then consider polling lane status).
+3. **HBR2:** `echo 540000 > /sys/module/exynos8895_decon/parameters/min_link_rate`,
+   `swaymsg output DP-1 mode 1360x768@60Hz` then back to 1080p → `link
+   trained: 540000 kHz x 2`. Set back to 0.
+4. **High modes:** EDID override, `swaymsg output DP-1 mode 2560x1440@60Hz`,
+   then `3840x2160@30Hz`: HBR2 x 2, PLL, TX measures 1481/1440 and 2250/2160
+   lines, `dp-vstatus` IRQ rate, underruns.
+5. **4 lanes:** `echo 1 > /sys/module/s2mm005/parameters/dp_4lane`, replug:
+   pin C, `exynos_dp_link` sink max 4 lanes?, `link trained ... x 4`; then
+   4K60 with the EDID override (HBR2 x 4). Hub at USB 2 only. Set back to 0.
+6. Plug B for steps 1 and 5.
+
+### M8 result so far, and patch 0046 (2026-12-08)
+
+Kernel #52 (`new-boot-dp-m8.img`) boots without a TV: panel and sway as
+before, no new warnings, `exynos_dp_link` readable, `max_lanes` 4. A hub
+replug enters DP as before (DR_Swap → host, pin D, Configure). The M8 link
+code needs HPD high, so it waits for the TV.
+
+Found: booted **with the hub already attached**, DP stays off. Kernel #53
+(first try: DR_Swap request as UFP) showed the real cause: the chip is
+already **DFP** at boot (`dfp 1` in every PD state line: the hub swapped
+under the bootloader), but the driver took the data role from the power
+role (sink → device) and ignored the hub's Discover SVIDs/Modes (`VDM irq
+0x0c`) as UFP. Our DR_Swap request then went nowhere (it would mean
+"become device").
+
+Patch **0046** (usb: typec: s2mm005: data role from the chip, DR_Swap
+requests): the data role at attach comes from FUNC_STATE IS_DFP, so the
+0x0c VDMs take the DFP path (modes parsed, `03 32` → Enter Mode → DP
+Configure, as on a fresh plug). Kept: as real UFP with a UFP_D partner,
+send DR_Swap (`03 11`) once per attach; typec `dr_set` (`echo host >
+/sys/class/typec/port0/data_role`; refused while DP is entered).
+
+Image `out/new-boot-dp-m8c.img` (#55, md5 b6613f4b…), series 0001-0046,
+on SD p1. Tests: boot docked → `attached as sink/host (data role swapped
+before)`, `modes for ff01`, Enter Mode, DP Configure, hub on USB.
+Boot on the PC cable → `attached as sink/device`, no DR_Swap request,
+NCM/ssh over 172.16.42.1.
+
+`build-all.sh`: a patch that fails to apply now stops the build (before,
+`git apply && echo` passed under `set -e` and the unapply step then left
+linux/ patched).
+
+**0046 result (kernel #55, `new-boot-dp-m8c.img`):** boot docked (hub
+powered from the PC, no TV): `attached as sink/host (data role swapped
+before)`, SVIDs ff01, modes 0x0c05, Enter Mode ACK, pin D, DP Configure at
+2.4 s, hub + card reader at SuperSpeed. No replug needed. Partner shows
+0000:0000 (Discover Identity happened under the bootloader); cosmetic.
+Still to check: boot with the phone directly on a PC (stays device,
+NCM).
+
+**M8 TV test (kernel #55, LG TV "LG TV SSCR2" via the hub's HDMI, pin
+D):** HPD at 83 s; DPCD 1.4 reports max 810000 kHz × 2 lanes (the hub
+converter offers HBR3 but pin D gives only 2 lanes). The link trains at
+**HBR2 × 2** (vs 2, pe 0), and sway comes up at **4096×2160@30** (297 MHz)
+on its own. debugfs: TX measured 4400×2250 total, sink lane status `77 00
+81` ok, DECON2 underruns 0.
+- `retrain` → retrains 1, same rate and lanes, picture back.
+- `drop` (lanes in reset for 50 ms) → the sink re-locked by itself: no
+  IRQ_HPD, lane status ok, so no retrain was needed. The IRQ_HPD
+  retrain path is not yet exercised by a real link loss.
+- Mode list (2 lanes × HBR2 ≤ 360 MHz): 4K at 24/25/30, 1080p up to 120,
+  4K60 correctly pruned.
+- Runtime switches through swaymsg: 3840×2160@30 → 1920×1080@120 →
+  4096×2160@30, each retrained at HBR2 × 2 with the measured timing
+  correct and 0 underruns.
+- Not testable with this hub: 4 lanes / 4K60 (needs a pin C adapter),
+  plug B with the TV. 1440p only through the edid_override test EDID
+  (the LG offers no 1440p mode).

@@ -79,7 +79,7 @@ index ac4cd73..5d8dd54 100644
 +		return;
 +	s->dp_hpd = hpd;
 +	s->hpd_tries = 0;
-+	mod_delayed_work(system_wq, &s->hpd_work, 0);
++	mod_delayed_work(system_percpu_wq, &s->hpd_work, 0);
 +}
 +
 +static void s2mm005_hpd_work(struct work_struct *work)

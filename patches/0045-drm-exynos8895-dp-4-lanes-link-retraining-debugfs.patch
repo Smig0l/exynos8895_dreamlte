@@ -1,0 +1,568 @@
+drm: exynos8895: DP 4 lanes, link retraining, link debugfs
+
+ - Lanes: use what the sink's DPCD MAX_LANE_COUNT offers, capped by
+   max_lanes (now 4 by default). A UFP_D reports the lanes of the pin
+   assignment the Type-C side configured (2 for pin D, 4 for pin C with
+   s2mm005.dp_4lane=1), which is what mainline DP drivers rely on too.
+   The PHY lanes are set per training try (lanes in reset while the PLL
+   relocks, as the vendor init does); the TX init enables only the 2-lane
+   set, which is the same PHY lanes for pin C and D. If no rate trains on
+   4 lanes, 2 lanes are tried.
+ - min_link_rate parameter: train at least at this rate (test HBR2 with a
+   1080p sink).
+ - IRQ_HPD: ack DEVICE_SERVICE_IRQ_VECTOR; if the sink reports the lanes
+   out of CR/EQ/lock while streaming, retrain in place as the vendor does
+   (video off, same rate and lanes, else a new search for the mode, video
+   on; DECON2 keeps running). If that fails, set the connector's
+   link-status to BAD and send a hotplug event, so the compositor does a
+   modeset.
+ - debugfs <dri>/DP-1/exynos_dp_link: link, PHY, TX-measured timing, sink
+   lane status, DECON2 underruns; write "retrain" to retrain now, or
+   "drop" to hold the PHY lanes in reset for 50 ms (the sink loses the
+   link and should raise IRQ_HPD).
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/gpu/drm/exynos8895/exynos8895_dp.c  | 346 ++++++++++++++++----
+ drivers/gpu/drm/exynos8895/exynos8895_drv.h |   2 +
+ 2 files changed, 288 insertions(+), 60 deletions(-)
+
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_dp.c b/drivers/gpu/drm/exynos8895/exynos8895_dp.c
+index 6a1168b..4244481 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_dp.c
++++ b/drivers/gpu/drm/exynos8895/exynos8895_dp.c
+@@ -18,6 +18,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+ #include <linux/gpio/consumer.h>
+@@ -27,6 +28,8 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
+ 
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -81,6 +84,10 @@
+ #define  BIST_EN			BIT(3)
+ #define Video_Control_10		0x1044
+ #define  F_SEL				BIT(4)
++#define Total_Line_Status_Low		0x1090	/* the stream the TX measures */
++#define Active_Line_Status_Low		0x1098
++#define Total_Pixel_Status_Low		0x10ac
++#define Active_Pixel_Status_Low		0x10b4
+ #define DP_System_Control_3		0x1608
+ #define  F_VALID			BIT(1)
+ #define  VALID_CTRL			BIT(0)
+@@ -121,15 +128,23 @@
+ #define LDO37_ON_3V3			0xfc
+ #define LDO37_OFF_3V3			0x3c
+ 
+-static unsigned int max_lanes = 2;
++/*
++ * The sink's MAX_LANE_COUNT follows the pin assignment the Type-C side chose
++ * (2 for pin D, 4 for pin C: s2mm005.dp_4lane=1), as mainline DP drivers
++ * rely on; this only caps it.
++ */
++static unsigned int max_lanes = 4;
+ module_param(max_lanes, uint, 0644);
+-MODULE_PARM_DESC(max_lanes,
+-		 "DP lanes to use: 2 = pin D, USB 3 stays (default), 4 = pin C (set s2mm005.dp_4lane=1 too)");
++MODULE_PARM_DESC(max_lanes, "Most DP lanes to use: 1, 2 or 4 (default; the sink's DPCD decides)");
+ 
+ static unsigned int max_link_rate = 540000;
+ module_param(max_link_rate, uint, 0644);
+ MODULE_PARM_DESC(max_link_rate, "Highest link rate in kHz: 162000, 270000 or 540000 (default)");
+ 
++static unsigned int min_link_rate;
++module_param(min_link_rate, uint, 0644);
++MODULE_PARM_DESC(min_link_rate, "Lowest link rate in kHz to train (test HBR2 with small modes; default 0: the lowest that fits)");
++
+ #define to_dp(c) container_of(c, struct e8895_dp, connector)
+ 
+ static u32 dp_rd(struct e8895_dp *dp, u32 reg)
+@@ -163,11 +178,19 @@ static int e8895_dp_ldo(struct e8895_dp *dp, bool on)
+ 	return ret;
+ }
+ 
+-static u32 e8895_dp_phy_lanes(struct e8895_dp *dp)
++#define PHY_LN_ALL	0xfu	/* PHY_LN(0..3) */
++
++/*
++ * PHY lanes that carry link lanes 0..@lanes-1. Pin C/E and pin D/F use the
++ * same lane map, so 1 and 2 lanes are the lanes pin D leaves to DP (USB 3
++ * keeps the other PHY port), whatever the pin assignment.
++ */
++static u32 e8895_dp_phy_lanes(struct e8895_dp *dp, int lanes)
+ {
+-	if (dp->max_lanes == 4)
+-		return PHY_LN(0) | PHY_LN(1) | PHY_LN(2) | PHY_LN(3);
+-	/* pin D: the lanes the USB 3 port does not use */
++	if (lanes >= 4)
++		return PHY_LN_ALL;
++	if (lanes == 1)
++		return dp->plug_a ? PHY_LN(0) : PHY_LN(3);
+ 	return dp->plug_a ? PHY_LN(0) | PHY_LN(1) : PHY_LN(2) | PHY_LN(3);
+ }
+ 
+@@ -212,7 +235,8 @@ static void e8895_dp_phy_settings(struct e8895_dp *dp)
+ /* vendor displayport_reg_init() */
+ static int e8895_dp_tx_init(struct e8895_dp *dp)
+ {
+-	u32 v, lanes = e8895_dp_phy_lanes(dp);
++	/* 2 lanes until the sink says more: the pin D set is safe for USB 3 */
++	u32 v, lanes = e8895_dp_phy_lanes(dp, 2);
+ 	int ret;
+ 
+ 	dp_wrm(dp, SW_Reset, DP_TX_SW_RESET, DP_TX_SW_RESET);
+@@ -285,7 +309,7 @@ static int e8895_dp_power_on(struct e8895_dp *dp)
+ 
+ 	ret = gpiod_get_value_cansleep(dp->con_sel);
+ 	dp->plug_a = ret != 0;
+-	dp->max_lanes = max_lanes == 4 ? 4 : 2;
++	dp->max_lanes = max_lanes >= 4 ? 4 : max_lanes == 1 ? 1 : 2;
+ 
+ 	ret = e8895_dp_ldo(dp, true);
+ 	if (ret)
+@@ -307,8 +331,8 @@ static int e8895_dp_power_on(struct e8895_dp *dp)
+ 	}
+ 
+ 	dev_info(dp->dev, "TX on: plug %s, PHY lanes %#x, lane map %#x\n",
+-		 dp->plug_a ? "A (CC1)" : "B (CC2)", e8895_dp_phy_lanes(dp),
+-		 dp_rd(dp, Lane_Map));
++		 dp->plug_a ? "A (CC1)" : "B (CC2)",
++		 dp_rd(dp, Phy_Enable) & PHY_LN_ALL, dp_rd(dp, Lane_Map));
+ 	return 0;
+ }
+ 
+@@ -472,26 +496,43 @@ static void e8895_dp_training_off(struct e8895_dp *dp)
+ 			       DP_TRAINING_PATTERN_DISABLE);
+ }
+ 
++/*
++ * PHY rate and lanes: the vendor init order (lanes held in reset while the
++ * PLL relocks, then released), so the lane set can change between tries.
++ */
++static void e8895_dp_phy_link(struct e8895_dp *dp, u8 bw)
++{
++	u32 v, lanes = e8895_dp_phy_lanes(dp, dp->lanes);
++
++	dp_wrm(dp, Phy_Resetn, 0, PHY_LN_ALL | CMN_PHY_RSTN);
++	dp_wr(dp, Phy_Enable, 0xf0 | lanes);
++	dp_wr(dp, DP_Main_Link_Bandwidth_Setting, bw);
++	dp_wrm(dp, Phy_Lane_SFR_Ctl_Mode,
++	       FIELD_PREP(PHY_RATE_MASK, bw == DP_LINK_BW_5_4 ? 2 :
++					 bw == DP_LINK_BW_2_7 ? 1 : 0),
++	       PHY_RATE_MASK);
++	dp_wr(dp, DP_Main_Link_Lane_Count, dp->lanes);
++	dp_wrm(dp, Phy_Resetn, CMN_PHY_RSTN, CMN_PHY_RSTN);
++	if (readl_poll_timeout(dp->regs + Phy_Lock_Mon, v, v & PLL_LOCK,
++			       10, 2000))
++		dev_warn(dp->dev, "PHY PLL lock timeout at bw %#x\n", bw);
++	usleep_range(165, 250);
++	dp_wrm(dp, Phy_Resetn, lanes, lanes);
++}
++
+ /* vendor displayport_full_link_training(), DP 1.2 CR + EQ */
+-static int e8895_dp_train(struct e8895_dp *dp, int rate)
++static int e8895_dp_train(struct e8895_dp *dp, int rate, int lanes)
+ {
+ 	u8 vs[4] = { }, pe[4] = { }, status[DP_LINK_STATUS_SIZE], cfg[2];
+ 	bool enhanced = drm_dp_enhanced_frame_cap(dp->dpcd);
+ 	bool tps3 = drm_dp_tps3_supported(dp->dpcd);
+ 	u8 bw = drm_dp_link_rate_to_bw_code(rate);
+ 	int tries, same = 0, last_vs = -1, ret;
+-	u32 v;
+ 
+ 	dp->link_rate = rate;
++	dp->lanes = lanes;
+ 
+-	dp_wrm(dp, Phy_Resetn, 0, CMN_PHY_RSTN);
+-	dp_wr(dp, DP_Main_Link_Bandwidth_Setting, bw);
+-	dp_wrm(dp, Phy_Lane_SFR_Ctl_Mode,
+-	       FIELD_PREP(PHY_RATE_MASK, bw == DP_LINK_BW_5_4 ? 2 :
+-					 bw == DP_LINK_BW_2_7 ? 1 : 0),
+-	       PHY_RATE_MASK);
+-	dp_wr(dp, DP_Main_Link_Lane_Count, dp->lanes);
+-	dp_wrm(dp, Phy_Resetn, CMN_PHY_RSTN, CMN_PHY_RSTN);
++	e8895_dp_phy_link(dp, bw);
+ 	dp_wrm(dp, DP_System_Control_4, enhanced ? ENHANCED : 0, ENHANCED);
+ 
+ 	cfg[0] = bw;
+@@ -499,9 +540,6 @@ static int e8895_dp_train(struct e8895_dp *dp, int rate)
+ 	ret = drm_dp_dpcd_write_data(&dp->aux, DP_LINK_BW_SET, cfg, 2);
+ 	if (ret)
+ 		return ret;
+-	if (readl_poll_timeout(dp->regs + Phy_Lock_Mon, v, v & PLL_LOCK,
+-			       10, 2000))
+-		dev_warn(dp->dev, "PHY PLL lock timeout at %d kHz\n", rate);
+ 
+ 	/* clock recovery: TPS1, scrambling off */
+ 	dp_wrm(dp, DP_Training_Pattern_Set, SCRAMBLING_DISABLE | 1,
+@@ -528,8 +566,8 @@ static int e8895_dp_train(struct e8895_dp *dp, int rate)
+ 		last_vs = vs[0];
+ 		if (same >= 5 || (vs[0] == 3 && same >= 1)) {
+ 			ret = -EIO;
+-			dev_err(dp->dev, "clock recovery failed at %d kHz\n",
+-				rate);
++			dev_err(dp->dev, "clock recovery failed at %d kHz x %d\n",
++				rate, lanes);
+ 			goto fail;
+ 		}
+ 	}
+@@ -571,7 +609,8 @@ static int e8895_dp_train(struct e8895_dp *dp, int rate)
+ 		}
+ 		e8895_dp_get_adjust(dp, status, vs, pe);
+ 	}
+-	dev_err(dp->dev, "channel equalization failed at %d kHz\n", rate);
++	dev_err(dp->dev, "channel equalization failed at %d kHz x %d\n", rate,
++		lanes);
+ 	ret = -EIO;
+ fail:
+ 	e8895_dp_training_off(dp);
+@@ -598,7 +637,8 @@ static bool e8895_dp_fits(int rate, int lanes,
+ enum drm_mode_status e8895_dp_mode_valid(struct e8895_dp *dp,
+ 					 const struct drm_display_mode *mode)
+ {
+-	int lanes = 2, rate = min_t(int, max_link_rate, 540000);
++	int lanes = max_lanes >= 4 ? 4 : 2;
++	int rate = min_t(int, max_link_rate, 540000);
+ 
+ 	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+ 		return MODE_NO_INTERLACE;
+@@ -615,11 +655,37 @@ enum drm_mode_status e8895_dp_mode_valid(struct e8895_dp *dp,
+ 	return e8895_dp_fits(rate, lanes, mode) ? MODE_OK : MODE_CLOCK_HIGH;
+ }
+ 
+-/* Train the lowest link rate that carries @mode (24 bpp). */
+-int e8895_dp_link_on(struct e8895_dp *dp, const struct drm_display_mode *mode)
++/*
++ * Train the lowest link rate that carries @clock kHz (24 bpp) on the most
++ * lanes; if no rate trains on 4 lanes, try 2.
++ */
++static int e8895_dp_link_search(struct e8895_dp *dp, int clock)
+ {
+ 	static const int rates[] = { 162000, 270000, 540000 };
+-	int i, ret = -EINVAL;
++	int i, lanes, ret = -EINVAL;
++
++	for (lanes = e8895_dp_lanes(dp); lanes >= 1; lanes /= 2) {
++		for (i = 0; i < ARRAY_SIZE(rates); i++) {
++			if (rates[i] > e8895_dp_max_rate(dp))
++				break;
++			if (rates[i] < min_link_rate &&
++			    rates[i] < e8895_dp_max_rate(dp))
++				continue;
++			if ((u64)clock * 3 > (u64)rates[i] * lanes)
++				continue;
++			ret = e8895_dp_train(dp, rates[i], lanes);
++			if (!ret)
++				return 0;
++		}
++		if (lanes < 4)
++			break;
++	}
++	return ret;
++}
++
++int e8895_dp_link_on(struct e8895_dp *dp, const struct drm_display_mode *mode)
++{
++	int ret;
+ 
+ 	mutex_lock(&dp->lock);
+ 	if (!dp->connected) {
+@@ -630,41 +696,40 @@ int e8895_dp_link_on(struct e8895_dp *dp, const struct drm_display_mode *mode)
+ 	drm_dp_dpcd_write_byte(&dp->aux, DP_SET_POWER, DP_SET_POWER_D0);
+ 	usleep_range(1000, 2000);
+ 
+-	dp->lanes = e8895_dp_lanes(dp);
+-	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+-		if (rates[i] > e8895_dp_max_rate(dp))
+-			break;
+-		if (!e8895_dp_fits(rates[i], dp->lanes, mode))
+-			continue;
+-		ret = e8895_dp_train(dp, rates[i]);
+-		if (!ret)
+-			break;
+-	}
+-	if (ret)
++	ret = e8895_dp_link_search(dp, mode->clock);
++	if (ret) {
+ 		dev_err(dp->dev, "no link for %s (%d kHz): %d\n", mode->name,
+ 			mode->clock, ret);
+-	else
++	} else {
+ 		dp->streaming = true;
++		dp->clock = mode->clock;
++	}
+ out:
+ 	mutex_unlock(&dp->lock);
+ 	return ret;
+ }
+ 
++static void e8895_dp_video_enable(struct e8895_dp *dp)
++{
++	lockdep_assert_held(&dp->lock);
++
++	dp_wrm(dp, Video_Control_4, 0, BIST_EN);
++	dp_wrm(dp, DP_System_Control_3, 0, F_VALID | VALID_CTRL);
++	dp_wrm(dp, Video_Control_2, 0, IN_D_RANGE_CEA);
++	dp_wrm(dp, Video_Control_2, FIELD_PREP(IN_BPC_MASK, IN_BPC_8),
++	       IN_BPC_MASK);
++	dp_wrm(dp, Video_Control_2, 0, IN_COLOR_F_MASK);
++	dp_wrm(dp, Video_Control_10, 0, F_SEL);
++	dp_wrm(dp, DP_System_Control_4, 0, FIX_M_VID);
++	dp_wrm(dp, Video_Control_1, VIDEO_EN, VIDEO_EN);
++}
++
+ /* After the pixel clock: the TX measures the timing from DECON2's stream. */
+ void e8895_dp_video_on(struct e8895_dp *dp)
+ {
+ 	mutex_lock(&dp->lock);
+-	if (dp->streaming) {
+-		dp_wrm(dp, Video_Control_4, 0, BIST_EN);
+-		dp_wrm(dp, DP_System_Control_3, 0, F_VALID | VALID_CTRL);
+-		dp_wrm(dp, Video_Control_2, 0, IN_D_RANGE_CEA);
+-		dp_wrm(dp, Video_Control_2, FIELD_PREP(IN_BPC_MASK, IN_BPC_8),
+-		       IN_BPC_MASK);
+-		dp_wrm(dp, Video_Control_2, 0, IN_COLOR_F_MASK);
+-		dp_wrm(dp, Video_Control_10, 0, F_SEL);
+-		dp_wrm(dp, DP_System_Control_4, 0, FIX_M_VID);
+-		dp_wrm(dp, Video_Control_1, VIDEO_EN, VIDEO_EN);
+-	}
++	if (dp->streaming)
++		e8895_dp_video_enable(dp);
+ 	mutex_unlock(&dp->lock);
+ }
+ 
+@@ -680,13 +745,59 @@ void e8895_dp_stream_off(struct e8895_dp *dp)
+ 	mutex_unlock(&dp->lock);
+ }
+ 
++/*
++ * Retrain under a running stream (vendor IRQ_HPD handling): DECON2 keeps
++ * scanning out, the TX stops sending video while the training patterns go
++ * out, then measures the stream again. Same rate and lanes first, then a new
++ * search for the current mode. On failure the caller marks the link BAD.
++ */
++static int e8895_dp_retrain(struct e8895_dp *dp, const char *why)
++{
++	int rate = dp->link_rate, lanes = dp->lanes, ret;
++
++	lockdep_assert_held(&dp->lock);
++
++	dp->retrains++;
++	dp_wrm(dp, Video_Control_1, 0, VIDEO_EN);
++	drm_dp_dpcd_write_byte(&dp->aux, DP_SET_POWER, DP_SET_POWER_D0);
++	ret = e8895_dp_train(dp, rate, lanes);
++	if (ret)
++		ret = e8895_dp_link_search(dp, dp->clock);
++	if (ret) {
++		dev_err(dp->dev, "retrain (%s) failed: %d\n", why, ret);
++		return ret;
++	}
++	e8895_dp_video_enable(dp);
++	dev_info(dp->dev, "retrained (%s): %d kHz x %d lanes, was %d kHz x %d\n",
++		 why, dp->link_rate, dp->lanes, rate, lanes);
++	return 0;
++}
++
++/* true if the link needs training (DPCD lane status, IRQ_HPD) */
++static bool e8895_dp_link_bad(struct e8895_dp *dp)
++{
++	u8 status[DP_LINK_STATUS_SIZE];
++
++	if (drm_dp_dpcd_read_link_status(&dp->aux, status))
++		return false;	/* no answer: leave it to HPD */
++	return !drm_dp_channel_eq_ok(status, dp->lanes);
++}
++
++/* The link could not be restored: ask userspace for a modeset. */
++static void e8895_dp_link_failed(struct e8895_dp *dp)
++{
++	drm_connector_set_link_status_property(&dp->connector,
++					       DRM_MODE_LINK_STATUS_BAD);
++	drm_kms_helper_connector_hotplug_event(&dp->connector);
++}
++
+ /* --- hotplug (from the Type-C controller) --- */
+ 
+ static void e8895_dp_hpd_work(struct work_struct *work)
+ {
+ 	struct e8895_dp *dp = container_of(work, struct e8895_dp, hpd_work);
+-	bool hpd = READ_ONCE(dp->hpd), was, changed;
+-	u8 status[DP_LINK_STATUS_SIZE];
++	bool hpd = READ_ONCE(dp->hpd), was, changed, failed = false;
++	u8 irq;
+ 
+ 	mutex_lock(&dp->lock);
+ 	was = dp->connected;
+@@ -698,10 +809,17 @@ static void e8895_dp_hpd_work(struct work_struct *work)
+ 		else if (dp->connected && drm_dp_is_branch(dp->dpcd) &&
+ 			 drm_dp_read_sink_count(&dp->aux) == 0)
+ 			dp->connected = false;	/* monitor left the adapter */
+-		if (dp->connected && dp->streaming &&
+-		    !drm_dp_dpcd_read_link_status(&dp->aux, status) &&
+-		    !drm_dp_channel_eq_ok(status, dp->lanes))
+-			dev_warn(dp->dev, "link lost (IRQ_HPD), needs a modeset\n");
++		/* IRQ_HPD: ack the sink's service IRQs, retrain if needed */
++		if (dp->connected &&
++		    drm_dp_dpcd_read_byte(&dp->aux, DP_DEVICE_SERVICE_IRQ_VECTOR,
++					  &irq) == 0 && irq) {
++			dev_dbg(dp->dev, "service IRQ %#x\n", irq);
++			drm_dp_dpcd_write_byte(&dp->aux,
++					       DP_DEVICE_SERVICE_IRQ_VECTOR,
++					       irq);
++		}
++		if (dp->connected && dp->streaming && e8895_dp_link_bad(dp))
++			failed = e8895_dp_retrain(dp, "link lost") != 0;
+ 	} else {
+ 		dp->connected = false;
+ 		if (dp->powered && !dp->streaming)
+@@ -714,6 +832,8 @@ static void e8895_dp_hpd_work(struct work_struct *work)
+ 		dev_info(dp->dev, "DP-1 %s\n",
+ 			 dp->connected ? "connected" : "disconnected");
+ 		drm_kms_helper_hotplug_event(&dp->e->drm);
++	} else if (failed) {
++		e8895_dp_link_failed(dp);
+ 	}
+ }
+ 
+@@ -774,6 +894,111 @@ static void e8895_dp_early_unregister(struct drm_connector *connector)
+ 	drm_dp_aux_unregister(&to_dp(connector)->aux);
+ }
+ 
++/* --- debugfs: link state, forced retrain, simulated link loss --- */
++
++static int e8895_dp_link_show(struct seq_file *m, void *unused)
++{
++	struct e8895_dp *dp = m->private;
++	u8 status[DP_LINK_STATUS_SIZE] = { };
++	int ret = -ENODEV;
++
++	mutex_lock(&dp->lock);
++	seq_printf(m, "powered %d connected %d streaming %d plug %s\n",
++		   dp->powered, dp->connected, dp->streaming,
++		   dp->plug_a ? "A" : "B");
++	seq_printf(m, "sink: max %d kHz x %d lanes; params max_lanes %u, max %u, min %u kHz\n",
++		   dp->connected ? drm_dp_max_link_rate(dp->dpcd) : 0,
++		   dp->connected ? drm_dp_max_lane_count(dp->dpcd) : 0,
++		   max_lanes, max_link_rate, min_link_rate);
++	seq_printf(m, "link: %d kHz x %d lanes, mode clock %d kHz, retrains %u\n",
++		   dp->link_rate, dp->lanes, dp->clock, dp->retrains);
++	if (dp->powered) {
++		seq_printf(m, "PHY: enable %#x resetn %#x lock %#x lane map %#x\n",
++			   dp_rd(dp, Phy_Enable), dp_rd(dp, Phy_Resetn),
++			   dp_rd(dp, Phy_Lock_Mon), dp_rd(dp, Lane_Map));
++		seq_printf(m, "TX: bw %#x lanes %u video %s, measured %u/%u lines %u/%u px\n",
++			   dp_rd(dp, DP_Main_Link_Bandwidth_Setting),
++			   dp_rd(dp, DP_Main_Link_Lane_Count),
++			   dp_rd(dp, Video_Control_1) & VIDEO_EN ? "on" : "off",
++			   dp_rd(dp, Total_Line_Status_Low) |
++			   dp_rd(dp, Total_Line_Status_Low + 4) << 8,
++			   dp_rd(dp, Active_Line_Status_Low) |
++			   dp_rd(dp, Active_Line_Status_Low + 4) << 8,
++			   dp_rd(dp, Total_Pixel_Status_Low) |
++			   dp_rd(dp, Total_Pixel_Status_Low + 4) << 8,
++			   dp_rd(dp, Active_Pixel_Status_Low) |
++			   dp_rd(dp, Active_Pixel_Status_Low + 4) << 8);
++	}
++	if (dp->connected)
++		ret = drm_dp_dpcd_read_link_status(&dp->aux, status);
++	if (!ret)
++		seq_printf(m, "sink lane status %*ph: %s\n", DP_LINK_STATUS_SIZE,
++			   status, drm_dp_channel_eq_ok(status, dp->lanes) ?
++			   "ok" : "bad");
++	seq_printf(m, "DECON2 underruns %u\n", dp->e->ext.underruns);
++	mutex_unlock(&dp->lock);
++	return 0;
++}
++
++static int e8895_dp_link_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, e8895_dp_link_show, inode->i_private);
++}
++
++/*
++ * "retrain": retrain now. "drop": hold the PHY lanes in reset for 50 ms, as a
++ * cable glitch would; the sink should lose the link and raise IRQ_HPD.
++ */
++static ssize_t e8895_dp_link_write(struct file *file, const char __user *ubuf,
++				   size_t len, loff_t *ppos)
++{
++	struct e8895_dp *dp = file_inode(file)->i_private;
++	char buf[16] = { };
++	bool failed = false;
++	int ret = 0;
++
++	if (copy_from_user(buf, ubuf, min(len, sizeof(buf) - 1)))
++		return -EFAULT;
++
++	mutex_lock(&dp->lock);
++	if (!dp->streaming) {
++		ret = -ENOLINK;
++	} else if (sysfs_streq(buf, "retrain")) {
++		failed = e8895_dp_retrain(dp, "debugfs") != 0;
++	} else if (sysfs_streq(buf, "drop")) {
++		u32 lanes = e8895_dp_phy_lanes(dp, dp->lanes);
++
++		dev_info(dp->dev, "debugfs: PHY lanes %#x in reset for 50 ms\n",
++			 lanes);
++		dp_wrm(dp, Phy_Resetn, 0, lanes);
++		msleep(50);
++		dp_wrm(dp, Phy_Resetn, lanes, lanes);
++	} else {
++		ret = -EINVAL;
++	}
++	mutex_unlock(&dp->lock);
++
++	if (failed)
++		e8895_dp_link_failed(dp);
++	return ret ?: len;
++}
++
++static const struct file_operations e8895_dp_link_fops = {
++	.owner = THIS_MODULE,
++	.open = e8895_dp_link_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = e8895_dp_link_write,
++};
++
++static void e8895_dp_debugfs_init(struct drm_connector *connector,
++				  struct dentry *root)
++{
++	debugfs_create_file("exynos_dp_link", 0644, root, to_dp(connector),
++			    &e8895_dp_link_fops);
++}
++
+ static const struct drm_connector_helper_funcs e8895_dp_connector_helper_funcs = {
+ 	.get_modes = e8895_dp_get_modes,
+ 	.mode_valid = e8895_dp_connector_mode_valid,
+@@ -789,6 +1014,7 @@ static const struct drm_connector_funcs e8895_dp_connector_funcs = {
+ 	.late_register = e8895_dp_late_register,
+ 	.early_unregister = e8895_dp_early_unregister,
+ 	.oob_hotplug_event = e8895_dp_oob_hotplug_event,
++	.debugfs_init = e8895_dp_debugfs_init,
+ };
+ 
+ int e8895_dp_connector_init(struct e8895_dp *dp, struct drm_encoder *enc)
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_drv.h b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+index e1c70e7..0ffc916 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_drv.h
++++ b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+@@ -73,6 +73,8 @@ struct e8895_dp {
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 	int link_rate;		/* kHz per lane, as drm_dp_bw_code_to_link_rate() */
+ 	int lanes;
++	int clock;		/* pixel clock of the streamed mode, kHz */
++	unsigned int retrains;
+ };
+ 
+ struct e8895_drm {
