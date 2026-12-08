@@ -21,7 +21,8 @@ MESA="libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers"
 # Desktop (HANDOFF-GPU.md §0.2e): sway on the zero-copy panel KMS driver
 # (HANDOFF-DISPLAY.md, patch 0040; simpledrm if it is off), rendered by
 # Panfrost. s8-desktop.service is enabled: sway starts on tty1 at boot.
-DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-tools"
+# s8-settings (display/Wi-Fi/network applet) is Python + GTK3.
+DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-tools python3-gi gir1.2-gtk-3.0"
 
 # Installed by hand on the phone during bring-up (2026-12-07): browser,
 # GPU tests (HANDOFF-GPU.md) and debugging tools.
@@ -50,7 +51,7 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $EXTRA" \
-	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-desktop $P/scripts/rootfs-files/s8-bar \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-sway.conf \"\$1/etc/s8/sway.conf\" && install -Dm644 $P/scripts/rootfs-files/s8-panvk.sh \"\$1/etc/profile.d/s8-panvk.sh\" && cp $P/scripts/rootfs-files/s8-desktop.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-desktop.service" \
+	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-desktop $P/scripts/rootfs-files/s8-bar $P/scripts/rootfs-files/s8-settings \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-sway.conf \"\$1/etc/s8/sway.conf\" && install -Dm644 $P/scripts/rootfs-files/s8-panvk.sh \"\$1/etc/profile.d/s8-panvk.sh\" && cp $P/scripts/rootfs-files/s8-desktop.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-desktop.service" \
 	trixie "$OUT" "deb http://deb.debian.org/debian trixie main" \
 	"deb http://deb.debian.org/debian trixie-backports main"
 

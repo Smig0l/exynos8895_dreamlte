@@ -262,7 +262,7 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
 | `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
-| `scripts/rootfs-files/s8-sway.conf`, `s8-bar` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel) and the bar status with tap buttons |
+| `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
 | `scripts/rootfs-files/10-s8-powerkey.conf` | logind drop-in: leave the power key to `s8-displayd` (5 s hold = power off as a fallback) |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
 | `scripts/make-ufs-image.sh` | Builds `out/userdata.img` (sparse ext4, for Download mode) and `out/debian-ufs-rootfs.tar` (for TWRP) from the rootfs tarball, with UFS fstab, marker, Wi-Fi firmware and first-boot grow; no root needed |
@@ -741,10 +741,25 @@ S8_RENDERER=pixman s8-desktop    # from a root shell: CPU rendering instead of t
 systemctl disable s8-desktop     # boot to the console (enabled by default)
 ```
 
-The bar at the top has two buttons: **term** opens a terminal (foot), **kbd**
-shows or hides the on-screen keyboard (wvkbd). A USB keyboard and mouse work
-through a hub. Super+Enter opens a terminal, Super+Shift+q closes a window,
+The bar at the top has three buttons: **term** opens a terminal (foot), **kbd**
+shows or hides the on-screen keyboard (wvkbd), **set** opens the settings
+applet. A USB keyboard and mouse work through a hub. Super+Enter opens a
+terminal, Super+comma the settings, Super+Shift+q closes a window,
 Super+Shift+e exits. The config is `/etc/s8/sway.conf`.
+
+The settings applet (`s8-settings`, Python + GTK3: `python3-gi`,
+`gir1.2-gtk-3.0`) has three tabs:
+
+- **Display**: mode, scale and on/off for each output (the panel can't be
+  turned off, it carries the touchscreen). Outputs are placed left to right,
+  panel first. A change is reverted after 15 s unless you tap Keep. Kept
+  settings are saved to `/etc/s8/outputs.conf`, which `sway.conf` includes.
+- **Wi-Fi**: scan, join (open, WPA2-PSK, WPA3-SAE), forget, disconnect, via
+  `wpa_cli` on `wlp1s0`. wpa_supplicant saves the networks itself; WPA2
+  passwords are stored as the derived PSK.
+- **Network**: DHCP or static IPv4 plus DNS per interface, written as a
+  networkd override `/etc/systemd/network/40-s8-<iface>.network`. Reset
+  deletes it. `usb0` (the link to the PC) is not editable.
 
 The unit runs sway as root in a logind session on tty1 (`PAMName=login`), so
 `/run/user/0` and the session D-Bus belong to the desktop and ssh logins share

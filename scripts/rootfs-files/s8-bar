@@ -1,7 +1,7 @@
 #!/bin/sh
 # swaybar status for the S8 desktop (i3bar JSON protocol with click events).
-# Blocks: [term] [kbd] battery, clock. Tapping "term" opens foot, tapping
-# "kbd" shows/hides the wvkbd on-screen keyboard (SIGRTMIN toggles it).
+# Blocks: [term] [kbd] [set] battery, clock. Tapping "term" opens foot,
+# "set" opens the settings applet (s8-settings), tapping "kbd" shows/hides the wvkbd on-screen keyboard (SIGRTMIN toggles it).
 
 BAT=/sys/class/power_supply/max77865-battery
 
@@ -18,6 +18,7 @@ status() {
 		esac
 		printf '[{"name":"term","full_text":"  term  ","background":"#2b5d8a"},'
 		printf '{"name":"kbd","full_text":"  kbd  ","background":"#2b5d8a"},'
+		printf '{"name":"set","full_text":"  set  ","background":"#2b5d8a"},'
 		printf '{"name":"bat","full_text":"%s%%%s"},' "$cap" "$st"
 		printf '{"name":"time","full_text":"%s"}],\n' "$(date +%H:%M)"
 		sleep 10
@@ -32,5 +33,6 @@ while read -r line; do
 	case $line in
 	*'"name":"term"'*|*'"name": "term"'*) swaymsg -q exec "foot -o font=monospace:size=11" ;;
 	*'"name":"kbd"'*|*'"name": "kbd"'*)   pkill -RTMIN -x wvkbd-mobintl ;;
+	*'"name":"set"'*|*'"name": "set"'*)   swaymsg -q exec s8-settings ;;
 	esac
 done

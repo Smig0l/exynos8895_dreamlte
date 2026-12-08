@@ -1,0 +1,887 @@
+#!/usr/bin/python3
+"""s8-settings: touch settings applet for the Galaxy S8 sway desktop.
+
+Display  mode, scale and on/off per output (panel DSI-1, DP-1 on the TV) via
+         swaymsg. Outputs are laid out left to right, panel first. A change is
+         reverted after 15 s unless kept; kept settings go to
+         /etc/s8/outputs.conf, which /etc/s8/sway.conf includes.
+Wi-Fi    wpa_supplicant on wlp1s0 via wpa_cli: scan, join, forget,
+         disconnect. Networks are saved by wpa_supplicant itself
+         (update_config=1 in wpa_supplicant-wlp1s0.conf). WPA2 passphrases
+         are stored as the derived PSK, not as plain text.
+Network  per-interface DHCP or static IPv4 (+ DNS) as a systemd-networkd
+         override, /etc/systemd/network/40-s8-<iface>.network. "Reset"
+         deletes the override and the default file (60-wlan, 70-usb-ethernet)
+         applies again. usb0 (the USB link to the PC) is not editable.
+
+Runs as the desktop user (root). Started from the bar ("set") or $mod+comma.
+Needs python3-gi and gir1.2-gtk-3.0.
+"""
+import hashlib
+import ipaddress
+import json
+import os
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+WIFI = "wlp1s0"
+PANEL = "DSI-1"
+OUTPUTS_CONF = "/etc/s8/outputs.conf"
+NETDIR = "/etc/systemd/network"
+FIXED_IFACES = {"lo", "usb0"}   # never edited: loopback, rescue link to the PC
+REVERT_SECONDS = 15
+SCALES = ["1", "1.25", "1.5", "1.75", "2", "2.5", "3", "3.5", "4"]
+
+CSS = b"""
+* { font-size: 13pt; }
+button { min-height: 44px; padding: 2px 14px; }
+entry { min-height: 44px; }
+list row { min-height: 52px; padding: 2px 8px; }
+notebook tab { min-height: 44px; padding: 2px 18px; }
+.dim { opacity: 0.6; }
+.title { font-weight: bold; }
+"""
+
+
+def run(*cmd, timeout=10):
+    """Run a command; return (ok, stdout)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0, p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ""
+
+
+def keyboard(show):
+    """Show/hide the wvkbd on-screen keyboard (SIGUSR2 shows, SIGUSR1 hides)."""
+    run("pkill", "-USR2" if show else "-USR1", "-x", "wvkbd-mobintl")
+
+
+def label(text="", xalign=0.0, css=None, wrap=False):
+    lb = Gtk.Label(label=text, xalign=xalign)
+    lb.set_line_wrap(wrap)
+    if css:
+        lb.get_style_context().add_class(css)
+    return lb
+
+
+def clear(container):
+    for child in container.get_children():
+        container.remove(child)
+
+
+def kbd_entry(**kw):
+    e = Gtk.Entry(**kw)
+    e.connect("focus-in-event", lambda *a: keyboard(True))
+    return e
+
+
+# --------------------------------------------------------------------------
+# Display
+
+def sway_outputs():
+    ok, out = run("swaymsg", "-r", "-t", "get_outputs")
+    try:
+        return json.loads(out) if ok else []
+    except ValueError:
+        return []
+
+
+def mode_key(m):
+    return (m["width"], m["height"], m["refresh"])
+
+
+def output_state(o):
+    """What we can set: active, (w, h, refresh mHz), scale, transform."""
+    mode = o.get("current_mode") if o.get("active") else None
+    if not mode:
+        mode = o["modes"][0] if o.get("modes") else {"width": 0, "height": 0, "refresh": 0}
+    scale = o.get("scale") or 1.0
+    if scale <= 0:
+        scale = 1.0
+    return {"active": bool(o.get("active")), "mode": mode_key(mode),
+            "scale": scale, "transform": o.get("transform", "normal")}
+
+
+def fmt_scale(s):
+    return ("%.2f" % s).rstrip("0").rstrip(".")
+
+
+def output_cmds(states):
+    """sway output commands for {name: state}; panel first, then left to right."""
+    names = sorted(states, key=lambda n: (n != PANEL, n))
+    x, cmds = 0, []
+    for name in names:
+        s = states[name]
+        if not s["active"]:
+            cmds.append((name, "disable"))
+            continue
+        w, h, r = s["mode"]
+        if s["transform"] in ("90", "270", "flipped-90", "flipped-270"):
+            w, h = h, w
+        cmds.append((name, "enable mode %dx%d@%.3fHz scale %s position %d 0" %
+                     (s["mode"][0], s["mode"][1], r / 1000, fmt_scale(s["scale"]), x)))
+        x += round(w / s["scale"])
+    return cmds
+
+
+class DisplayPage(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=10)
+        self.widgets = {}      # name -> (switch, mode combo, modes, scale combo, state)
+        self.prev = None       # state before the last apply, for revert
+        self.countdown = 0
+
+        self.bar = Gtk.InfoBar(message_type=Gtk.MessageType.QUESTION)
+        self.bar_label = label(wrap=True)
+        self.bar.get_content_area().add(self.bar_label)
+        self.bar.add_button("Keep", 1)
+        self.bar.add_button("Revert", 2)
+        self.bar.connect("response", self.on_bar)
+        self.bar.set_no_show_all(True)
+        self.pack_start(self.bar, False, False, 0)
+
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(self.list)
+        self.pack_start(sw, True, True, 0)
+
+        self.msg = label(css="dim", wrap=True)
+        self.pack_start(self.msg, False, False, 0)
+        buttons = Gtk.Box(spacing=8, homogeneous=True)
+        b = Gtk.Button(label="Refresh")
+        b.connect("clicked", lambda *a: self.refresh())
+        buttons.add(b)
+        self.apply_btn = Gtk.Button(label="Apply")
+        self.apply_btn.connect("clicked", lambda *a: self.apply())
+        buttons.add(self.apply_btn)
+        self.pack_start(buttons, False, False, 0)
+
+    def refresh(self):
+        if self.countdown:
+            return
+        clear(self.list)
+        self.widgets = {}
+        outs = sorted(sway_outputs(), key=lambda o: (o["name"] != PANEL, o["name"]))
+        if not outs:
+            self.list.add(label("No outputs (is sway running?)"))
+        for o in outs:
+            self.list.add(self.output_box(o))
+        self.msg.set_text("The panel has one mode. Plug in a monitor and tap Refresh "
+                          "to set its resolution.")
+        self.list.show_all()
+
+    def output_box(self, o):
+        st = output_state(o)
+        name = o["name"]
+        frame = Gtk.Frame()
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=10)
+        frame.add(grid)
+
+        desc = " ".join(x for x in (o.get("make"), o.get("model"))
+                        if x and x not in ("(null)", "Unknown"))
+        title = name + ("  (built-in panel)" if name == PANEL else "") + \
+            ("  " + desc if desc else "")
+        grid.attach(label(title, css="title", wrap=True), 0, 0, 2, 1)
+
+        grid.attach(label("On"), 0, 1, 1, 1)
+        sw = Gtk.Switch(active=st["active"], halign=Gtk.Align.START)
+        sw.set_sensitive(name != PANEL)   # the touchscreen needs the panel
+        grid.attach(sw, 1, 1, 1, 1)
+
+        grid.attach(label("Mode"), 0, 2, 1, 1)
+        combo = Gtk.ComboBoxText(hexpand=True)
+        modes = []
+        for m in sorted(o.get("modes", []), key=lambda m: (-m["width"] * m["height"],
+                                                             -m["refresh"])):
+            k = mode_key(m)
+            if k in modes:
+                continue
+            modes.append(k)
+            combo.append_text("%dx%d  %.2f Hz" % (k[0], k[1], k[2] / 1000))
+        if st["mode"] in modes:
+            combo.set_active(modes.index(st["mode"]))
+        grid.attach(combo, 1, 2, 1, 1)
+
+        grid.attach(label("Scale"), 0, 3, 1, 1)
+        scale = Gtk.ComboBoxText()
+        values = list(SCALES)
+        cur = fmt_scale(st["scale"])
+        if cur not in values:
+            values.append(cur)
+            values.sort(key=float)
+        for v in values:
+            scale.append_text(v)
+        scale.set_active(values.index(cur))
+        grid.attach(scale, 1, 3, 1, 1)
+
+        self.widgets[name] = (sw, combo, modes, scale, st)
+        return frame
+
+    def wanted(self):
+        states = {}
+        for name, (sw, combo, modes, scale, st) in self.widgets.items():
+            i = combo.get_active()
+            states[name] = {"active": sw.get_active(),
+                            "mode": modes[i] if i >= 0 else st["mode"],
+                            "scale": float(scale.get_active_text()),
+                            "transform": st["transform"]}
+        return states
+
+    def set_states(self, states):
+        errors = []
+        for name, args in output_cmds(states):
+            ok, out = run("swaymsg", "output %s %s" % (name, args))
+            if not ok:
+                errors.append("%s: %s" % (name, out.strip()))
+        return errors
+
+    def apply(self):
+        if not self.widgets:
+            return
+        self.prev = {n: w[4] for n, w in self.widgets.items()}
+        new = self.wanted()
+        if new == self.prev:
+            self.msg.set_text("Nothing changed.")
+            return
+        errors = self.set_states(new)
+        if errors:
+            self.set_states(self.prev)
+            self.msg.set_text("Sway refused: " + "; ".join(errors))
+            return
+        self.countdown = REVERT_SECONDS
+        self.apply_btn.set_sensitive(False)
+        self.bar.show()
+        self.bar.show_all()
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def tick(self):
+        if not self.countdown:
+            return False
+        self.bar_label.set_text("Keep these display settings? Reverting in %d s." %
+                                self.countdown)
+        self.countdown -= 1
+        if self.countdown == 0:
+            self.on_bar(self.bar, 2)
+            return False
+        return True
+
+    def on_bar(self, bar, response):
+        self.countdown = 0
+        self.bar.hide()
+        self.apply_btn.set_sensitive(True)
+        if response == 1:
+            try:
+                self.save(self.wanted())
+                self.msg.set_text("Saved to %s." % OUTPUTS_CONF)
+            except OSError as e:
+                self.msg.set_text("Applied, but saving failed: %s" % e)
+        else:
+            self.set_states(self.prev)
+            self.msg.set_text("Reverted.")
+        self.refresh()
+
+    def save(self, states):
+        """Write outputs.conf; keep lines for outputs not connected now."""
+        keep = []
+        try:
+            with open(OUTPUTS_CONF) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 1 and parts[0] == "output" and parts[1] not in states:
+                        keep.append(line.rstrip("\n"))
+        except FileNotFoundError:
+            pass
+        lines = ["# Written by s8-settings (Display tab); included by /etc/s8/sway.conf."]
+        lines += keep
+        lines += ["output %s %s" % c for c in output_cmds(states)]
+        tmp = OUTPUTS_CONF + ".tmp"
+        os.makedirs(os.path.dirname(OUTPUTS_CONF), exist_ok=True)
+        with open(tmp, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, OUTPUTS_CONF)
+
+
+# --------------------------------------------------------------------------
+# Wi-Fi
+
+def wpa(*args):
+    ok, out = run("wpa_cli", "-i", WIFI, *args)
+    return out.strip() if ok else "FAIL"
+
+
+def wpa_unescape(s):
+    """Undo wpa_supplicant's printf_encode() of an SSID."""
+    out, i = bytearray(), 0
+    esc = {"n": b"\n", "r": b"\r", "t": b"\t", "e": b"\x1b", "\\": b"\\", '"': b'"'}
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "x" and i + 4 <= len(s):
+                try:
+                    out.append(int(s[i + 2:i + 4], 16))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            out += esc.get(n, n.encode())
+            i += 2
+            continue
+        out += s[i].encode()
+        i += 1
+    return bytes(out)
+
+
+def wpa_status():
+    st = {}
+    for line in wpa("status").splitlines():
+        k, _, v = line.partition("=")
+        st[k] = v
+    return st
+
+
+def security(flags):
+    if "EAP" in flags:
+        return "eap"
+    if "PSK" in flags:
+        return "psk"
+    if "SAE" in flags:
+        return "sae"
+    if "WEP" in flags:
+        return "wep"
+    return "open"
+
+
+class WifiPage(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=10)
+        self.saved = {}        # escaped ssid -> network id
+        self.pending = None    # join in progress: dict
+
+        self.status = label(css="title", wrap=True)
+        self.pack_start(self.status, False, False, 0)
+        top = Gtk.Box(spacing=8, homogeneous=True)
+        self.scan_btn = Gtk.Button(label="Scan")
+        self.scan_btn.connect("clicked", lambda *a: self.scan())
+        top.add(self.scan_btn)
+        self.conn_btn = Gtk.Button(label="Disconnect")
+        self.conn_btn.connect("clicked", self.on_connbtn)
+        top.add(self.conn_btn)
+        self.pack_start(top, False, False, 0)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.pack_start(self.stack, True, True, 0)
+
+        self.list = Gtk.ListBox()
+        self.list.connect("row-activated", self.on_row)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(self.list)
+        self.stack.add_named(sw, "list")
+
+        # Join/edit panel at the top, so the on-screen keyboard does not cover it.
+        join = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.j_title = label(css="title", wrap=True)
+        join.add(self.j_title)
+        self.j_info = label(css="dim", wrap=True)
+        join.add(self.j_info)
+        self.j_pw = kbd_entry(visibility=False, placeholder_text="Password")
+        self.j_pw.connect("activate", lambda *a: self.do_connect())
+        join.add(self.j_pw)
+        self.j_show = Gtk.CheckButton(label="Show password")
+        self.j_show.connect("toggled", lambda b: self.j_pw.set_visibility(b.get_active()))
+        join.add(self.j_show)
+        jb = Gtk.Box(spacing=8, homogeneous=True)
+        self.j_connect = Gtk.Button(label="Connect")
+        self.j_connect.connect("clicked", lambda *a: self.do_connect())
+        jb.add(self.j_connect)
+        self.j_forget = Gtk.Button(label="Forget")
+        self.j_forget.connect("clicked", lambda *a: self.do_forget())
+        jb.add(self.j_forget)
+        b = Gtk.Button(label="Back")
+        b.connect("clicked", lambda *a: self.back())
+        jb.add(b)
+        join.add(jb)
+        self.stack.add_named(join, "join")
+
+        GLib.timeout_add_seconds(3, self.poll)
+
+    # status ---------------------------------------------------------------
+    def poll(self):
+        if self.get_mapped():
+            self.show_status()
+        return True
+
+    def show_status(self):
+        st = wpa_status()
+        state = st.get("wpa_state", "")
+        if not st:
+            self.status.set_text("wpa_supplicant is not running on %s." % WIFI)
+        elif state == "COMPLETED":
+            ssid = wpa_unescape(st.get("ssid", "")).decode("utf-8", "replace")
+            self.status.set_text("Connected to %s\n%s" %
+                                 (ssid, st.get("ip_address", "no IPv4 address yet")))
+        else:
+            self.status.set_text("Wi-Fi: %s" % state.lower().replace("_", " "))
+        self.conn_btn.set_label("Reconnect" if state in ("DISCONNECTED", "INACTIVE")
+                                else "Disconnect")
+        return st
+
+    def on_connbtn(self, *a):
+        wpa("reconnect" if self.conn_btn.get_label() == "Reconnect" else "disconnect")
+        GLib.timeout_add(500, lambda: self.show_status() and False)
+
+    def refresh(self):
+        self.show_status()
+        self.fill()
+
+    def scan(self):
+        wpa("scan")
+        self.scan_btn.set_sensitive(False)
+        self.scan_btn.set_label("Scanning…")
+
+        def done():
+            self.scan_btn.set_sensitive(True)
+            self.scan_btn.set_label("Scan")
+            self.fill()
+            return False
+        GLib.timeout_add_seconds(4, done)
+
+    # list -----------------------------------------------------------------
+    def fill(self):
+        self.saved = {}
+        for line in wpa("list_networks").splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) >= 2:
+                self.saved[f[1]] = f[0]
+        current = wpa_status()
+        cur_ssid = current.get("ssid") if current.get("wpa_state") == "COMPLETED" else None
+
+        seen = {}
+        for line in wpa("scan_results").splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) < 5 or not f[4] or "\\x00" in f[4]:
+                continue          # hidden network
+            try:
+                sig = int(f[2])
+            except ValueError:
+                continue
+            if f[4] not in seen or sig > seen[f[4]][0]:
+                seen[f[4]] = (sig, f[3])
+
+        clear(self.list)
+        rows = sorted(seen.items(), key=lambda kv: (kv[0] != cur_ssid,
+                                                    kv[0] not in self.saved, -kv[1][0]))
+        rows += [(s, None) for s in self.saved if s not in seen]
+        for ssid, info in rows:
+            self.list.add(self.row(ssid, info, ssid == cur_ssid))
+        if not rows:
+            self.list.add(Gtk.ListBoxRow(child=label("No networks. Tap Scan.")))
+        self.list.show_all()
+
+    def row(self, ssid, info, connected):
+        r = Gtk.ListBoxRow()
+        r.ssid, r.info = ssid, info
+        box = Gtk.Box(spacing=8)
+        name = label(wpa_unescape(ssid).decode("utf-8", "replace"),
+                     css="title" if connected else None)
+        name.set_ellipsize(3)      # Pango.EllipsizeMode.END
+        box.pack_start(name, True, True, 0)
+        tags = []
+        if connected:
+            tags.append("connected")
+        elif ssid in self.saved:
+            tags.append("saved")
+        if info:
+            sec = security(info[1])
+            if sec != "open":
+                tags.append(sec.upper() if sec != "psk" else "WPA")
+            tags.append("%d%%" % max(0, min(100, 2 * (info[0] + 100))))
+        else:
+            tags.append("out of range")
+        box.pack_end(label("  ".join(tags), xalign=1.0, css="dim"), False, False, 0)
+        r.add(box)
+        return r
+
+    def on_row(self, lb, r):
+        if not hasattr(r, "ssid"):
+            return
+        self.target = {"ssid": r.ssid, "sec": security(r.info[1]) if r.info else None,
+                       "id": self.saved.get(r.ssid)}
+        name = wpa_unescape(r.ssid).decode("utf-8", "replace")
+        self.j_title.set_text(name)
+        saved = self.target["id"] is not None
+        sec = self.target["sec"]
+        need_pw = not saved and sec in ("psk", "sae")
+        self.j_pw.set_text("")
+        self.j_pw.set_visible(need_pw)
+        self.j_show.set_visible(need_pw)
+        self.j_forget.set_visible(saved)
+        self.j_connect.set_sensitive(r.info is not None and (saved or sec in ("open", "psk", "sae")))
+        if sec in ("eap", "wep") and not saved:
+            self.j_info.set_text("%s networks are not supported here; edit "
+                                 "/etc/wpa_supplicant/wpa_supplicant-%s.conf." %
+                                 (sec.upper(), WIFI))
+        elif saved:
+            self.j_info.set_text("Saved network.")
+        else:
+            self.j_info.set_text("Open network, no password." if sec == "open" else "")
+        self.stack.set_visible_child_name("join")
+        if need_pw:
+            self.j_pw.grab_focus()
+
+    def back(self):
+        keyboard(False)
+        self.stack.set_visible_child_name("list")
+        self.fill()
+
+    # actions --------------------------------------------------------------
+    def do_connect(self):
+        t = self.target
+        if self.pending or not self.j_connect.get_sensitive():
+            return
+        new = t["id"] is None
+        if new:
+            ssid = wpa_unescape(t["ssid"])
+            pw = self.j_pw.get_text()
+            if t["sec"] == "psk":
+                if len(pw) == 64 and all(c in "0123456789abcdefABCDEF" for c in pw):
+                    psk = pw.lower()
+                elif 8 <= len(pw) <= 63:
+                    psk = hashlib.pbkdf2_hmac("sha1", pw.encode(), ssid, 4096, 32).hex()
+                else:
+                    self.j_info.set_text("The password must have 8 to 63 characters.")
+                    return
+            elif t["sec"] == "sae" and not pw:
+                self.j_info.set_text("Enter the password.")
+                return
+            nid = wpa("add_network")
+            if not nid.isdigit():
+                self.j_info.set_text("wpa_supplicant refused to add the network.")
+                return
+            sets = [("ssid", ssid.hex())]
+            if t["sec"] == "open":
+                sets.append(("key_mgmt", "NONE"))
+            elif t["sec"] == "psk":
+                sets += [("key_mgmt", "WPA-PSK"), ("psk", psk)]
+            else:
+                sets += [("key_mgmt", "SAE"), ("ieee80211w", "2"),
+                         ("sae_password", '"%s"' % pw)]
+            for k, v in sets:
+                if wpa("set_network", nid, k, v) != "OK":
+                    wpa("remove_network", nid)
+                    self.j_info.set_text("wpa_supplicant refused %s." % k)
+                    return
+        else:
+            nid = t["id"]
+        keyboard(False)
+        wpa("select_network", nid)
+        self.pending = {"id": nid, "new": new, "left": 25}
+        self.j_connect.set_sensitive(False)
+        self.j_info.set_text("Connecting…")
+        GLib.timeout_add_seconds(1, self.connect_tick)
+
+    def connect_tick(self):
+        p = self.pending
+        st = wpa_status()
+        if st.get("wpa_state") == "COMPLETED" and st.get("id") == p["id"]:
+            # select_network disabled every other network: enable them again
+            # before saving, or they stay disabled in the config file.
+            wpa("enable_network", "all")
+            wpa("save_config")
+            self.pending = None
+            self.j_connect.set_sensitive(True)
+            self.show_status()
+            self.back()
+            return False
+        p["left"] -= 1
+        if p["left"] > 0:
+            self.j_info.set_text("Connecting… (%s)" %
+                                 st.get("wpa_state", "?").lower().replace("_", " "))
+            return True
+        if p["new"]:
+            wpa("remove_network", p["id"])
+        wpa("enable_network", "all")
+        self.pending = None
+        self.j_connect.set_sensitive(True)
+        self.j_info.set_text("Could not connect (wrong password or weak signal?). "
+                             "The previous network will be used again.")
+        return False
+
+    def do_forget(self):
+        if self.target["id"] is not None:
+            wpa("remove_network", self.target["id"])
+            wpa("save_config")
+        self.back()
+
+
+# --------------------------------------------------------------------------
+# Network
+
+def override_path(iface):
+    return os.path.join(NETDIR, "40-s8-%s.network" % iface)
+
+
+def read_override(iface):
+    """{'dhcp': bool, 'address', 'gateway', 'dns'} from our override, or None."""
+    try:
+        with open(override_path(iface)) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    cfg = {"dhcp": False, "address": "", "gateway": "", "dns": []}
+    for line in text.splitlines():
+        k, _, v = line.partition("=")
+        k, v = k.strip(), v.strip()
+        if k == "DHCP":
+            cfg["dhcp"] = v in ("yes", "ipv4", "true")
+        elif k == "Address":
+            cfg["address"] = v
+        elif k == "Gateway":
+            cfg["gateway"] = v
+        elif k == "DNS":
+            cfg["dns"].append(v)
+    return cfg
+
+
+def write_override(iface, cfg):
+    eth = iface.startswith(("en", "eth"))
+    lines = ["# Written by s8-settings (Network tab). Delete this file to go back",
+             "# to the default configuration.", "[Match]", "Name=" + iface, "",
+             "[Network]"]
+    if cfg["dhcp"]:
+        lines.append("DHCP=yes")
+    else:
+        lines.append("Address=" + cfg["address"])
+        if cfg["gateway"]:
+            lines.append("Gateway=" + cfg["gateway"])
+    lines += ["DNS=" + d for d in cfg["dns"]]
+    if cfg["dhcp"]:
+        lines += ["", "[DHCPv4]"]
+        if cfg["dns"]:
+            lines.append("UseDNS=no")
+        if eth:
+            lines.append("RouteMetric=100")   # wired preferred over Wi-Fi
+    tmp = override_path(iface) + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, override_path(iface))
+
+
+def apply_network(iface):
+    run("networkctl", "reload")
+    ok, _ = run("networkctl", "reconfigure", iface)
+    return ok
+
+
+def interfaces():
+    ok, out = run("ip", "-j", "addr")
+    try:
+        links = json.loads(out) if ok else []
+    except ValueError:
+        links = []
+    ok, out = run("ip", "-j", "-4", "route", "show", "default")
+    try:
+        routes = json.loads(out) if ok else []
+    except ValueError:
+        routes = []
+    res = []
+    for l in links:
+        name = l.get("ifname")
+        if name == "lo" or l.get("link_type") != "ether":
+            continue          # loopback, sit0 and other tunnels
+        addrs = ["%s/%s" % (a["local"], a["prefixlen"]) for a in l.get("addr_info", [])
+                 if a.get("family") == "inet"]
+        gw = [r["gateway"] for r in routes if r.get("dev") == name and "gateway" in r]
+        ok, dns = run("resolvectl", "dns", name, timeout=3)
+        dns = dns.partition(":")[2].split() if ok else []
+        res.append({"name": name, "state": l.get("operstate", "?").lower(),
+                    "addrs": addrs, "gw": gw, "dns": dns})
+    return res
+
+
+class NetworkPage(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=10)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.pack_start(self.stack, True, True, 0)
+
+        lb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.list = Gtk.ListBox()
+        self.list.connect("row-activated", self.on_row)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(self.list)
+        lb.pack_start(sw, True, True, 0)
+        b = Gtk.Button(label="Refresh")
+        b.connect("clicked", lambda *a: self.refresh())
+        lb.pack_start(b, False, False, 0)
+        self.stack.add_named(lb, "list")
+
+        ed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.e_title = label(css="title")
+        ed.add(self.e_title)
+        modes = Gtk.Box(spacing=8, homogeneous=True)
+        self.e_dhcp = Gtk.RadioButton(label="Automatic (DHCP)")
+        self.e_static = Gtk.RadioButton(label="Static", group=self.e_dhcp)
+        self.e_dhcp.connect("toggled", lambda *a: self.sync_mode())
+        modes.add(self.e_dhcp)
+        modes.add(self.e_static)
+        ed.add(modes)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        self.e_addr = kbd_entry(hexpand=True, placeholder_text="192.168.1.50/24")
+        self.e_gw = kbd_entry(hexpand=True, placeholder_text="192.168.1.1")
+        self.e_dns = kbd_entry(hexpand=True, placeholder_text="1.1.1.1 9.9.9.9")
+        for i, (t, w) in enumerate((("Address", self.e_addr), ("Gateway", self.e_gw),
+                                     ("DNS", self.e_dns))):
+            grid.attach(label(t), 0, i, 1, 1)
+            grid.attach(w, 1, i, 1, 1)
+        ed.add(grid)
+        self.e_info = label(css="dim", wrap=True)
+        ed.add(self.e_info)
+        eb = Gtk.Box(spacing=8, homogeneous=True)
+        for text, cb in (("Save", self.save), ("Reset", self.reset), ("Back", self.back)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", lambda w, cb=cb: cb())
+            eb.add(b)
+        ed.add(eb)
+        self.stack.add_named(ed, "edit")
+
+    def refresh(self):
+        clear(self.list)
+        for i in interfaces():
+            r = Gtk.ListBoxRow()
+            r.iface = i
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            head = i["name"] + "  —  " + i["state"]
+            if os.path.exists(override_path(i["name"])):
+                head += "  (custom)"
+            box.add(label(head, css="title"))
+            info = ", ".join(i["addrs"]) or "no IPv4 address"
+            if i["gw"]:
+                info += "\ngateway " + ", ".join(i["gw"])
+            if i["dns"]:
+                info += "\nDNS " + " ".join(i["dns"])
+            if i["name"] in FIXED_IFACES:
+                info += "\nUSB link to the PC: not editable here."
+                r.set_activatable(False)
+            box.add(label(info, css="dim", wrap=True))
+            r.add(box)
+            self.list.add(r)
+        self.list.show_all()
+
+    def sync_mode(self):
+        static = self.e_static.get_active()
+        self.e_addr.set_sensitive(static)
+        self.e_gw.set_sensitive(static)
+
+    def on_row(self, lb, r):
+        i = r.iface
+        if i["name"] in FIXED_IFACES:
+            return
+        self.iface = i["name"]
+        cfg = read_override(self.iface)
+        self.e_title.set_text(self.iface)
+        if cfg:
+            (self.e_dhcp if cfg["dhcp"] else self.e_static).set_active(True)
+            self.e_addr.set_text(cfg["address"])
+            self.e_gw.set_text(cfg["gateway"])
+            self.e_dns.set_text(" ".join(cfg["dns"]))
+            self.e_info.set_text("Custom settings (%s)." % override_path(self.iface))
+        else:
+            self.e_dhcp.set_active(True)
+            self.e_addr.set_text(i["addrs"][0] if i["addrs"] else "")
+            self.e_gw.set_text(i["gw"][0] if i["gw"] else "")
+            self.e_dns.set_text("")
+            self.e_info.set_text("Default settings. DNS left empty = use the one "
+                                 "DHCP gives.")
+        self.sync_mode()
+        self.stack.set_visible_child_name("edit")
+
+    def save(self):
+        cfg = {"dhcp": self.e_dhcp.get_active(), "address": "", "gateway": "", "dns": []}
+        try:
+            if not cfg["dhcp"]:
+                a = self.e_addr.get_text().strip()
+                if "/" not in a:
+                    raise ValueError("address needs a prefix, e.g. /24")
+                cfg["address"] = str(ipaddress.IPv4Interface(a))
+                g = self.e_gw.get_text().strip()
+                if g:
+                    cfg["gateway"] = str(ipaddress.IPv4Address(g))
+            cfg["dns"] = [str(ipaddress.ip_address(d))
+                          for d in self.e_dns.get_text().replace(",", " ").split()]
+        except ValueError as e:
+            self.e_info.set_text("Invalid: %s" % e)
+            return
+        try:
+            write_override(self.iface, cfg)
+        except OSError as e:
+            self.e_info.set_text("Could not write: %s" % e)
+            return
+        ok = apply_network(self.iface)
+        self.e_info.set_text("Saved and applied." if ok else
+                             "Saved; networkctl reconfigure failed.")
+        keyboard(False)
+
+    def reset(self):
+        try:
+            os.remove(override_path(self.iface))
+        except FileNotFoundError:
+            pass
+        apply_network(self.iface)
+        self.back()
+
+    def back(self):
+        keyboard(False)
+        self.stack.set_visible_child_name("list")
+        self.refresh()
+
+
+# --------------------------------------------------------------------------
+
+class App(Gtk.Application):
+    def __init__(self, flags):
+        super().__init__(application_id="local.s8.Settings", flags=flags)
+        self.win = None
+
+    def do_activate(self):
+        if self.win:
+            self.win.present()
+            return
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.win = Gtk.ApplicationWindow(application=self, title="Settings")
+        self.win.set_default_size(480, 900)
+        nb = Gtk.Notebook()
+        pages = [("Display", DisplayPage()), ("Wi-Fi", WifiPage()),
+                 ("Network", NetworkPage())]
+        for name, page in pages:
+            nb.append_page(page, Gtk.Label(label=name))
+        nb.connect("switch-page", lambda nb, page, n: page.refresh())
+        self.win.add(nb)
+        self.win.connect("destroy", lambda *a: keyboard(False))
+        self.win.show_all()
+        pages[0][1].refresh()
+
+
+def main():
+    rt = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    if "DBUS_SESSION_BUS_ADDRESS" not in os.environ and os.path.exists(rt + "/bus"):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s/bus" % rt
+    # Single instance through the session bus when there is one.
+    flags = Gio.ApplicationFlags.FLAGS_NONE
+    if "DBUS_SESSION_BUS_ADDRESS" not in os.environ:
+        flags = Gio.ApplicationFlags.NON_UNIQUE
+    App(flags).run(None)
+
+
+if __name__ == "__main__":
+    main()
