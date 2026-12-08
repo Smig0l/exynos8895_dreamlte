@@ -16,7 +16,9 @@ aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-file
 # GPU userspace (HANDOFF-GPU.md §0.2): the Exynos8895 G71 reports product
 # ID 0x60a0, which Mesa <= 25.2 (trixie has 25.0) does not match: take Mesa
 # from trixie-backports. mesa-vulkan-drivers = PanVK (experimental on G71).
-MESA="libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers"
+# libglx-mesa0 too: mesa-utils-bin pulls it in later, and the trixie one
+# needs the trixie mesa-libgallium (apt then fails on the version clash).
+MESA="libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgbm1 mesa-vulkan-drivers"
 
 # Desktop (HANDOFF-GPU.md §0.2e): sway on the zero-copy panel KMS driver
 # (HANDOFF-DISPLAY.md, patch 0040; simpledrm if it is off), rendered by

@@ -1,10 +1,11 @@
 #!/bin/sh
 # Turn out/debian-rootfs.tar into a Debian root for the internal UFS
 # USERDATA partition, with no SD card and no script on the phone:
-#   out/userdata.img          sparse ext4 image: flash it in Download mode
-#                             (heimdall --USERDATA, or Odin)        [route A]
+#   out/userdata.img          sparse ext4 image: write it from TWRP with
+#                             scripts/twrp-write-userdata.sh  [route A]
+#                             (Download mode failed so far)    [route B]
 #   out/debian-ufs-rootfs.tar the same tree as a tar: unpack it into /data
-#                             from TWRP                             [route B]
+#                             from TWRP                        [route C]
 #
 # Usage: sh scripts/make-ufs-image.sh
 # Env:

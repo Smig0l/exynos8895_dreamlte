@@ -257,6 +257,7 @@ adds a Signed-off-by.
 | `scripts/install-wifi-firmware.sh` | Installs the phone's BCM4361 firmware under brcmfmac's file names (`NVRAM=<file>` if the CID is unknown) |
 | `scripts/fetch-stock-fw.sh` | Downloads the official SM-G950F firmware with samloader and runs `extract-stock-fw.sh` on its AP file. See [Inputs from the official firmware](#inputs-from-the-official-firmware) |
 | `scripts/extract-stock-fw.sh` | Takes `boot.img` and the Wi-Fi blobs out of an official `AP_*.tar.md5` (no root, no phone). Tested with G950FXXUCDZE7 |
+| `scripts/twrp-write-userdata.sh` | Writes `out/userdata.img` (and with `BOOT=` a boot image) from TWRP over adb in 256 MiB chunks, sha256-checked on the phone, resumable. Route A of step 6 |
 | `scripts/build-heimdall.sh` | Builds heimdall v2.2.2 (Grimler's fork, command line only) → `out/tools/heimdall` |
 | `scripts/rootfs-files/brcmfmac-bind.service` | Re-binds brcmfmac once the rootfs (and firmware) is mounted |
 | `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
@@ -365,9 +366,10 @@ above:
 
 ### Phone
 
-- SM-G950F with an **unlocked bootloader** (OEM unlock). Nothing else is
-  needed on the phone for route A of step 6 (Download mode). **TWRP** is
-  used by route B and by the tested route (SD card, then step 8).
+- SM-G950F with an **unlocked bootloader** (OEM unlock) and **TWRP**:
+  route A of step 6 (TWRP + adb, tested) needs nothing else, not even a
+  working screen or an SD card. Download mode alone (route B) only got
+  BOOT flashed so far.
 - Samsung's **official SM-G950F firmware**, downloaded by
   `scripts/fetch-stock-fw.sh`: it provides the `boot.img` template (header
   and DTBH section are reused for every image built here) and the Wi-Fi
@@ -392,11 +394,37 @@ sh scripts/fetch-stock-fw.sh                   # official firmware → repack/bo
 sh scripts/repack.sh repack/boot.img           # → out/new-boot.img
 sudo sh scripts/build-rootfs.sh                # → out/debian-rootfs.tar
 CID=<your cid> sh scripts/make-ufs-image.sh    # → out/userdata.img
-# phone in Download mode:
-samloader flash -p BOOT out/new-boot.img -p USERDATA out/userdata.img
+# phone in TWRP (adb lists it as "recovery"):
+BOOT=out/new-boot.img sh scripts/twrp-write-userdata.sh && adb reboot
 ```
 
 Details: firmware (step 5), install routes (step 6), SD card (step 8).
+
+`--with-vendor` is needed only on the machine that builds the kernel:
+`build-all.sh` takes the ACPM DVFS plugin
+(`vendor-kernel/firmware/exynos8895_acpm_dvfs.fw.ihex`) from it. Nothing
+on the phone depends on it.
+
+**Another phone.** The kernel and the root tar are the same for every
+SM-G950F; three things are per unit:
+
+- **EFS backup first**: in TWRP over adb, no screen needed
+  (`adb exec-out 'dd if=/dev/block/sda3' > EFS.img`, then compare
+  `sha256sum` on both sides; check the partition name in
+  `/sys/class/block/sda3/uevent`).
+- **Wi-Fi CID**: `adb shell cat /data/vendor/conn/.cid.info` in TWRP, then
+  `make-ufs-image.sh` again with it. Both phones tested so far have
+  `semco_sem_r02j_e32_b0`.
+- **GPU fuse**: patch 0036 powers all 20 shader cores, as on the units
+  tested, where the dead-core fuse is 0. Check after the first boot that
+  the word at 0x1000A024 (0x1000903C if the chipid lot at 0x10000004 bits
+  [19:0] is 0x3A8D3) has bits [27:8] clear; see HANDOFF-GPU.md, "Fused-off
+  shader cores".
+
+A stock boot.img of that phone (`adb exec-out 'dd if=/dev/block/sda7'`)
+can serve as the `repack.sh` template, so the image matches its
+bootloader. The root password is the default `s8debian` unless
+`build-rootfs.sh` ran with `ROOTPW=`.
 
 ## Getting the sources
 
@@ -546,8 +574,8 @@ needed):
 
 ```sh
 CID=semco_sem_r02j_e32_b0 sh scripts/make-ufs-image.sh   # or NVRAM=..., see step 5
-#   → out/userdata.img          sparse ext4 image   (route A)
-#   → out/debian-ufs-rootfs.tar the same tree, tar  (route B)
+#   → out/userdata.img          sparse ext4 image   (routes A, B)
+#   → out/debian-ufs-rootfs.tar the same tree, tar  (route C)
 ```
 
 The script adds what differs from the SD root: fstab by
@@ -556,28 +584,65 @@ requires, the Wi-Fi firmware, and `s8-growfs.service`, which grows the
 filesystem from the image size (`SIZE=4G` by default) to the whole
 partition on first boot.
 
-#### Route A: Download mode (samloader or heimdall), no TWRP needed
+#### Route A: TWRP + adb, image written in checked chunks (tested)
 
-> **Status: untested.** Not yet tried whether this phone's Download mode
-> takes a sparse image for USERDATA. If it refuses, use route B; a failed
-> flash can always be repeated from Download mode.
+> **Status: tested 2026-12-08** on a second SM-G950F (bootloader
+> G950FXXUCDVG4, broken screen, TWRP, no SD card), from WSL2 with the
+> Windows `adb.exe`. No TWRP menus are needed, so it works without a screen.
+
+```sh
+# phone in TWRP (Vol Up + Bixby + Power), adb lists it as "recovery"
+BOOT=out/new-boot.img sh scripts/twrp-write-userdata.sh
+#   from WSL: ADB=/mnt/c/Users/<you>/AppData/Local/Android/Sdk/platform-tools/adb.exe
+adb reboot
+```
+
+The script finds USERDATA and BOOT by partition name, unmounts `/data`,
+converts the image to raw (`out/userdata-raw.img`, 4 GiB) and writes it in
+256 MiB chunks: `adb push` to TWRP's `/tmp` (RAM), `dd` into place,
+sha256 read back on the phone. About 19 s per chunk, 5 min in all. If the
+connection drops it prints the chunk to resume from
+(`sh scripts/twrp-write-userdata.sh <n>`).
+
+Two things that failed on the way, and why the script avoids them:
+
+- **WSL2 + usbipd** drops long transfers (`vhci_hcd: urb->status -104`,
+  `connection closed`); afterwards adb moved about 90 KiB/s. The Windows
+  `adb.exe` (Android SDK platform-tools) has no such problem: unbind the
+  phone from usbipd first (`usbipd detach` + `usbipd unbind`, as
+  Administrator).
+- **`adb exec-in 'dd of=...'`** loses the end of the stream with TWRP's
+  adbd (64 MiB sent, 135 KiB missing, no error). `adb push` is checked
+  by adb itself.
+
+#### Route B: Download mode (samloader, heimdall, Odin): failed for USERDATA
+
+> **Status: failed 2026-12-08** on the second phone (G950FXXUCDVG4). Flashing
+> **BOOT alone works** (Odin: PASS); USERDATA did not:
+>
+> - samloader and heimdall over WSL2/usbipd: the handshake passes, then the
+>   phone never answers (`Failed to receive PIT file size`, `Failed to
+>   receive session total bytes response`). Every failure leaves Download
+>   mode hung until a forced restart (Vol Down + Bixby + Power ~10 s).
+>   Probably usbipd again (see route A); not tried from native Linux.
+> - Odin 3.14 on Windows, `AP_debian.tar`: `boot.img` written, then
+>   `userdata.img` **FAIL**. After a failed flash the bootloader starts
+>   nothing but Download mode (not even TWRP) until a flash succeeds: an AP
+>   tar with only `boot.img` (`tar -H ustar -cf AP_boot.tar boot.img`)
+>   passed and cleared it.
 
 ```sh
 # phone off, then Vol Down + Bixby + Power, Vol Up to continue
-# (WSL2: usbipd attach the Download-mode device, it has a new bus ID)
-samloader print-pit | grep -E 'BOOT|USERDATA'     # optional: partition names
-samloader flash -p BOOT out/new-boot.img -p USERDATA out/userdata.img
-# or with heimdall (out/tools/heimdall if built from source):
-heimdall flash --BOOT out/new-boot.img --USERDATA out/userdata.img
+samloader flash -p BOOT out/new-boot.img                 # BOOT only
+# heimdall flash --BOOT out/new-boot.img                 # same, with heimdall
 ```
 
-Windows without WSL: `ODIN=1 sh scripts/make-ufs-image.sh` also writes
-`out/AP_debian.tar` (`boot.img` + `userdata.img`) for Odin's AP slot.
-Download mode must accept unofficial images (OEM unlock on, the same
-condition as for flashing TWRP). The phone reboots into Debian; the first
-boot grows the filesystem.
+`ODIN=1 sh scripts/make-ufs-image.sh` still writes `out/AP_debian.tar`
+(`boot.img` + `userdata.img`) for Odin's AP slot, should another firmware
+take the image. Download mode needs OEM unlock on, the same condition as
+for flashing TWRP.
 
-#### Route B: TWRP (fallback)
+#### Route C: TWRP, unpack the tar (untested)
 
 ```sh
 # TWRP: Wipe → Format Data → type "yes"   (new ext4 on USERDATA)
