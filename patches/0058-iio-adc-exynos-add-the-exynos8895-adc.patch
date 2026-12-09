@@ -1,0 +1,133 @@
+iio: adc: exynos: add the Exynos8895 ADC
+
+The Exynos8895 general-purpose ADC (Samsung's vendor "exynos-adc-v3")
+uses the ADC_V2 control registers but:
+
+  - leaves reset by writing SOFT_NON_RESET (CON1 bit 1) after the soft
+    reset, and runs with conversion time 6 and no OSEL/ESEL/HIGHF;
+  - returns the result at offset 0x08 (bit 31 = valid, 12-bit value);
+    0x0C holds the sum of 64 samples instead;
+  - has 12 channels.
+
+Add a dat_offset to the variant data for the result register and the
+compatible samsung,exynos8895-adc. Checked by hand on a Galaxy S8 with
+/dev/mem: the sequence converts channels 0-5 and the values match the
+board's thermistors.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/Documentation/devicetree/bindings/iio/adc/samsung,exynos-adc.yaml b/Documentation/devicetree/bindings/iio/adc/samsung,exynos-adc.yaml
+index def879f..ad85733 100644
+--- a/Documentation/devicetree/bindings/iio/adc/samsung,exynos-adc.yaml
++++ b/Documentation/devicetree/bindings/iio/adc/samsung,exynos-adc.yaml
+@@ -18,6 +18,7 @@ properties:
+           - samsung,exynos3250-adc
+           - samsung,exynos4212-adc                # Exynos4212 and Exynos4412
+           - samsung,exynos7-adc
++          - samsung,exynos8895-adc
+           - samsung,s3c6410-adc
+           - samsung,s5pv210-adc
+       - items:
+diff --git a/drivers/iio/adc/exynos_adc.c b/drivers/iio/adc/exynos_adc.c
+index c1a0061..bad7198 100644
+--- a/drivers/iio/adc/exynos_adc.c
++++ b/drivers/iio/adc/exynos_adc.c
+@@ -70,6 +70,7 @@
+ 
+ /* Bit definitions for ADC_V2 */
+ #define ADC_V2_CON1_SOFT_RESET	(1u << 2)
++#define ADC_V2_CON1_SOFT_NON_RESET	(1u << 1)
+ 
+ #define ADC_V2_CON2_OSEL	(1u << 10)
+ #define ADC_V2_CON2_ESEL	(1u << 9)
+@@ -79,6 +80,7 @@
+ #define ADC_V2_CON2_ACH_MASK	0xF
+ 
+ #define MAX_ADC_V2_CHANNELS		10
++#define MAX_EXYNOS8895_ADC_CHANNELS	12
+ #define MAX_ADC_V1_CHANNELS		8
+ #define MAX_EXYNOS3250_ADC_CHANNELS	2
+ #define MAX_EXYNOS4212_ADC_CHANNELS	4
+@@ -128,6 +130,7 @@ struct exynos_adc_data {
+ 	bool needs_adc_phy;
+ 	int phy_offset;
+ 	u32 mask;
++	int dat_offset;		/* conversion result register; 0: ADC_V1_DATX */
+ 
+ 	void (*init_hw)(struct exynos_adc *info);
+ 	void (*exit_hw)(struct exynos_adc *info);
+@@ -387,6 +390,43 @@ static void exynos_adc_exynos7_init_hw(struct exynos_adc *info)
+ 	writel(1, ADC_V2_INT_EN(info->regs));
+ }
+ 
++/*
++ * Exynos8895: soft reset, then take the block out of reset with bit 1
++ * (vendor exynos_adc_v3_init_hw), conversion time 6, no OSEL/ESEL/HIGHF.
++ */
++static void exynos_adc_exynos8895_init_hw(struct exynos_adc *info)
++{
++	writel(ADC_V2_CON1_SOFT_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON1_SOFT_NON_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON2_C_TIME(6), ADC_V2_CON2(info->regs));
++
++	/* Enable interrupts */
++	writel(1, ADC_V2_INT_EN(info->regs));
++}
++
++static void exynos_adc_exynos8895_exit_hw(struct exynos_adc *info)
++{
++	u32 con2;
++
++	con2 = readl(ADC_V2_CON2(info->regs));
++	con2 &= ~ADC_V2_CON2_C_TIME(7);
++	writel(con2, ADC_V2_CON2(info->regs));
++
++	/* Disable interrupts */
++	writel(0, ADC_V2_INT_EN(info->regs));
++}
++
++static const struct exynos_adc_data exynos8895_adc_data = {
++	.num_channels	= MAX_EXYNOS8895_ADC_CHANNELS,
++	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
++	.dat_offset	= 0x08,
++
++	.init_hw	= exynos_adc_exynos8895_init_hw,
++	.exit_hw	= exynos_adc_exynos8895_exit_hw,
++	.clear_irq	= exynos_adc_v2_clear_irq,
++	.start_conv	= exynos_adc_v2_start_conv,
++};
++
+ static const struct exynos_adc_data exynos7_adc_data = {
+ 	.num_channels	= MAX_ADC_V1_CHANNELS,
+ 	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
+@@ -419,6 +459,9 @@ static const struct of_device_id exynos_adc_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7-adc",
+ 		.data = &exynos7_adc_data,
++	}, {
++		.compatible = "samsung,exynos8895-adc",
++		.data = &exynos8895_adc_data,
+ 	},
+ 	{ }
+ };
+@@ -487,7 +530,10 @@ static irqreturn_t exynos_adc_isr(int irq, void *dev_id)
+ 	u32 mask = info->data->mask;
+ 
+ 	/* Read value */
+-	info->value = readl(ADC_V1_DATX(info->regs)) & mask;
++	if (info->data->dat_offset)
++		info->value = readl(info->regs + info->data->dat_offset) & mask;
++	else
++		info->value = readl(ADC_V1_DATX(info->regs)) & mask;
+ 
+ 	/* clear irq */
+ 	if (info->data->clear_irq)
+@@ -538,6 +584,8 @@ static const struct iio_chan_spec exynos_adc_iio_channels[] = {
+ 	ADC_CHANNEL(7, "adc7"),
+ 	ADC_CHANNEL(8, "adc8"),
+ 	ADC_CHANNEL(9, "adc9"),
++	ADC_CHANNEL(10, "adc10"),
++	ADC_CHANNEL(11, "adc11"),
+ };
+ 
+ static int exynos_adc_probe(struct platform_device *pdev)

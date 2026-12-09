@@ -74,8 +74,9 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    gauge as power supplies, a charge limit (`charge_control_*_threshold`,
    80 % → 75 % by default), and the RGB notification LED with Android's
    colours (`s8-ledd`). See [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md).
-   Still open: battery temperature (thermistor on an AP ADC), interrupts
-   instead of polling, cable type detection.
+   Battery temperature: patches 0058-0060 (AP ADC thermistors, charging
+   paused outside 0-50 °C), tested on hardware (HANDOFF-BATTERY.md).
+   Still open: interrupts instead of polling, cable type detection.
 3. ~~**USB-C dock / multiport adapter: USB host, keyboard + mouse, Ethernet,
    PD charging.**~~ Done 2026-12-07 (without HDMI): the S2MM005 Type-C/PD
    chip has a mainline-style driver that switches dwc3 between gadget (NCM to

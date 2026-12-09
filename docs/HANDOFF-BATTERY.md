@@ -215,3 +215,60 @@ First boot, docked at 93 %:
 - **Fuel gauge model** is the one Android/S-Boot loaded; the driver does
   not reload it after a battery disconnect.
 - Haptics (vibrator) and the MUIC are not used.
+
+## Battery temperature (2026-12-09, patches 0058-0060, tested on phone 2: kernel #62)
+
+The thermistors are on the AP's general-purpose ADC (0x15B70000, SPI 104,
+vendor `samsung,exynos-adc-v3`), not on the MAX77865. Vendor battery DT
+(all dreamlte revisions): channel 1 = battery (`adc-temp`), 3 = next to the
+charger (`adc-chg-temp`), 4 = wireless coil; channel 0 is the AP board
+thermistor, 2 the PA. One table for all (`battery,temp_table_adc/_data`):
+ADC 294 → 90 °C … 3686 → −20 °C.
+
+By hand with devmem (kernel #60, docked, charging, kiosk running): CON1 = 4,
+then 2 (out of reset), CON2 = 0x60 | channel, INT_ST = 1, CON1 = 3 (start),
+result at +0x08 (bit 31 valid, 12 bits; +0x0C = sum of 64 samples). Channel 1
+read 969 ≈ **52 °C** and channel 3 547 ≈ **71 °C**, while the battery was
+still charging. The vendor stops charging at 50 °C (resumes below 45 °C) and
+cuts the charge input above 46 °C at the charger thermistor.
+
+The fuel gauge Temp register (0x08) read 26.9 °C, but Config (0x1D) = 0x0314
+has TEX (bit 8) set: the host writes that value, so it was stale.
+
+| Patch | What |
+|---|---|
+| 0058 | exynos_adc: `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
+| 0059 | DT: ADC node with a 400 MHz fixed stand-in clock (CMU_BUSC has no driver; claiming CMU_TOP `gout_cmu_busc_bus` would gate the BUSC bus on release), `generic-adc-thermal` sensors on channels 1 and 3 with the vendor table, zones `battery-thermal` (hot 50 °C) and `charger-thermal` (hot 46 °C), `maxim,battery-thermal-zone` on the PMIC |
+| 0060 | max77865: `temp` (0.1 °C) and `health` from the zone; charging paused outside 0-50 °C, resumes at 5-45 °C (vendor `temp_*_normal`); the temperature is written to the fuel gauge (TEX) every poll |
+
+Config: IIO, EXYNOS_ADC, GENERIC_ADC_THERMAL (and the defconfig IIO drivers
+that come back with IIO are disabled again).
+
+Image: `out/new-boot-phone2-battemp.img` (md5 d4a15424a36a32151df76562786cdd4d),
+0001-0060, also at `/root/` on phone 2. Fallback: `new-boot-phone2-power4.img` (#60).
+
+Test plan (each ≤60 s):
+1. `dmesg | grep -iE "adc|thermal|max77865"`: ADC probes, "battery temperature from battery-thermal, also written to the fuel gauge".
+2. `cat /sys/class/thermal/thermal_zone*/type` has battery-thermal and charger-thermal; their temps agree with the devmem reading (~52 / ~71 °C docked).
+3. `cat /sys/class/power_supply/max77865-battery/{temp,health,status}`: above 50 °C health Overheat, status Not charging, dmesg "charging paused".
+4. Fuel gauge Temp register follows: `i2cget -f -y 2 0x36 0x08 w`.
+5. Cold check of the table: after a cool-down, the battery reads near room temperature.
+
+**Results on phone 2, kernel #62** (docked, kiosk on the TV):
+
+| Step | Result |
+|---|---|
+| 1. Boot log | ADC probes (dummy vdd supply, fine); "battery temperature from battery-thermal, also written to the fuel gauge"; at 6 s "battery at 52 C: charging paused" |
+| 2. Zones | battery-thermal 51.8 °C, charger-thermal 69.9 °C (raw 973 / 559, same as the devmem reading); hwmon `battery_thermal`, `charger_thermal`; IIO devices for the ADC and both sensors |
+| 3. Battery supply | temp 518, health Overheat, status Not charging, battery current 0 (system runs from the input) |
+| 4. Fuel gauge Temp | 0x33a4 = 51.6 °C, then 51.3 °C 6 s later: follows the zone |
+| Resume path | `emul_temp` 40 °C on battery-thermal: "charging resumed", health Good, +565 mA; emulation off: paused again at 51 °C within one poll |
+| 5. Cool-down | not done (needs the battery to cool for a long time) |
+| Regressions | Firefox on DP-1, 12 domains off, 0 DECON2 underruns, 0 failed units |
+
+While docked with the kiosk the battery sits above 50 °C, so it will not
+charge until it cools below 45 °C; the system still runs from the adapter.
+
+Still open: the charger-temperature input limit (vendor `chg_high_temp`
+46 °C → lower input current), s8-ledd showing "too hot", the wireless coil
+and AP thermistors.

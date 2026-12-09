@@ -1,0 +1,225 @@
+power: supply: max77865: battery temperature and charging limits
+
+Read the battery temperature from the thermal zone named by the PMIC
+node's maxim,battery-thermal-zone (the thermistor sits on an AP ADC, not
+on the fuel gauge). Report it as temp (0.1 C) and health, and pause
+charging outside 0-50 C, resuming between 5 and 45 C: the vendor's
+normal-mode limits (battery,temp_*_normal). The fuel gauge on this phone
+has Config.TEX set (temperature written by the host) and held a stale
+26.9 C; write the measured value to its Temp register every poll, as the
+vendor fuel gauge driver does, so its temperature compensation works.
+
+Found while docked: the battery read 52 C and kept charging.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index fab4f26..216dfff 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -16,8 +16,11 @@
+  * bootloader's settings stay until userspace writes new ones. It polls
+  * every few seconds (no interrupts yet) and kicks the charger watchdog.
+  *
+- * Battery temperature on this phone is a thermistor on an AP ADC, not on
+- * the fuel gauge, so no temperature is reported.
++ * Battery temperature comes from a thermistor on an AP ADC, read through a
++ * thermal zone named by the PMIC node's "maxim,battery-thermal-zone".
++ * Outside 0-50 C charging pauses, and resumes between 5 and 45 C (the
++ * vendor's normal-mode limits). The temperature is also written to the
++ * fuel gauge when it expects it from the host (Config.TEX).
+  *
+  * Register meanings from Samsung's vendor kernel
+  * (drivers/battery_v2/max77865_{charger,fuelgauge}.c).
+@@ -29,10 +32,12 @@
+ #include <linux/mfd/max77865.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
++#include <linux/thermal.h>
+ #include <linux/workqueue.h>
+ 
+ #define POLL_INTERVAL		(5 * HZ)
+@@ -43,6 +48,13 @@
+ #define FG_VOLT_UV(raw)		((int)div_u64((u64)(raw) * 78125, 1000))
+ #define FG_TIME_S(raw)		((int)((raw) * 5625 / 1000))	/* 5.625 s/LSB */
+ #define FG_STATUS_BST		BIT(3)		/* battery absent */
++#define FG_CONFIG_TEX		BIT(8)		/* Temp register written by host */
++
++/* Battery temperature limits for charging, 0.1 C (vendor *_normal values) */
++#define TEMP_HOT		500
++#define TEMP_HOT_RESUME		450
++#define TEMP_COLD		0
++#define TEMP_COLD_RESUME	50
+ 
+ /* DETAILS_00 */
+ #define CHGIN_DTLS_MASK		GENMASK(6, 5)
+@@ -102,6 +114,13 @@ struct max77865_charger {
+ 	/* USB OTG: the charger boosts the battery to VBUS (5 V out) */
+ 	bool otg_on;
+ 
++	/* battery temperature (0.1 C), from a thermal zone */
++	const char *tz_name;
++	bool fg_tex;		/* fuel gauge wants the temperature from us */
++	bool temp_valid;
++	int temp;
++	bool temp_blocked;	/* charging paused: too hot or too cold */
++
+ 	/* last reported state, to send uevents on changes */
+ 	int last_online;
+ 	int last_status;
+@@ -199,6 +218,45 @@ static int max77865_set_charge_enable(struct max77865_charger *c, bool en)
+ 				  CNFG_00_CHG, en ? CNFG_00_CHG : 0);
+ }
+ 
++/*
++ * Read the battery zone and update the temperature block. Called with
++ * c->lock held. The zone is looked up on every poll: the thermistor driver
++ * may probe after this one.
++ */
++static void max77865_update_temp(struct max77865_charger *c)
++{
++	struct thermal_zone_device *tz;
++	bool blocked = c->temp_blocked;
++	int mc, t;
++
++	if (!c->tz_name)
++		return;
++
++	tz = thermal_zone_get_zone_by_name(c->tz_name);
++	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &mc)) {
++		c->temp_valid = false;
++		return;
++	}
++
++	t = mc / 100;
++	c->temp = t;
++	c->temp_valid = true;
++
++	if (t >= TEMP_HOT || t <= TEMP_COLD)
++		blocked = true;
++	else if (t <= TEMP_HOT_RESUME && t >= TEMP_COLD_RESUME)
++		blocked = false;
++	if (blocked != c->temp_blocked)
++		dev_warn(c->dev, "battery at %d C: charging %s\n", mc / 1000,
++			 blocked ? "paused" : "resumed");
++	c->temp_blocked = blocked;
++
++	/* Temp register: 1/256 C per LSB, signed */
++	if (c->fg_tex)
++		regmap_write(c->fg, MAX77865_FG_REG_TEMP,
++			     (u16)(s16)(mc * 256 / 1000));
++}
++
+ /* Called with c->lock held. */
+ static void max77865_apply_limit(struct max77865_charger *c)
+ {
+@@ -222,6 +280,9 @@ static void max77865_apply_limit(struct max77865_charger *c)
+ 		c->limited = false;
+ 	}
+ 
++	if (c->temp_blocked)
++		want = false;
++
+ 	/*
+ 	 * The vendor setup disables the charger's own restart after "done";
+ 	 * restart it by hand, as Samsung's battery driver does.
+@@ -243,20 +304,24 @@ static void max77865_work(struct work_struct *work)
+ 	struct max77865_charger *c = container_of(work, struct max77865_charger,
+ 						  work.work);
+ 	int online, status, cap;
++	bool blocked;
+ 
+ 	/* Charger watchdog (if S-Boot enabled it): kick it. */
+ 	regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_06,
+ 			   CNFG_06_WDTCLR, CNFG_06_WDTCLR);
+ 
+ 	mutex_lock(&c->lock);
++	blocked = c->temp_blocked;
++	max77865_update_temp(c);
+ 	max77865_apply_limit(c);
++	blocked = blocked != c->temp_blocked;
+ 	mutex_unlock(&c->lock);
+ 
+ 	online = max77865_online(c);
+ 	status = max77865_status(c);
+ 	cap = max77865_capacity(c);
+ 	if (online != c->last_online || status != c->last_status ||
+-	    cap != c->last_capacity) {
++	    cap != c->last_capacity || blocked) {
+ 		bool online_changed = online != c->last_online;
+ 
+ 		c->last_online = online;
+@@ -415,6 +480,8 @@ static const struct power_supply_desc max77865_chg_desc = {
+ 
+ static enum power_supply_property max77865_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+@@ -449,6 +516,21 @@ static int max77865_bat_get_property(struct power_supply *psy,
+ 			return ret;
+ 		val->intval = ret;
+ 		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		if (!READ_ONCE(c->temp_valid))
++			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
++		else if (!READ_ONCE(c->temp_blocked))
++			val->intval = POWER_SUPPLY_HEALTH_GOOD;
++		else if (READ_ONCE(c->temp) > TEMP_COLD_RESUME)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else
++			val->intval = POWER_SUPPLY_HEALTH_COLD;
++		return 0;
++	case POWER_SUPPLY_PROP_TEMP:
++		if (!READ_ONCE(c->temp_valid))
++			return -ENODATA;
++		val->intval = READ_ONCE(c->temp);
++		return 0;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		ret = max77865_fg_read(c, MAX77865_FG_REG_STATUS, &raw);
+ 		if (ret)
+@@ -715,6 +797,18 @@ static int max77865_charger_probe(struct platform_device *pdev)
+ 
+ 	max77865_dump(c);
+ 
++	/* Battery thermistor: a thermal zone named in the PMIC node (optional) */
++	if (pdev->dev.parent->of_node &&
++	    !of_property_read_string(pdev->dev.parent->of_node,
++				     "maxim,battery-thermal-zone", &c->tz_name)) {
++		unsigned int cfg_reg;
++
++		c->fg_tex = !max77865_fg_read(c, MAX77865_FG_REG_CONFIG, &cfg_reg) &&
++			    (cfg_reg & FG_CONFIG_TEX);
++		dev_info(dev, "battery temperature from %s%s\n", c->tz_name,
++			 c->fg_tex ? ", also written to the fuel gauge" : "");
++	}
++
+ 	ret = max77865_unlock(c);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "charger not responding\n");
+diff --git a/include/linux/mfd/max77865.h b/include/linux/mfd/max77865.h
+index 5daa48b..3c62aea 100644
+--- a/include/linux/mfd/max77865.h
++++ b/include/linux/mfd/max77865.h
+@@ -44,12 +44,14 @@
+ #define MAX77865_FG_REG_STATUS		0x00
+ #define MAX77865_FG_REG_REPCAP		0x05
+ #define MAX77865_FG_REG_REPSOC		0x06
++#define MAX77865_FG_REG_TEMP		0x08
+ #define MAX77865_FG_REG_VCELL		0x09
+ #define MAX77865_FG_REG_CURRENT		0x0a
+ #define MAX77865_FG_REG_AVGCURRENT	0x0b
+ #define MAX77865_FG_REG_TTE		0x11
+ #define MAX77865_FG_REG_CYCLES		0x17
+ #define MAX77865_FG_REG_DESIGNCAP	0x18
++#define MAX77865_FG_REG_CONFIG		0x1d
+ #define MAX77865_FG_REG_AVGVCELL	0x19
+ #define MAX77865_FG_REG_TTF		0x20
+ #define MAX77865_FG_REG_FULLCAPREP	0x35
