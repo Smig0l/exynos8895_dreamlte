@@ -915,6 +915,21 @@ not settled):**
   DP-1 at 1080p: **GPU 6.0 W** (GPU 326 MHz, MIF 1098 MHz, 1.9 cores) vs
   **software 5.1 W** (MIF 676, 1.9 cores). GPU rendering costs ~0.9 W and
   still draws some shadows/glows as solid boxes.
+- **Where the kiosk CPU goes (#62, 2026-12-09):** Firefox hidden (window
+  on another workspace) drops from ~240 % to 12 %: the page's scripts are
+  cheap, the cost is drawing. The WebRender profiler HUD
+  (`gfx.webrender.debug.profiler`) showed ~12 fps continuously, ~150 ms
+  CPU per frame (Renderer ~50-60 ms, scene/display list ~25 ms), only ~4
+  picture tiles re-rasterized per frame: the page never stops changing, so
+  Firefox draws as fast as the CPU allows and the 30 fps cap never applies.
+  720p instead of 1080p and 1080p30 changed little. (Tests of reduced
+  motion, CSS animations off, blur/shadows off, frame_rate 10/2, Wayland
+  vsync off and the native compositor were contaminated: **prefs removed
+  from user.js stay in prefs.js**; reset them with explicit defaults.)
+- **Firefox on the little cores** (`taskset -a -p 0xe1` = cpu0,5-7, all
+  Firefox processes), clean A/B, 30 s each: **5.40 W → 4.22 W**, big
+  probes 87-94 → 78-82 °C. Firefox gets fewer frames per second, which a
+  dashboard does not need.
 - Bigger levers: fewer frames (`layout.frame_rate`), reduced motion if
   the page honours it, a big-core frequency cap for the kiosk (pinned
   cpufreq saved ~0.7 W earlier), or changing the page.

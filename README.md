@@ -790,8 +790,12 @@ to back; Firefox uses ~1.9 cores either way, the busy GPU pulls the memory
 bus to ~1.1 GHz). Details in HANDOFF-CPU.md §0.10.
 The TV runs at 1920×1080 (`output DP-1 mode` in `kiosk.conf`, overriding
 the settings applet). Firefox is capped at 30 fps (`layout.frame_rate`).
-Most of the CPU load is the page's own repainting (a large cross-fading
-panel), not the resolution or the renderer.
+Most of the CPU load is the page's own repainting: the page never stops
+changing, so Firefox draws nonstop (about 12 fps, ~150 ms of CPU per frame)
+and the 30 fps cap never applies; resolution and renderer change little.
+Firefox therefore runs on the four little (A53) cores (`taskset -c 0,5-7`,
+`S8_KIOSK_CPUS` in `/etc/default/s8-kiosk`, empty = all cores): 4.2 W
+instead of 5.4 W, big cores 6-12 °C cooler.
 
 **Panel off with the TV:** `s8-panel-auto` (started by sway) turns the
 internal panel off while `DP-1` is connected (sway `output DSI-1 power

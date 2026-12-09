@@ -3,6 +3,7 @@
 # Started by sway (/etc/s8/kiosk.conf, included from /etc/s8/sway.conf).
 # Firefox is started again if it exits or crashes, as long as sway runs.
 # Other page or display: S8_KIOSK_URL=https://... or S8_KIOSK_OUTPUT=DSI-1
+# CPUs for Firefox: S8_KIOSK_CPUS (default the four A53 little cores).
 # in /etc/default/s8-kiosk
 
 [ -f /etc/default/s8-kiosk ] && . /etc/default/s8-kiosk
@@ -47,12 +48,22 @@ done
 # Open on the TV (DP-1) when there is one: wait up to 30 s for it, then
 # focus it so Firefox maps there. Without a TV it stays on the panel.
 OUTPUT=${S8_KIOSK_OUTPUT:-DP-1}
+
+# Firefox on the little cores (logical cpu0 and 5-7, cpufreq policy0): the
+# page keeps Firefox drawing nonstop, and on the A53s the same dashboard
+# costs ~1.2 W less than on the big cores (5.4 -> 4.2 W, big cores 6-12 C
+# cooler). Child processes inherit the mask. Empty = no restriction.
+CPUS=${S8_KIOSK_CPUS-0,5-7}
 on_output() { swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$OUTPUT\""; }
 
 while [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
 	i=0
 	while ! on_output && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
 	on_output && swaymsg focus output "$OUTPUT" >/dev/null
-	firefox-esr --kiosk --no-remote --profile "$PROFILE" "$URL"
+	if [ -n "$CPUS" ]; then
+		taskset -c "$CPUS" firefox-esr --kiosk --no-remote --profile "$PROFILE" "$URL"
+	else
+		firefox-esr --kiosk --no-remote --profile "$PROFILE" "$URL"
+	fi
 	sleep 3
 done
