@@ -810,6 +810,115 @@ with the kiosk; the vendor waits 20 ms between MIF changes), the display
 bandwidth vote (4K30 DP not tested with MIF below 1794), 208/286 MHz,
 VTS/abox/IVA in DT (P1b), a quiet-system measurement.
 
+#### Tests on #59 (2026-12-09 evening, phone 2, battery 50 %, panel off, TV on)
+
+**4K30 with MIF scaling** (`swaymsg output DP-1 mode 3840x2160@30Hz`, link
+HBR2 x2, counter in `/sys/kernel/debug/dri/1/DP-1/exynos_dp_link`):
+
+| Run | MIF | Underruns |
+|---|---|---|
+| 1080p60 kiosk, first 6 min after boot | scaling | 3 (1 at boot) |
+| 4K30 kiosk, 45 s | scaling, read 676 MHz at every sample, 98 switches | 1 (at 39 s) |
+| 4K30 kiosk, 42 s | `min_freq` 1794 MHz, 0 switches | 0 |
+
+676 MHz is enough bandwidth for 4K30 (no steady underruns). The rare single
+underruns appear only while MIF switches, at 1080p too: the likely cause is
+the DRAM switch itself, not bandwidth. Patch (b) (fewer switches) comes
+before a bandwidth vote; the vote is not needed for now.
+
+**Quiet phone** (`/tmp/meas.sh`, §0.10 method, 12 × 2 s after 6 s settle;
+"paused" = every Firefox process SIGSTOPped, sway still drives the TV at
+1080p60):
+
+| State | Battery | ≈ Power | Max zone |
+|---|---|---|---|
+| kiosk running | −1448 mA at 3.82 V | 5.5 W | 94 °C |
+| Firefox paused | −866 mA at 3.85 V | **3.3 W** | 80 °C |
+| paused + MIF pinned 1794 | −955 mA | 3.7 W | 80 °C |
+| paused + core idle off (state1 disabled) | −907 mA | 3.5 W | 78 °C |
+
+- Firefox costs ~2.2 W; MIF scaling saves ~0.35 W quiet (same as under
+  load); per-core idle only ~0.15 W.
+- With Firefox paused the CPUs are ~1 % busy, yet **policy1 (big) sits at
+  1703 MHz** and **MIF switched ~25 times a second** (206 in 8 s): the
+  sugov:0/sugov:1 threads keep changing the CPU OPPs and each change drags
+  MIF along through `required-opps`. More reason for (b).
+- ~3.3 W quiet is mostly static (big cluster never powers down, DP/DECON2,
+  Wi-Fi, rails). Big-cluster power down (P4) and a lower idle big OPP are
+  the candidates; the per-core numbers say core idle alone is small.
+
+#### Patches 0054-0057 (2026-12-09, built, not flashed)
+
+| Patch | What |
+|---|---|
+| 0054 | exynos-pm-domains: `samsung,exynos8895-pd-{abox,iva,vts}`, a vendor step before power-off on a second reg range (abox: PMU 0x2528 bit 16 = 1; iva: 0x136d0028 then 0x136d0000 bit 0 = 0; vts: 0x14001000 bit 0 = 0, wait bit 16), plus the binding |
+| 0055 | DT: pd_abox, pd_iva, pd_vts |
+| 0056 | exynos-bus: `samsung,min-switch-interval-ms` and `samsung,down-hold-ms`; a change that comes too early keeps the rate and a delayed work item runs `update_devfreq()` when it is allowed |
+| 0057 | DT: bus-mif 20 ms interval, 100 ms down-hold |
+
+Image: `out/new-boot-phone2-power4.img` (md5 262cf569d3a4f6a91b185c22c6d92420),
+also at `/root/` on phone 2. Fallback: `new-boot-phone2-power3.img` (#59).
+
+Test plan (each ≤60 s):
+1. Boots, kiosk on the TV; `dmesg | grep -iE "power domain|pre-off|exynos-bus"`: no "pre-off step failed" or "disable failed".
+2. `pm_genpd_summary`: 12 domains off (ABOX, IVA, VTS added).
+3. MIF: transitions per second from `trans_stat`, kiosk and Firefox paused (before: ~3.5/s and ~25/s).
+4. vkmark against #59 (1040): GPU votes still raise MIF at once (increases wait at most 20 ms).
+5. 4K30 underrun run as above (45 s) and `meas.sh` kiosk / paused.
+
+**Results on phone 2, kernel #60 (2026-12-09):**
+
+| Check | #59 | #60 |
+|---|---|---|
+| Boot, dmesg | ok | ok, no pre-off or power-off errors |
+| Domains off (`pm_genpd_summary`) | 9 | **12**; STATUS of ABOX/IVA/VTS (0x16484004/144/1a4) = 0x001C0000 |
+| MIF switches, kiosk | ~3.5/s | **0.25/s** (5 in 20 s) |
+| MIF switches, Firefox paused | ~25/s | **2.65/s** (53 in 20 s) |
+| Underruns, first ~6 min at 1080p | 3 (1 at boot) | **0** |
+| 4K30, 45 s, kiosk | 1, 98 switches | 1 in the first 5 s after the mode set, then 0; 3 switches |
+| Power, kiosk | 5.5 W | 5.4 W |
+| Power, Firefox paused | 3.3 W | 3.25 W |
+
+vkmark (7 scenes × 4 s in the sway session, `PANVK_DEBUG=sync`): 660 with
+the kiosk running, 417 with Firefox paused (GPU stays at 260 MHz → MIF
+421), 758 paused with MIF pinned at 1794. The 1040 of #59 was taken under
+unrecorded conditions, so these don't compare. With the sync debug flag
+vkmark waits on the CPU every frame: the GPU stays at its lowest OPP, its
+vote stays at 421 MHz, and the score follows MIF. That comes from the vote
+tables (0053), not the rate limit: GPU votes raised MIF at once in the
+run (338 → 1014). Open: an A/B on the same command against #59, or a MIF
+floor while a Vulkan/GL client runs.
+
+**Kiosk renderer × TV mode (#60, 2026-12-09, `meas2.sh`, 24 s each, temps
+not settled):**
+
+| Firefox renderer | TV | Power | CPU busy (of 8) | Firefox CPU | GPU avg | MIF avg | Hottest big |
+|---|---|---|---|---|---|---|---|
+| software (kiosk default) | 1080p60 | 5.41 W | 30 % | 220 % | 260 | 676 | 94 °C |
+| software | 4K30 | 5.52 W | 23 % | 180 % | 266 | 704 | 98 °C |
+| GPU (`gfx.webrender.all`) | 4K30 | 5.69 W | 22 % | 155 % | 353 | 1183 | 88 °C |
+| GPU | 1080p60 | 5.02 W | 28 % | 182 % | 306 | 1045 | 90 °C |
+
+- `gfx.webrender.software = false` alone, or no pref, still renders in
+  software (0 ms GPU time in fdinfo, with `profiling` = 1): Firefox ESR
+  blocklists this GPU. Only `gfx.webrender.all = true` puts WebRender on
+  Panfrost. The CPU/GPU comparison of 5af6eae was probably software vs
+  software.
+- All four within ~0.7 W, the noise is ~0.4 W. Firefox needs 1.5-2.2
+  cores in every case: the heat is the page's own work (script, layout,
+  the cross-fading panel), not the renderer or the resolution.
+- **Correction:** after each `pkill` Firefox reopened on the internal
+  panel (workspace 2, DSI-1, powered off), not the TV, so the two GPU rows
+  above (and maybe the 4K CPU row) are not valid. Also `prefs.js` keeps
+  `gfx.webrender.software = true` once set: GPU rendering needs `all` true
+  and `software` false in user.js. Back-to-back with Firefox checked on
+  DP-1 at 1080p: **GPU 6.0 W** (GPU 326 MHz, MIF 1098 MHz, 1.9 cores) vs
+  **software 5.1 W** (MIF 676, 1.9 cores). GPU rendering costs ~0.9 W and
+  still draws some shadows/glows as solid boxes.
+- Bigger levers: fewer frames (`layout.frame_rate`), reduced motion if
+  the page honours it, a big-core frequency cap for the kiosk (pinned
+  cpufreq saved ~0.7 W earlier), or changing the page.
+
 ## 1. Where we are today
 
 (Original study table. Since then: CPU frequency, thermal, EAS and core idle

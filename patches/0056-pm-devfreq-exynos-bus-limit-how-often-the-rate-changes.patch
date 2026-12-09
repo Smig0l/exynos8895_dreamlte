@@ -1,0 +1,143 @@
+PM / devfreq: exynos-bus: limit how often the rate changes
+
+Following cpufreq, Exynos8895's MIF switched about 10 times a second
+under load and about 25 times a second on an idle system (the big
+cluster's schedutil moves around the CPU OPPs that map to different MIF
+minimums). Every switch is an APM firmware call and a DRAM frequency
+change, and the rare DECON2 underruns on the TV came only with switches:
+none in 42 s at 4K30 with MIF pinned, one in 45 s while switching. The
+vendor kernel waits 20 ms between MIF changes.
+
+Add two optional properties:
+
+  samsung,min-switch-interval-ms  no change sooner than this after the
+                                  last one
+  samsung,down-hold-ms            no decrease sooner than this after the
+                                  last change
+
+A change that comes too early keeps the current rate and schedules a
+delayed work item that runs update_devfreq() when it is allowed, so the
+governor asks again with up-to-date inputs. Increases are only subject
+to the short interval.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+index a87befe..9181b2b 100644
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -14,6 +14,7 @@
+ #include <linux/devfreq-event.h>
+ #include <linux/device.h>
+ #include <linux/export.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pm_opp.h>
+@@ -40,6 +41,17 @@ struct exynos_bus {
+ 	struct clk *clk;
+ 	unsigned int ratio;
+ 
++	/*
++	 * Rate limit (DT "samsung,min-switch-interval-ms" and
++	 * "samsung,down-hold-ms"): a change waits until min_interval_ms after
++	 * the last one, a decrease until down_hold_ms after it. The request
++	 * is then re-evaluated from recheck.
++	 */
++	unsigned int min_interval_ms;
++	unsigned int down_hold_ms;
++	ktime_t last_change;
++	struct delayed_work recheck;
++
+ 	struct exynos_bus_voter *voters;
+ 	unsigned int nr_voters;
+ 	const u32 *levels;		/* <voter voter-kHz bus-kHz> triplets */
+@@ -129,15 +141,55 @@ static int exynos_bus_target(struct device *dev, unsigned long *freq, u32 flags)
+ 
+ 	/* Change voltage and frequency according to new OPP level */
+ 	mutex_lock(&bus->lock);
++	if (*freq != bus->curr_freq &&
++	    (bus->min_interval_ms || bus->down_hold_ms)) {
++		s64 since = ktime_ms_delta(ktime_get(), bus->last_change);
++		s64 wait = bus->min_interval_ms - since;
++
++		if (*freq < bus->curr_freq)
++			wait = max_t(s64, wait, bus->down_hold_ms - since);
++		if (wait > 0) {
++			/* keep the current rate, look again when allowed */
++			*freq = bus->curr_freq;
++			mod_delayed_work(system_wq, &bus->recheck,
++					 msecs_to_jiffies(wait));
++			goto out;
++		}
++	}
++
+ 	ret = dev_pm_opp_set_rate(dev, *freq);
+-	if (!ret)
++	if (!ret) {
+ 		bus->curr_freq = *freq;
+-
++		bus->last_change = ktime_get();
++	}
++out:
+ 	mutex_unlock(&bus->lock);
+ 
+ 	return ret;
+ }
+ 
++/* A held-back change is due: let the governor ask again */
++static void exynos_bus_recheck(struct work_struct *work)
++{
++	struct exynos_bus *bus = container_of(to_delayed_work(work),
++					      struct exynos_bus, recheck);
++	struct devfreq *devfreq = READ_ONCE(bus->devfreq);
++
++	if (IS_ERR_OR_NULL(devfreq))
++		return;
++
++	mutex_lock(&devfreq->lock);
++	update_devfreq(devfreq);
++	mutex_unlock(&devfreq->lock);
++}
++
++static void exynos_bus_cancel_recheck(void *data)
++{
++	struct exynos_bus *bus = data;
++
++	cancel_delayed_work_sync(&bus->recheck);
++}
++
+ static int exynos_bus_get_dev_status(struct device *dev,
+ 				     struct devfreq_dev_status *stat)
+ {
+@@ -531,6 +583,10 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	mutex_init(&bus->lock);
+ 	bus->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, bus);
++	INIT_DELAYED_WORK(&bus->recheck, exynos_bus_recheck);
++	of_property_read_u32(np, "samsung,min-switch-interval-ms",
++			     &bus->min_interval_ms);
++	of_property_read_u32(np, "samsung,down-hold-ms", &bus->down_hold_ms);
+ 
+ 	profile = devm_kzalloc_obj(dev, *profile);
+ 	if (!profile)
+@@ -561,6 +617,11 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		goto err;
+ 
++	/* after the devfreq device: devm stops the recheck before removing it */
++	ret = devm_add_action(dev, exynos_bus_cancel_recheck, bus);
++	if (ret < 0)
++		goto err;
++
+ 	ret = exynos_bus_add_voters(bus);
+ 	if (ret < 0)
+ 		goto err;
+@@ -586,6 +647,7 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err:
++	cancel_delayed_work_sync(&bus->recheck);
+ 	dev_pm_opp_of_remove_table(dev);
+ err_reg:
+ 	dev_pm_opp_put_regulators(bus->opp_token);

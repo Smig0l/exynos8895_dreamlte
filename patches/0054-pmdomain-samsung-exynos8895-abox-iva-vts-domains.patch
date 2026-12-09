@@ -1,0 +1,202 @@
+pmdomain: samsung: exynos8895 abox, iva and vts domains
+
+Three Exynos8895 domains need one step before CONFIGURATION = 0 in the
+vendor power-off sequence (pmucal_local_exynos8895.h):
+
+  abox: set ABOX_CA7_OPTION (PMU + 0x2528) bit 16
+  iva:  clear bit 0 of the VMCU control (0x136d0028), then of 0x136d0000
+  vts:  clear MUX_CLK_VTS_CMUREF (0x14001000) bit 0, wait for bit 16
+
+Add the compatibles samsung,exynos8895-pd-{abox,iva,vts}. They take a
+second reg range with that register; the step runs before every
+power-off. Power-on is the plain sequence, as in the vendor kernel.
+
+Tested by hand with /dev/mem on the phone: from S-Boot's state each of
+the three reaches STATUS 0 with the step and the system keeps running.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/Documentation/devicetree/bindings/power/pd-samsung.yaml b/Documentation/devicetree/bindings/power/pd-samsung.yaml
+index 9c2c511..e73134c 100644
+--- a/Documentation/devicetree/bindings/power/pd-samsung.yaml
++++ b/Documentation/devicetree/bindings/power/pd-samsung.yaml
+@@ -21,9 +21,17 @@ properties:
+     enum:
+       - samsung,exynos4210-pd
+       - samsung,exynos5433-pd
++      - samsung,exynos8895-pd-abox
++      - samsung,exynos8895-pd-iva
++      - samsung,exynos8895-pd-vts
+ 
+   reg:
+-    maxItems: 1
++    minItems: 1
++    items:
++      - description: CONFIGURATION/STATUS registers of the domain
++      - description:
++          Register of the block the domain powers, set up before power-off
++          (exynos8895-pd-abox, -iva, -vts only)
+ 
+   clocks:
+     deprecated: true
+@@ -49,6 +57,23 @@ required:
+   - "#power-domain-cells"
+   - reg
+ 
++if:
++  properties:
++    compatible:
++      contains:
++        enum:
++          - samsung,exynos8895-pd-abox
++          - samsung,exynos8895-pd-iva
++          - samsung,exynos8895-pd-vts
++then:
++  properties:
++    reg:
++      minItems: 2
++else:
++  properties:
++    reg:
++      maxItems: 1
++
+ unevaluatedProperties: false
+ 
+ examples:
+diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
+index 01017c4..4415e76 100644
+--- a/drivers/pmdomain/samsung/exynos-pm-domains.c
++++ b/drivers/pmdomain/samsung/exynos-pm-domains.c
+@@ -10,6 +10,7 @@
+ // based power domain support is included.
+ 
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+@@ -19,9 +20,13 @@
+ #include <linux/of_address.h>
+ #include <linux/pm_runtime.h>
+ 
++struct exynos_pm_domain;
++
+ struct exynos_pm_domain_config {
+ 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
+ 	u32 local_pwr_cfg;
++	/* Block-specific step before power-off, on the second reg range */
++	int (*pre_off)(struct exynos_pm_domain *pd);
+ };
+ 
+ /*
+@@ -29,8 +34,10 @@ struct exynos_pm_domain_config {
+  */
+ struct exynos_pm_domain {
+ 	void __iomem *base;
++	void __iomem *extra;
+ 	struct generic_pm_domain pd;
+ 	u32 local_pwr_cfg;
++	int (*pre_off)(struct exynos_pm_domain *pd);
+ };
+ 
+ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+@@ -43,6 +50,16 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ 	pd = container_of(domain, struct exynos_pm_domain, pd);
+ 	base = pd->base;
+ 
++	if (!power_on && pd->pre_off) {
++		int ret = pd->pre_off(pd);
++
++		if (ret) {
++			pr_err("Power domain %s: pre-off step failed\n",
++			       domain->name);
++			return ret;
++		}
++	}
++
+ 	pwr = power_on ? pd->local_pwr_cfg : 0;
+ 	writel_relaxed(pwr, base);
+ 
+@@ -81,6 +98,52 @@ static const struct exynos_pm_domain_config exynos5433_cfg = {
+ 	.local_pwr_cfg		= 0xf,
+ };
+ 
++/*
++ * Exynos8895 blocks whose vendor power-off (pmucal_local_exynos8895.h) has a
++ * step before CONFIGURATION = 0. The second reg range is that register.
++ */
++
++/* abox: ABOX_CA7_OPTION (PMU + 0x2528) bit 16 = 1 */
++static int exynos8895_abox_pre_off(struct exynos_pm_domain *pd)
++{
++	writel_relaxed(readl_relaxed(pd->extra) | BIT(16), pd->extra);
++	return 0;
++}
++
++/* iva: stop the VMCU, VMCU_CTRL (+0x28) bit 0 = 0, then +0x0 bit 0 = 0 */
++static int exynos8895_iva_pre_off(struct exynos_pm_domain *pd)
++{
++	writel_relaxed(readl_relaxed(pd->extra + 0x28) & ~BIT(0),
++		       pd->extra + 0x28);
++	writel_relaxed(readl_relaxed(pd->extra) & ~BIT(0), pd->extra);
++	return 0;
++}
++
++/* vts: MUX_CLK_VTS_CMUREF bit 0 = 0, wait for the mux busy bit 16 */
++static int exynos8895_vts_pre_off(struct exynos_pm_domain *pd)
++{
++	u32 val;
++
++	writel_relaxed(readl_relaxed(pd->extra) & ~BIT(0), pd->extra);
++	return readl_relaxed_poll_timeout(pd->extra, val, !(val & BIT(16)),
++					  10, 1000);
++}
++
++static const struct exynos_pm_domain_config exynos8895_abox_cfg = {
++	.local_pwr_cfg		= 0xf,
++	.pre_off		= exynos8895_abox_pre_off,
++};
++
++static const struct exynos_pm_domain_config exynos8895_iva_cfg = {
++	.local_pwr_cfg		= 0xf,
++	.pre_off		= exynos8895_iva_pre_off,
++};
++
++static const struct exynos_pm_domain_config exynos8895_vts_cfg = {
++	.local_pwr_cfg		= 0xf,
++	.pre_off		= exynos8895_vts_pre_off,
++};
++
+ static const struct of_device_id exynos_pm_domain_of_match[] = {
+ 	{
+ 		.compatible = "samsung,exynos4210-pd",
+@@ -88,6 +151,15 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos5433-pd",
+ 		.data = &exynos5433_cfg,
++	}, {
++		.compatible = "samsung,exynos8895-pd-abox",
++		.data = &exynos8895_abox_cfg,
++	}, {
++		.compatible = "samsung,exynos8895-pd-iva",
++		.data = &exynos8895_iva_cfg,
++	}, {
++		.compatible = "samsung,exynos8895-pd-vts",
++		.data = &exynos8895_vts_cfg,
+ 	},
+ 	{ },
+ };
+@@ -124,6 +196,13 @@ static int exynos_pd_probe(struct platform_device *pdev)
+ 	if (!pd->base)
+ 		return -ENODEV;
+ 
++	if (pm_domain_cfg->pre_off) {
++		pd->extra = of_iomap(np, 1);
++		if (!pd->extra)
++			return -ENODEV;
++		pd->pre_off = pm_domain_cfg->pre_off;
++	}
++
+ 	pd->pd.power_off = exynos_pd_power_off;
+ 	pd->pd.power_on = exynos_pd_power_on;
+ 	pd->local_pwr_cfg = pm_domain_cfg->local_pwr_cfg;

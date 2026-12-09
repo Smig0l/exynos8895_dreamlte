@@ -1,0 +1,26 @@
+arm64: dts: exynos8895: rate-limit the MIF bus
+
+At most one MIF change per 20 ms (the vendor's wait) and keep each
+decrease 100 ms after the last change.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 7065f22..f92d75d 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -429,6 +429,14 @@
+ 		clock-names = "bus";
+ 		operating-points-v2 = <&mif_opp_table>;
+ 		samsung,cpufreq-parent;
++		/*
++		 * The vendor waits 20 ms between MIF changes. Following the
++		 * CPUs it switched ~25 times a second on an idle system, and
++		 * the rare DP underruns come with the switches: hold each
++		 * decrease for 100 ms.
++		 */
++		samsung,min-switch-interval-ms = <20>;
++		samsung,down-hold-ms = <100>;
+ 		/*
+ 		 * The GPU raises the MIF minimum (vendor gpu_dvfs_table):
+ 		 * <voter GPU-kHz MIF-kHz>.
