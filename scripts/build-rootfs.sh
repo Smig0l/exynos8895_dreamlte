@@ -50,6 +50,7 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
 	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules \"\$1/etc/udev/rules.d/\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
+	--customize-hook="cp $P/scripts/rootfs-files/60-wlan.network \"\$1/etc/systemd/network/\" && install -m600 $P/scripts/rootfs-files/wpa_supplicant-wlp1s0.conf \"\$1/etc/wpa_supplicant/\" && chroot \"\$1\" systemctl enable wpa_supplicant@wlp1s0.service" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $EXTRA" \

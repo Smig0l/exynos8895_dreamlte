@@ -740,17 +740,23 @@ exists.
 ### Wi-Fi
 
 Credentials are configured on the phone only; the rootfs builder does not
-store any.
+store any. The rootfs ships `wpa_supplicant-wlp1s0.conf` with no networks
+(`update_config=1`, `country=IT`), `wpa_supplicant@wlp1s0` enabled and
+DHCP on `wlp1s0`, so add networks with the s8-settings applet or:
 
 ```sh
-wpa_passphrase "MySSID" "password" > /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
-# edit: add  ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev,
-#            update_config=1, country=XX; delete the plain-text #psk line
-chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
-printf '[Match]\nName=wlp1s0\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/60-wlan.network
-systemctl enable --now wpa_supplicant@wlp1s0
-systemctl restart systemd-networkd
+wpa_cli -i wlp1s0 scan; wpa_cli -i wlp1s0 scan_results
+wpa_cli -i wlp1s0 add_network            # prints the id, e.g. 0
+wpa_cli -i wlp1s0 set_network 0 ssid '"MySSID"'
+wpa_cli -i wlp1s0 set_network 0 psk '"password"'
+wpa_cli -i wlp1s0 enable_network 0; wpa_cli -i wlp1s0 save_config
 ```
+
+Rootfs images built before 2026-12-09 lack these files; create them by hand
+as in `scripts/rootfs-files/` (`wpa_supplicant-wlp1s0.conf` mode 600 in
+`/etc/wpa_supplicant/`, `60-wlan.network` in `/etc/systemd/network/`), then
+`systemctl enable --now wpa_supplicant@wlp1s0` and
+`systemctl restart systemd-networkd`.
 
 ### Screen and buttons
 
