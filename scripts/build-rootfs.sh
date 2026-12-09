@@ -28,7 +28,7 @@ DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-to
 
 # Installed by hand on the phone during bring-up (2026-12-07): browser,
 # GPU tests (HANDOFF-GPU.md) and debugging tools.
-EXTRA="firefox-esr glmark2-es2-drm mesa-utils-bin vkmark evtest i2c-tools strace htop fastfetch"
+EXTRA="firefox-esr wtype glmark2-es2-drm mesa-utils-bin vkmark evtest i2c-tools strace htop fastfetch"
 
 mmdebstrap --arch=arm64 --variant=minbase \
 	--include=systemd-sysv,udev,dbus,kmod,iproute2,iputils-ping,procps,openssh-server,nano,less,e2fsprogs,dosfstools,parted,ca-certificates,apt-utils,iw,wpasupplicant,pciutils,wireless-regdb,systemd-resolved,systemd-timesyncd \
@@ -50,7 +50,7 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
 	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules \"\$1/etc/udev/rules.d/\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
-	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-kiosk \"\$1/usr/local/bin/\" && install -Dm644 $P/scripts/rootfs-files/s8-kiosk.conf \"\$1/etc/s8/kiosk.conf\"" \
+	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-kiosk $P/scripts/rootfs-files/s8-kiosk-login \"\$1/usr/local/bin/\" && install -d -m700 \"\$1/etc/s8-kiosk\" && printf \"EMAIL=\\\\nPASSWORD=\\\\n\" > \"\$1/etc/s8-kiosk/credentials\" && chmod 600 \"\$1/etc/s8-kiosk/credentials\" && install -Dm644 $P/scripts/rootfs-files/s8-kiosk.conf \"\$1/etc/s8/kiosk.conf\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/60-wlan.network \"\$1/etc/systemd/network/\" && install -m600 $P/scripts/rootfs-files/wpa_supplicant-wlp1s0.conf \"\$1/etc/wpa_supplicant/\" && chroot \"\$1\" systemctl enable wpa_supplicant@wlp1s0.service" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Galaxy S8 kiosk: log in to the kiosk page by typing email and password
+# (wtype, sway's virtual keyboard) whenever Firefox shows the login page.
+# Started by sway (/etc/s8/kiosk.conf) next to s8-kiosk.
+#
+# Credentials: /etc/s8-kiosk/credentials, mode 600, two lines, no quotes:
+#   EMAIL=name@example.com
+#   PASSWORD=secret
+# Without both values the script exits and nothing is typed.
+
+CRED=/etc/s8-kiosk/credentials
+# Window title of the login page ("Login | Dashboard — Mozilla Firefox").
+TITLE=${S8_KIOSK_LOGIN_TITLE:-Login | Dashboard}
+RETRY=300	# seconds between tries while the login page stays (wrong password)
+
+[ -r "$CRED" ] || exit 0
+EMAIL=$(sed -n 's/^EMAIL=//p' "$CRED" | head -n 1)
+PASSWORD=$(sed -n 's/^PASSWORD=//p' "$CRED" | head -n 1)
+[ -n "$EMAIL" ] && [ -n "$PASSWORD" ] || exit 0
+
+login_page() { swaymsg -t get_tree 2>/dev/null | grep -qF "\"name\": \"$TITLE"; }
+
+last=0
+while [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
+	sleep 3
+	login_page || continue
+	now=$(date +%s)
+	[ $((now - last)) -ge $RETRY ] || continue
+	last=$now
+
+	# Reload: the email field has autofocus, so typing starts there even
+	# if someone touched the page.
+	swaymsg '[app_id="firefox-esr"] focus' >/dev/null
+	sleep 0.5
+	wtype -k F5
+	sleep 5
+	login_page || continue
+
+	# Text through stdin, so the password is not in wtype's command line.
+	printf '%s' "$EMAIL" | wtype -
+	wtype -k Tab
+	printf '%s' "$PASSWORD" | wtype -
+	wtype -k Return
+done

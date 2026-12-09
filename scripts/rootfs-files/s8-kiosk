@@ -27,7 +27,7 @@ user_pref("browser.sessionstore.max_resumed_crashes", 0);
 user_pref("app.update.auto", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.translations.automaticallyPopup", false);
-user_pref("signon.rememberSignons", true);
+user_pref("signon.rememberSignons", false);
 PREFS
 rm -f "$PROFILE/lock" "$PROFILE/.parentlock"
 

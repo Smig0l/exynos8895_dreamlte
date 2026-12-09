@@ -765,10 +765,24 @@ of `/etc/s8/sway.conf`): Firefox ESR with `--kiosk`, fullscreen, on
 https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
 30 s for the TV (`DP-1`) and opens there, else on the panel. Firefox is
 started again if it exits. Its profile is `/var/lib/s8-kiosk/profile`
-(no first-run pages, no session-restore prompt; logins are kept).
+(no first-run pages, no session-restore prompt; the login cookie is kept).
 Another page or screen: `S8_KIOSK_URL=...` or `S8_KIOSK_OUTPUT=DSI-1` in
 `/etc/default/s8-kiosk`. To turn it off, delete the `include
 /etc/s8/kiosk.conf` line.
+
+**Auto-login:** `s8-kiosk-login` (also started by sway) types the email and
+password with `wtype` whenever the Firefox window title is the login page
+(`Login | Dashboard`): it reloads the page so the email field has
+focus, types email, Tab, password, Enter, and tries again at most every
+5 minutes while the login page stays. Credentials live only on the phone:
+
+```sh
+printf 'EMAIL=name@example.com\nPASSWORD=secret\n' > /etc/s8-kiosk/credentials
+chmod 600 /etc/s8-kiosk/credentials
+```
+
+With an empty file nothing is typed. Firefox's password saving is off in
+the kiosk profile, so no "save password?" prompt covers the page.
 
 ### Screen and buttons
 
