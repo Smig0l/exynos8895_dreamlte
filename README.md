@@ -758,6 +758,18 @@ as in `scripts/rootfs-files/` (`wpa_supplicant-wlp1s0.conf` mode 600 in
 `systemctl enable --now wpa_supplicant@wlp1s0` and
 `systemctl restart systemd-networkd`.
 
+### Firefox kiosk
+
+sway starts `s8-kiosk` at login (`/etc/s8/kiosk.conf`, included at the end
+of `/etc/s8/sway.conf`): Firefox ESR with `--kiosk`, fullscreen, on
+https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
+30 s for the TV (`DP-1`) and opens there, else on the panel. Firefox is
+started again if it exits. Its profile is `/var/lib/s8-kiosk/profile`
+(no first-run pages, no session-restore prompt; logins are kept).
+Another page or screen: `S8_KIOSK_URL=...` or `S8_KIOSK_OUTPUT=DSI-1` in
+`/etc/default/s8-kiosk`. To turn it off, delete the `include
+/etc/s8/kiosk.conf` line.
+
 ### Screen and buttons
 
 | Input | Action |
