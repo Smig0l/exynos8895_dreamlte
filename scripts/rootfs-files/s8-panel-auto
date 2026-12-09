@@ -1,0 +1,44 @@
+#!/bin/sh
+# Galaxy S8: internal panel off while an external display (the TV, DP-1)
+# is connected, on again when it goes. Started by sway (/etc/s8/kiosk.conf).
+#
+# "Off" is both: sway stops driving the panel (output power off: no
+# compositing for it, DECON0 shows S-Boot's black buffer) and the
+# backlight class device sleeps (bl_power 4, as s8-displayd does).
+# s8-displayd may still wake the backlight on touch or a key press; the
+# panel then shows black until the TV goes.
+#
+# S8_PANEL / S8_PANEL_EXT override the output names.
+
+PANEL=${S8_PANEL:-DSI-1}
+EXT=${S8_PANEL_EXT:-DP-1}
+BL=/sys/class/backlight/panel/bl_power
+
+ext_connected() { swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$EXT\""; }
+
+panel() {	# on|off
+	if [ "$1" = off ]; then
+		swaymsg output "$PANEL" power off >/dev/null
+		[ -w $BL ] && echo 4 > $BL
+	else
+		[ -w $BL ] && echo 0 > $BL
+		swaymsg output "$PANEL" power on >/dev/null
+	fi
+	echo "s8-panel-auto: $PANEL $1 ($EXT $([ "$1" = off ] && echo connected || echo gone))"
+}
+
+state=
+apply() {
+	if ext_connected; then want=off; else want=on; fi
+	[ "$want" = "$state" ] && return
+	state=$want
+	panel $want
+}
+
+apply
+# One line per output event (connect, disconnect, mode change); the pipe
+# ends when sway exits.
+swaymsg -t subscribe -m '["output"]' 2>/dev/null | while read -r _; do apply; done
+
+# sway is gone: leave the panel on for the text console.
+[ -w $BL ] && echo 0 > $BL

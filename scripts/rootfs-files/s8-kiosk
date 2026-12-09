@@ -11,7 +11,7 @@ PROFILE=/var/lib/s8-kiosk/profile
 mkdir -p "$PROFILE"
 
 # Kiosk profile: no first-run pages, no "restore session" prompt after a
-# crash or power loss, no update or telemetry nags.
+# crash or power loss, no update or telemetry nags, CPU rendering.
 cat > "$PROFILE/user.js" <<'PREFS'
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.aboutwelcome.enabled", false);
@@ -28,6 +28,11 @@ user_pref("app.update.auto", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.translations.automaticallyPopup", false);
 user_pref("signon.rememberSignons", false);
+// Software WebRender: Panfrost (Mali-G71) draws WebRender's rounded-corner
+// and shadow clip masks wrong (notched borders, blotchy badges).
+user_pref("gfx.webrender.software", true);
+// 30 fps is enough for a dashboard and halves the redraw work (heat).
+user_pref("layout.frame_rate", 30);
 PREFS
 rm -f "$PROFILE/lock" "$PROFILE/.parentlock"
 

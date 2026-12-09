@@ -766,6 +766,18 @@ https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
 30 s for the TV (`DP-1`) and opens there, else on the panel. Firefox is
 started again if it exits. Its profile is `/var/lib/s8-kiosk/profile`
 (no first-run pages, no session-restore prompt; the login cookie is kept).
+Firefox renders on the CPU (`gfx.webrender.software`): on the GPU,
+Panfrost draws WebRender's rounded corners and shadows wrong (notched
+borders, blotchy badges), and the GPU path saved no CPU with this page.
+The TV runs at 1920×1080 (`output DP-1 mode` in `kiosk.conf`, overriding
+the settings applet). Firefox is capped at 30 fps (`layout.frame_rate`).
+Most of the CPU load is the page's own repainting (a large cross-fading
+panel), not the resolution or the renderer.
+
+**Panel off with the TV:** `s8-panel-auto` (started by sway) turns the
+internal panel off while `DP-1` is connected (sway `output DSI-1 power
+off` + backlight `bl_power` 4) and on again when the TV goes, or when
+sway exits.
 Another page or screen: `S8_KIOSK_URL=...` or `S8_KIOSK_OUTPUT=DSI-1` in
 `/etc/default/s8-kiosk`. To turn it off, delete the `include
 /etc/s8/kiosk.conf` line.
