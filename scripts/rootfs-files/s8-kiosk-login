@@ -1,44 +1,116 @@
-#!/bin/sh
-# Galaxy S8 kiosk: log in to the kiosk page by typing email and password
-# (wtype, sway's virtual keyboard) whenever Firefox shows the login page.
-# Started by sway (/etc/s8/kiosk.conf) next to s8-kiosk.
+#!/usr/bin/python3 -I
+# Galaxy S8 kiosk: log in to the kiosk page whenever Chromium shows the
+# login page, by filling the form through Chromium's DevTools protocol
+# (127.0.0.1:9222, opened by s8-kiosk). Started by sway (/etc/s8/kiosk.conf)
+# next to s8-kiosk.
+#
+# Not by typing: Chromium crashes on the keymap of a virtual keyboard
+# (wtype), and typing needs keyboard focus on the TV output.
 #
 # Credentials: /etc/s8-kiosk/credentials, mode 600, two lines, no quotes:
 #   EMAIL=name@example.com
 #   PASSWORD=secret
-# Without both values the script exits and nothing is typed.
+# Without both values the script exits and nothing is sent.
+import base64, json, os, socket, sys, time, urllib.request
+from urllib.parse import urlsplit
 
-CRED=/etc/s8-kiosk/credentials
-# Window title of the login page ("Login | Dashboard — Mozilla Firefox").
-TITLE=${S8_KIOSK_LOGIN_TITLE:-Login | Dashboard}
-RETRY=300	# seconds between tries while the login page stays (wrong password)
+CRED = "/etc/s8-kiosk/credentials"
+LOGIN_PATH = os.environ.get("S8_KIOSK_LOGIN_PATH", "/auth/login")
+DEVTOOLS = "http://127.0.0.1:9222/json"
+RETRY = 300     # seconds between tries while the login page stays (wrong password)
 
-[ -r "$CRED" ] || exit 0
-EMAIL=$(sed -n 's/^EMAIL=//p' "$CRED" | head -n 1)
-PASSWORD=$(sed -n 's/^PASSWORD=//p' "$CRED" | head -n 1)
-[ -n "$EMAIL" ] && [ -n "$PASSWORD" ] || exit 0
+cred = {}
+try:
+    for line in open(CRED):
+        if "=" in line:
+            k, v = line.rstrip("\n").split("=", 1)
+            cred[k] = v
+except OSError:
+    sys.exit(0)
+if not cred.get("EMAIL") or not cred.get("PASSWORD"):
+    sys.exit(0)
 
-login_page() { swaymsg -t get_tree 2>/dev/null | grep -qF "\"name\": \"$TITLE"; }
 
-last=0
-while [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
-	sleep 3
-	login_page || continue
-	now=$(date +%s)
-	[ $((now - last)) -ge $RETRY ] || continue
-	last=$now
+def evaluate(ws_url, expression):
+    """Runtime.evaluate over a minimal WebSocket client (stdlib only)."""
+    hostport, path = ws_url[len("ws://"):].split("/", 1)
+    host, port = hostport.rsplit(":", 1)
+    s = socket.create_connection((host, int(port)), timeout=10)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                return None
+            buf += chunk
+        data = json.dumps({"id": 1, "method": "Runtime.evaluate",
+                           "params": {"expression": expression, "returnByValue": True}}).encode()
+        mask = os.urandom(4)
+        n = len(data)
+        hdr = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else
+                               bytes([0x80 | 126]) + n.to_bytes(2, "big"))
+        s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
-	# Reload: the email field has autofocus, so typing starts there even
-	# if someone touched the page.
-	swaymsg '[app_id="firefox-esr"] focus' >/dev/null
-	sleep 0.5
-	wtype -k F5
-	sleep 5
-	login_page || continue
+        def rd(k):
+            b = buf[:0]
+            while len(b) < k:
+                chunk = s.recv(k - len(b))
+                if not chunk:
+                    raise OSError("closed")
+                b += chunk
+            return b
+        while True:
+            _, b2 = rd(2)
+            k = b2 & 127
+            if k == 126:
+                k = int.from_bytes(rd(2), "big")
+            elif k == 127:
+                k = int.from_bytes(rd(8), "big")
+            msg = json.loads(rd(k))
+            if msg.get("id") == 1:
+                return msg.get("result", {}).get("result", {}).get("value")
+    finally:
+        s.close()
 
-	# Text through stdin, so the password is not in wtype's command line.
-	printf '%s' "$EMAIL" | wtype -
-	wtype -k Tab
-	printf '%s' "$PASSWORD" | wtype -
-	wtype -k Return
-done
+
+# Fill the fields the way a user would (native setter + input events, so
+# the page's framework sees the values), then submit the form.
+FILL = """(function(e, p) {
+ const set = (el, v) => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+ };
+ const em = document.querySelector('input[type=email], input[name*=mail]');
+ const pw = document.querySelector('input[type=password]');
+ if (!em || !pw) return 'no form';
+ set(em, e); set(pw, p);
+ const f = pw.form;
+ if (f && f.requestSubmit) f.requestSubmit();
+ else document.querySelector('button[type=submit]').click();
+ return 'submitted';
+})(%s, %s)""" % (json.dumps(cred["EMAIL"]), json.dumps(cred["PASSWORD"]))
+
+last = -RETRY      # first try at once, even right after boot
+while os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/0"),
+                                  os.environ.get("WAYLAND_DISPLAY", "wayland-1"))):
+    time.sleep(3)
+    try:
+        tabs = json.load(urllib.request.urlopen(DEVTOOLS, timeout=5))
+    except (OSError, ValueError):
+        continue        # Chromium not (yet) running
+    pages = [t for t in tabs if t.get("type") == "page"
+             and urlsplit(t.get("url", "")).path.startswith(LOGIN_PATH)]
+    if not pages or time.monotonic() - last < RETRY:
+        continue
+    time.sleep(3)       # let the form finish loading
+    last = time.monotonic()
+    try:
+        r = evaluate(pages[0]["webSocketDebuggerUrl"], FILL)
+        print(f"s8-kiosk-login: {r}", flush=True)
+    except (OSError, ValueError, KeyError) as ex:
+        print(f"s8-kiosk-login: {ex}", flush=True)

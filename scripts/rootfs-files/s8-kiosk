@@ -1,42 +1,53 @@
 #!/bin/sh
-# Galaxy S8: Firefox ESR in kiosk mode (fullscreen, no UI) on one page.
+# Galaxy S8: Chromium in kiosk mode (fullscreen, no UI) on one page.
 # Started by sway (/etc/s8/kiosk.conf, included from /etc/s8/sway.conf).
-# Firefox is started again if it exits or crashes, as long as sway runs.
+# Chromium is started again if it exits or crashes, as long as sway runs.
 # Other page or display: S8_KIOSK_URL=https://... or S8_KIOSK_OUTPUT=DSI-1
-# CPUs for Firefox: S8_KIOSK_CPUS (default the four A53 little cores).
+# CPUs for Chromium: S8_KIOSK_CPUS (default all cores; 0,5-7 = little only).
+# More Chromium flags: S8_KIOSK_EXTRA (e.g. --show-fps-counter).
 # in /etc/default/s8-kiosk
+#
+# Chromium, not Firefox: Firefox's GPU renderer (WebRender) on Panfrost
+# (Mali-G71) draws rounded corners and glows wrong whatever Mesa debug flag
+# is set, and its software renderer costs more CPU. Chromium's GPU raster
+# draws the page right with the GPU at its lowest step. README "Kiosk".
 
 [ -f /etc/default/s8-kiosk ] && . /etc/default/s8-kiosk
 URL=${S8_KIOSK_URL:-https://dashboard.example/kiosk}
-PROFILE=/var/lib/s8-kiosk/profile
+PROFILE=/var/lib/s8-kiosk/chromium
 mkdir -p "$PROFILE"
 
-# Kiosk profile: no first-run pages, no "restore session" prompt after a
-# crash or power loss, no update or telemetry nags, CPU rendering.
-cat > "$PROFILE/user.js" <<'PREFS'
-user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.aboutwelcome.enabled", false);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-user_pref("startup.homepage_welcome_url", "");
-user_pref("startup.homepage_welcome_url.additional", "");
-user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
-user_pref("datareporting.policy.dataSubmissionEnabled", false);
-user_pref("datareporting.healthreport.uploadEnabled", false);
-user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
-user_pref("browser.sessionstore.resume_from_crash", false);
-user_pref("browser.sessionstore.max_resumed_crashes", 0);
-user_pref("app.update.auto", false);
-user_pref("browser.tabs.warnOnClose", false);
-user_pref("browser.translations.automaticallyPopup", false);
-user_pref("signon.rememberSignons", false);
-// Software WebRender. GPU WebRender is broken for now (README "Firefox
-// kiosk"): Panfrost (Mali-G71) draws some shadows and glows as solid boxes,
-// and it costs ~0.9 W more than software at 1080p.
-user_pref("gfx.webrender.software", true);
-// 30 fps is enough for a dashboard and halves the redraw work (heat).
-user_pref("layout.frame_rate", 30);
-PREFS
-rm -f "$PROFILE/lock" "$PROFILE/.parentlock"
+# The kiosk runs as root, which Chromium only allows without its sandbox
+# (--test-type hides the warning bar). DevTools listens on 127.0.0.1 only;
+# s8-kiosk-login logs in through it.
+FLAGS="--no-sandbox --test-type --ozone-platform=wayland --kiosk
+ --user-data-dir=$PROFILE --no-first-run --noerrdialogs
+ --password-store=basic --lang=it-IT --disable-features=Translate
+ --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy
+ --remote-debugging-port=9222 $S8_KIOSK_EXTRA"
+
+# No "restore pages?" bubble after a crash or power loss, no translate
+# popup (it takes keyboard focus), no "save password?" popup after
+# s8-kiosk-login. A missing Preferences (first run) is created.
+prefs() {
+	python3 - "$PROFILE/Default/Preferences" <<'PY' 2>/dev/null
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except FileNotFoundError:
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    d = {}
+except (OSError, ValueError):
+    sys.exit(0)
+d.setdefault("profile", {})["exit_type"] = "Normal"
+d["profile"]["exited_cleanly"] = True
+d.setdefault("translate", {})["enabled"] = False
+d["credentials_enable_service"] = False
+d["profile"]["password_manager_enabled"] = False
+json.dump(d, open(p, "w"))
+PY
+}
 
 # Wait up to 60 s for Wi-Fi/DNS, so the first load is not an error page.
 HOST=$(echo "$URL" | sed 's|^[a-z]*://||; s|[/:?].*||')
@@ -46,24 +57,45 @@ while ! getent hosts "$HOST" >/dev/null && [ $i -lt 60 ]; do
 done
 
 # Open on the TV (DP-1) when there is one: wait up to 30 s for it, then
-# focus it so Firefox maps there. Without a TV it stays on the panel.
+# focus it so Chromium maps there. Without a TV it stays on the panel.
 OUTPUT=${S8_KIOSK_OUTPUT:-DP-1}
 
-# Firefox on the little cores (logical cpu0 and 5-7, cpufreq policy0): the
-# page keeps Firefox drawing nonstop, and on the A53s the same dashboard
-# costs ~1.2 W less than on the big cores (5.4 -> 4.2 W, big cores 6-12 C
-# cooler). Child processes inherit the mask. Empty = no restriction.
-CPUS=${S8_KIOSK_CPUS-0,5-7}
+# Chromium on all cores. On the four A53s only (S8_KIOSK_CPUS=0,5-7) the
+# page's main thread (Blink layout/paint, Grafana's and the page's scripts)
+# fills one little core and the page itself gets only 2-8 frames a second:
+# Grafana loads and updates slowly. On all cores it gets ~28 frames at
+# 30 Hz (kiosk.conf caps the TV at 30 Hz) for 0.4-0.8 W more (4.35-4.77
+# vs 3.94-3.99 W, back to back) and 5-12 C hotter big cores (up to ~87 C).
+# Child processes inherit the mask. Empty = no restriction.
+CPUS=${S8_KIOSK_CPUS-}
 on_output() { swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$OUTPUT\""; }
+
+# PanVK refuses this GPU unless this is set (s8-desktop sets it for
+# experiments); Chromium would then try Vulkan and fail. GLES only.
+unset PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
 
 while [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
 	i=0
 	while ! on_output && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
 	on_output && swaymsg focus output "$OUTPUT" >/dev/null
+	# Chromium segfaults in libxkbcommon (xkb_state_update_mask) on the
+	# keymap that the on-screen keyboard (wvkbd) or wtype leave on the
+	# seat; setting the layout again gives the seat a plain keymap.
+	swaymsg input type:keyboard xkb_layout us >/dev/null
+	prefs
 	if [ -n "$CPUS" ]; then
-		taskset -c "$CPUS" firefox-esr --kiosk --no-remote --profile "$PROFILE" "$URL"
+		taskset -c "$CPUS" chromium $FLAGS "$URL" &
 	else
-		firefox-esr --kiosk --no-remote --profile "$PROFILE" "$URL"
+		chromium $FLAGS "$URL" &
 	fi
+	pid=$!
+	# After a restart the window can map on the panel's workspace even
+	# with the TV focused: move it to the TV once it exists (up to 30 s).
+	i=0
+	while on_output && [ $i -lt 30 ] && kill -0 $pid 2>/dev/null; do
+		sleep 1; i=$((i + 1))
+		swaymsg "[app_id=\"chromium\"] fullscreen disable, move container to output $OUTPUT, fullscreen enable" >/dev/null 2>&1 && break
+	done
+	wait $pid
 	sleep 3
 done

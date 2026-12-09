@@ -934,6 +934,77 @@ not settled):**
   the page honours it, a big-core frequency cap for the kiosk (pinned
   cpufreq saved ~0.7 W earlier), or changing the page.
 
+**Firefox GPU vs CPU, fair A/B, and the switch to Chromium (#62,
+2026-12-09, phone 2, 1080p on DP-1, browser on the little cores, test
+Firefox from a copy of the kiosk profile with every pref explicit):**
+
+- Frames, WebRender profiler HUD, 30 fps cap, Wayland vsync on (the old
+  kiosk setup): **software 11 fps, GPU 26 fps**. Same CPU either way
+  because the page keeps Firefox drawing as fast as it can: GPU mode made
+  2.4× the frames, so "GPU saves no CPU" was a measurement artifact.
+- **`layout.frame_rate` does nothing on Wayland by default**: with 8 it
+  still drew 17 fps (frames come from sway's frame callbacks). With
+  `widget.wayland.vsync.enabled = false` it caps exactly (8 fps).
+- At a real 8 fps (vsync off), `meas2.sh`, back to back:
+
+  | Firefox at 8 fps | Power | Firefox CPU | GPU | MIF |
+  |---|---|---|---|---|
+  | software | 4.00 W | 192 % | idle | 676 |
+  | GPU | 4.43 W | 155 % | 340 | 1197 |
+  | GPU, MIF `max_freq` 676 MHz | 4.09 W | 157 % | 374 | 676 |
+
+  GPU rendering costs ~20 % less CPU per frame; most of its extra power is
+  the GPU → MIF vote of 0053 (MIF ~1.2 GHz for a GPU at 340 MHz). A lighter
+  vote for the low GPU OPPs is still worth doing for any GPU client.
+- Firefox GPU drawing errors (rounded corners square with broken corner
+  marks, glows as hard-edged rectangles) are identical with
+  `PAN_MESA_DEBUG=noafbc`, `nocrc`, `nofp16`, `linear` and with
+  `gfx.webrender.use-optimized-shaders = false`: not AFBC, CRC, fp16 or
+  tiling. Probably a Panfrost v6 shader/compiler issue hit by WebRender's
+  clip and blur shaders (not isolated). Mesa main is cloned on phone 2
+  (`/root/mesa-main`, deps installed), not built yet.
+- **Chromium 156** (trixie, `--ignore-gpu-blocklist
+  --enable-gpu-rasterization --enable-zero-copy`) draws the page right on
+  Panfrost: GPU at 260 MHz, MIF ~633-676. 3.58 W (HUD ~12 fps while the
+  page settles, 230 % CPU) and 3.71 W as the kiosk after a reboot (246 %),
+  phone cooler than in the Firefox runs (big ~67 °C vs ~75 °C), so not a
+  clean A/B against Firefox's 4.0 W. The kiosk now runs Chromium
+  (`s8-kiosk`, README "Kiosk (Chromium)").
+- Chromium pitfalls found: it segfaults in libxkbcommon
+  (`xkb_state_update_mask`, gdb) on the seat keymap that wvkbd / wtype
+  leave; `swaymsg input type:keyboard xkb_layout us` before the start fixes
+  it, so typing the login with wtype is out: `s8-kiosk-login` fills the form
+  through DevTools (127.0.0.1:9222). With `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`
+  in the environment it tries Vulkan and fails (unset in `s8-kiosk`). It
+  segfaults on SIGTERM (harmless). In `swaymsg exec`, commas split commands.
+- **Chromium kiosk, cores × refresh (#63, 2026-12-09).** "Page fps" =
+  `requestAnimationFrame` rate over 10 s through DevTools (`/root/fps.sh`);
+  Chromium's own FPS counter shows compositor frames (~30 at 60 Hz even on
+  the little cores) and hides that the page's main thread is saturated.
+  Back to back at 30 Hz, `meas3.sh` (meas2 with `PAT=chromium`):
+
+  | Setup | Power | Page fps | Chromium CPU | GPU / MIF | Big cores |
+  |---|---|---|---|---|---|
+  | little 0,5-7, 30 Hz | 3.94 / 3.99 W | 2.8 / 2.1 | 231 % | 260 / 633 | 71-75 °C |
+  | all, 30 Hz (two runs) | 4.35 / 4.77 W | 27.8 / 27.9 | 194-195 % | 283 / 747-776 | 78-80 / 85-87 °C |
+  | all, 30 Hz, first minutes after boot (Grafana loading) | 4.6-5.3 W | 27 | | 307-379 / 1141-1241 | 79-85 °C, big max 2.0 GHz once (thermal) |
+  | all, 60 Hz | 5.71 W | 48-50 | 230 % | 538 / 1772 | 82-85 °C, rising |
+  | little, 60 Hz (two runs) | 3.58-3.81 W | 2-5 | 209-283 % | 260 / 590-633 | 67-76 °C |
+
+  30 Hz vs 60 Hz on the little cores made no consistent difference (the
+  main thread is the limit). Profile of the page process (CDP Profiler,
+  `/root/cdpprof.py`): `(program)` (Blink native: style, layout, paint)
+  38 %, grafana.example scripts 34 %, dashboard.example 23 %. The
+  renderer main thread sat at ~92 % of one A53. Two single readings of
+  3.3-3.5 W for all cores at 30 Hz right after the 60 Hz run were not
+  reproduced (charger cut in during at least one); ignore them.
+  Default now: all cores, TV at 1080p30 (`kiosk.conf`), as the user
+  found Grafana too slow on the little cores.
+- Two hard freezes of phone 2 during these tests (during `apt install`
+  with Firefox running; while restarting Firefox after Chromium). Nothing
+  in the journal or kernel log, temperatures 68-75 °C, 2.6 GB free: looks
+  like the idle hang of §0.9 (idle on via cmdline), not heat or memory.
+
 ## 1. Where we are today
 
 (Original study table. Since then: CPU frequency, thermal, EAS and core idle

@@ -770,32 +770,54 @@ as in `scripts/rootfs-files/` (`wpa_supplicant-wlp1s0.conf` mode 600 in
 `systemctl enable --now wpa_supplicant@wlp1s0` and
 `systemctl restart systemd-networkd`.
 
-### Firefox kiosk
+### Kiosk (Chromium)
 
 sway starts `s8-kiosk` at login (`/etc/s8/kiosk.conf`, included at the end
-of `/etc/s8/sway.conf`): Firefox ESR with `--kiosk`, fullscreen, on
+of `/etc/s8/sway.conf`): Chromium with `--kiosk`, fullscreen, on
 https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
-30 s for the TV (`DP-1`) and opens there, else on the panel. Firefox is
-started again if it exits. Its profile is `/var/lib/s8-kiosk/profile`
-(no first-run pages, no session-restore prompt; the login cookie is kept).
-Firefox renders on the CPU (`gfx.webrender.software`).
+30 s for the TV (`DP-1`) and opens there, else on the panel. Chromium is
+started again if it exits or crashes, and moved to the TV each time. Its
+profile is `/var/lib/s8-kiosk/chromium` (the login cookie is kept; no
+"restore pages", translate or "save password?" popups: `s8-kiosk` sets
+them off in `Default/Preferences` before each start).
 
-**GPU rendering is broken for now (to fix later).** Firefox ESR blocklists
-this GPU; forced on (`gfx.webrender.all` true and `gfx.webrender.software`
-false, both needed because `prefs.js` keeps the old value) WebRender runs on
-Panfrost but draws some shadows and glows as solid boxes (a green block
-across a timeline, a red smear behind a badge, fuzzy bars), and it costs
-more: 6.0 W against 5.1 W for software at 1080p (2026-12-09, measured back
-to back; Firefox uses ~1.9 cores either way, the busy GPU pulls the memory
-bus to ~1.1 GHz). Details in HANDOFF-CPU.md §0.10.
-The TV runs at 1920×1080 (`output DP-1 mode` in `kiosk.conf`, overriding
-the settings applet). Firefox is capped at 30 fps (`layout.frame_rate`).
-Most of the CPU load is the page's own repainting: the page never stops
-changing, so Firefox draws nonstop (about 12 fps, ~150 ms of CPU per frame)
-and the 30 fps cap never applies; resolution and renderer change little.
-Firefox therefore runs on the four little (A53) cores (`taskset -c 0,5-7`,
-`S8_KIOSK_CPUS` in `/etc/default/s8-kiosk`, empty = all cores): 4.2 W
-instead of 5.4 W, big cores 6-12 °C cooler.
+Chromium renders on the GPU (GPU rasterization, `--ignore-gpu-blocklist`)
+and draws the page correctly. It replaced Firefox ESR on 2026-12-09:
+Firefox's GPU renderer (WebRender on Panfrost) draws rounded corners square
+and glows as hard-edged boxes, and no Mesa debug flag fixes it (`noafbc`,
+`nocrc`, `nofp16`, `linear`), nor WebRender's unoptimized shaders; its
+software renderer is correct but slower.
+
+**Frame rate and cores.** The TV runs at 1920×1080 **30 Hz** (`output DP-1
+mode` in `kiosk.conf`, overriding the settings applet). Chromium draws once
+per display refresh, so 30 Hz is its frame cap (it has no setting of its
+own). Chromium runs on **all cores** (`S8_KIOSK_CPUS` in
+`/etc/default/s8-kiosk`, e.g. `0,5-7` for the four little A53 cores only).
+
+Measured 2026-12-09 on phone 2 (battery power with the charger held off,
+"page fps" = `requestAnimationFrame` rate of the page through DevTools,
+the rate at which the page's own scripts and layout get a frame done):
+
+| Kiosk setup | Power | Page fps | Chromium CPU | GPU / memory bus | Hottest big core |
+|---|---|---|---|---|---|
+| little cores, 30 Hz | 3.9-4.0 W | 2-3 | 230 % | 260 / 633 MHz | 75 °C |
+| **all cores, 30 Hz (default)** | 4.35-4.8 W (up to 5.3 W while Grafana loads) | ~28 | 195 % | 280-380 / 750-1240 MHz | 80-87 °C |
+| all cores, 60 Hz | 5.7 W | ~50 | 230 % | 538 / 1772 MHz | 85 °C and rising |
+
+On the little cores the page's main thread fills one A53 (profile: Blink
+style/layout/paint ~40 %, Grafana's scripts ~35 %, the dashboard page's
+~25 %): animations still run at 30 fps on the compositor thread, but
+Grafana loads and updates slowly. All cores at 30 Hz keeps the page fluid
+for 0.4-0.8 W more; 60 Hz doubles the frames for another ~1.4 W and pushes
+the GPU near its top step. Firefox for comparison (little cores, 8 fps):
+4.0 W software, 4.4 W on the GPU. Details in HANDOFF-CPU.md §0.10.
+
+**Keyboard caveat:** Chromium 156 segfaults in libxkbcommon
+(`xkb_state_update_mask`) when the seat carries the keymap of a virtual
+keyboard (the wvkbd on-screen keyboard, `wtype`). `s8-kiosk` sets the
+keyboard layout again (`swaymsg input type:keyboard xkb_layout us`) before
+each start; using the on-screen keyboard can still crash Chromium, which is
+then started again.
 
 **Panel off with the TV:** `s8-panel-auto` (started by sway) turns the
 internal panel off while `DP-1` is connected (sway `output DSI-1 power
@@ -805,19 +827,21 @@ Another page or screen: `S8_KIOSK_URL=...` or `S8_KIOSK_OUTPUT=DSI-1` in
 `/etc/default/s8-kiosk`. To turn it off, delete the `include
 /etc/s8/kiosk.conf` line.
 
-**Auto-login:** `s8-kiosk-login` (also started by sway) types the email and
-password with `wtype` whenever the Firefox window title is the login page
-(`Login | Dashboard`): it reloads the page so the email field has
-focus, types email, Tab, password, Enter, and tries again at most every
-5 minutes while the login page stays. Credentials live only on the phone:
+**Auto-login:** `s8-kiosk-login` (also started by sway) watches Chromium's
+DevTools endpoint (`--remote-debugging-port=9222`, which listens on
+127.0.0.1 only) and, whenever the page is the login page (`/auth/login`),
+fills in email and password and submits the form; it tries again at most
+every 5 minutes while the login page stays. It does not type with `wtype`
+(see the keyboard caveat). Credentials live only on the phone:
 
 ```sh
 printf 'EMAIL=name@example.com\nPASSWORD=secret\n' > /etc/s8-kiosk/credentials
 chmod 600 /etc/s8-kiosk/credentials
 ```
 
-With an empty file nothing is typed. Firefox's password saving is off in
-the kiosk profile, so no "save password?" prompt covers the page.
+With an empty file nothing is sent. Any local process can drive the
+browser through the DevTools port; on this single-user, root-only device
+that adds no new access.
 
 ### Screen and buttons
 
@@ -921,12 +945,14 @@ them; seatd hands sway the DRM and input devices. Start apps from ssh:
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/0 SWAYSOCK=$(ls /run/user/0/sway-ipc.*.sock)
-swaymsg exec firefox-esr                      # renders on the GPU
+swaymsg exec "chromium --no-sandbox --ozone-platform=wayland"  # root needs --no-sandbox
 WAYLAND_DISPLAY=wayland-1 grim /root/shot.png  # screenshot
 ```
 
-Only Wayland apps work (no Xwayland installed). Firefox ESR is tested and in
-the rootfs build.
+Only Wayland apps work (no Xwayland installed). Chromium is tested and in
+the rootfs build (it replaced Firefox ESR, see "Kiosk (Chromium)"). In
+`swaymsg exec`, a comma separates sway commands: put command lines with
+commas (`--disable-features=A,B`, `taskset -c 0,5-7`) in a script.
 
 ## Known issues and limits
 

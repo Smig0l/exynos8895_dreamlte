@@ -8,7 +8,7 @@
 # s8-displayd may still wake the backlight on touch or a key press; the
 # panel then shows black until the TV goes.
 #
-# When the TV comes, the kiosk Firefox moves to it: s8-kiosk waits only
+# When the TV comes, the kiosk browser (Chromium) moves to it: s8-kiosk waits only
 # 30 s for DP-1 before starting on the panel, and a hub can take longer
 # to train the link (or the TV is plugged in later).
 #
@@ -37,7 +37,7 @@ apply() {
 	[ "$want" = "$state" ] && return
 	state=$want
 	panel $want
-	[ $want = off ] && swaymsg "[app_id=\"firefox-esr\"] fullscreen disable, move container to output $EXT, focus, fullscreen enable" >/dev/null 2>&1
+	[ $want = off ] && swaymsg "[app_id=\"chromium\"] fullscreen disable, move container to output $EXT, focus, fullscreen enable" >/dev/null 2>&1
 }
 
 apply
