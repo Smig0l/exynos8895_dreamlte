@@ -28,8 +28,9 @@ user_pref("app.update.auto", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.translations.automaticallyPopup", false);
 user_pref("signon.rememberSignons", false);
-// Software WebRender: Panfrost (Mali-G71) draws WebRender's rounded-corner
-// and shadow clip masks wrong (notched borders, blotchy badges).
+// Software WebRender. GPU WebRender is broken for now (README "Firefox
+// kiosk"): Panfrost (Mali-G71) draws some shadows and glows as solid boxes,
+// and it costs ~0.9 W more than software at 1080p.
 user_pref("gfx.webrender.software", true);
 // 30 fps is enough for a dashboard and halves the redraw work (heat).
 user_pref("layout.frame_rate", 30);

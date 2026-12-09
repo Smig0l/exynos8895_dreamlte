@@ -777,9 +777,16 @@ https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
 30 s for the TV (`DP-1`) and opens there, else on the panel. Firefox is
 started again if it exits. Its profile is `/var/lib/s8-kiosk/profile`
 (no first-run pages, no session-restore prompt; the login cookie is kept).
-Firefox renders on the CPU (`gfx.webrender.software`): on the GPU,
-Panfrost draws WebRender's rounded corners and shadows wrong (notched
-borders, blotchy badges), and the GPU path saved no CPU with this page.
+Firefox renders on the CPU (`gfx.webrender.software`).
+
+**GPU rendering is broken for now (to fix later).** Firefox ESR blocklists
+this GPU; forced on (`gfx.webrender.all` true and `gfx.webrender.software`
+false, both needed because `prefs.js` keeps the old value) WebRender runs on
+Panfrost but draws some shadows and glows as solid boxes (a green block
+across a timeline, a red smear behind a badge, fuzzy bars), and it costs
+more: 6.0 W against 5.1 W for software at 1080p (2026-12-09, measured back
+to back; Firefox uses ~1.9 cores either way, the busy GPU pulls the memory
+bus to ~1.1 GHz). Details in HANDOFF-CPU.md §0.10.
 The TV runs at 1920×1080 (`output DP-1 mode` in `kiosk.conf`, overriding
 the settings applet). Firefox is capped at 30 fps (`layout.frame_rate`).
 Most of the CPU load is the page's own repainting (a large cross-fading
