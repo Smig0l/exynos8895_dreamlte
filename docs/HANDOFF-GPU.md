@@ -379,7 +379,7 @@ HANDOFF-HDMI.md):
 | Step | What |
 |---|---|
 | G3b | OPP table 260-546 MHz on ACPM g3d (tests G3D DVFS through the APM), `simple_ondemand` devfreq; check the PLL_G3D readback (+0x140) per OPP; add a CMU readback for g3d to clk-acpm like the CPU one |
-| G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle |
+| G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle. Part of the power work list, HANDOFF-CPU §0.10 (P5); the other unused domains (MFC, G2D, cam/ISP, DSP, VPU) are off since patch 0048 (IVA not yet). Since patch 0053 the GPU devfreq raises the MIF minimum (vendor gpu_dvfs_table): vkmark 1040 with MIF scaling, 492 when MIF only followed the CPUs |
 | G5 | done: patch 0038, passed on hardware (§0.2d) |
 | G6 | done: PanVK runs (Vulkan 1.0, vkmark 523), job faults without `PANVK_DEBUG=sync` (§0.2e) |
 | G7 | done on the panel: sway on Panfrost + simpledrm, `s8-desktop` session (§0.2f). Monitor waits for the DP KMS driver |

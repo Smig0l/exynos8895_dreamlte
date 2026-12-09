@@ -1,0 +1,100 @@
+arm64: dts: exynos8895: power domains of unused blocks
+
+S-Boot leaves all 15 PMU power domains on. Describe the camera/ISP chain
+(cam > isphq > isplp > srdz > dcam), DSP, G2D, MFC and VPU with the
+mainline exynos5433-pd binding: their vendor power-off is the plain
+CONFIGURATION = 0, wait for STATUS sequence. Nothing in Linux uses them,
+so genpd turns them off at late init once pd_ignore_unused is gone from
+the command line. The display (dpu0/1) and GPU (g3d) domains stay
+undescribed; iva, abox and vts need extra steps before power-off.
+
+Tested at runtime with /dev/mem: all nine power off from S-Boot's state
+and the system keeps running (HANDOFF-CPU 0.10).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1943,6 +1943,81 @@
+ 			reg = <0x16480000 0x10000>;
+ 		};
+ 
++		/*
++		 * Power domains of blocks Linux does not drive (camera/ISP chain,
++		 * DSP, G2D, MFC, VPU). S-Boot leaves every domain on; without a
++		 * consumer genpd turns these off at late init. Only domains whose
++		 * vendor power-off is the plain CONFIGURATION/STATUS sequence are
++		 * listed: dpu0/1 (display) and g3d (GPU) are in use, iva/abox/vts
++		 * need extra steps first (HANDOFF-CPU §0.10, P1b).
++		 */
++		pd_cam: power-domain@16484020 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16484020 0x20>;
++			#power-domain-cells = <0>;
++			label = "CAM";
++		};
++
++		pd_dsp: power-domain@164840a0 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x164840a0 0x20>;
++			#power-domain-cells = <0>;
++			label = "DSP";
++		};
++
++		pd_g2d: power-domain@164840c0 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x164840c0 0x20>;
++			#power-domain-cells = <0>;
++			label = "G2D";
++		};
++
++		pd_isphq: power-domain@16484100 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16484100 0x20>;
++			#power-domain-cells = <0>;
++			label = "ISPHQ";
++			power-domains = <&pd_cam>;
++		};
++
++		pd_isplp: power-domain@16484120 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16484120 0x20>;
++			#power-domain-cells = <0>;
++			label = "ISPLP";
++			power-domains = <&pd_isphq>;
++		};
++
++		pd_mfc: power-domain@16484160 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16484160 0x20>;
++			#power-domain-cells = <0>;
++			label = "MFC";
++		};
++
++		pd_vpu: power-domain@16484180 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16484180 0x20>;
++			#power-domain-cells = <0>;
++			label = "VPU";
++		};
++
++		pd_dcam: power-domain@16485220 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16485220 0x20>;
++			#power-domain-cells = <0>;
++			label = "DCAM";
++			power-domains = <&pd_srdz>;
++		};
++
++		pd_srdz: power-domain@16485420 {
++			compatible = "samsung,exynos5433-pd";
++			reg = <0x16485420 0x20>;
++			#power-domain-cells = <0>;
++			label = "SRDZ";
++			power-domains = <&pd_isplp>;
++		};
++
+ 		pinctrl_alive: pinctrl@164b0000 {
+ 			compatible = "samsung,exynos8895-pinctrl";
+ 			reg = <0x164b0000 0x1000>;

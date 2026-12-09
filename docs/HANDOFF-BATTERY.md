@@ -205,7 +205,13 @@ First boot, docked at 93 %:
   software; the charger's own thermal regulation still applies.
 - **Interrupts** (gpa1-6) instead of polling.
 - **Cable type** (USB vs. charger, BC1.2 via the MUIC; PD needs the
-  S2MM005 CCIC). The input limit stays at S-Boot's value.
+  S2MM005 CCIC). S-Boot leaves the input limit at 1.0 A; since
+  2026-12-09 the udev rule sets 1.8 A on every source (the kiosk drained
+  the battery at 1.0 A on a Pi supply). Untested on sources under 1.8 A:
+  does the MAX77865 input voltage regulation back off, or does the
+  source's overload protection cut out (replug loop)? Test procedure in
+  README "Battery and LED". Long term: set the limit from the PD/Rp
+  current the CCIC reports, when the source advertises it honestly.
 - **Fuel gauge model** is the one Android/S-Boot loaded; the driver does
   not reload it after a battery disconnect.
 - Haptics (vibrator) and the MUIC are not used.

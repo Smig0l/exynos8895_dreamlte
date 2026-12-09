@@ -1,0 +1,265 @@
+firmware: samsung: acpm: exynos8895 MIF constraint table; clk: MIF rate
+
+Before the Exynos8895 APM firmware scales MIF, the vendor kernel sends it
+the MIF levels with the INT minimum of each (ECT MINLOCK "dvfs_mif") on
+ACPM channel 1, then the level count and the current rate
+(exynos8895_mif_constraint_parse). Add a DVFS op for that message and
+have clk-acpm send the table once at probe.
+
+FREQ_GET answers 0 on this firmware, so also read MIF back from the CMU:
+PLL_MIF in CMU_MIF0 runs at twice the MIF rate; below 1014 MHz the
+firmware turns it off and runs the DRAM from a switch clock, and the
+last rate set is reported. The readback now seeds the last rate at
+probe, for the CPU clusters too.
+
+Tested by hand on the phone (/dev/mem ACPM): with the table sent, MIF
+FREQ_REQ moves the DRAM to 1540, 845 and 421 MHz and back.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/include/linux/firmware/samsung/exynos-acpm-protocol.h b/include/linux/firmware/samsung/exynos-acpm-protocol.h
+--- a/include/linux/firmware/samsung/exynos-acpm-protocol.h
++++ b/include/linux/firmware/samsung/exynos-acpm-protocol.h
+@@ -19,6 +19,10 @@
+ 	unsigned long (*get_rate)(struct acpm_handle *handle,
+ 				  unsigned int acpm_chan_id,
+ 				  unsigned int clk_id);
++	int (*set_constraint_table)(struct acpm_handle *handle,
++				    unsigned int acpm_chan_id,
++				    const u32 (*levels)[2], unsigned int count,
++				    unsigned long cur_rate);
+ };
+ 
+ struct acpm_pmic_ops {
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.h b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.h
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+@@ -17,5 +17,9 @@
+ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
+ 				 unsigned int acpm_chan_id,
+ 				 unsigned int clk_id);
++int acpm_dvfs_set_constraint_table(struct acpm_handle *handle,
++				   unsigned int acpm_chan_id,
++				   const u32 (*levels)[2], unsigned int count,
++				   unsigned long cur_rate);
+ 
+ #endif /* __EXYNOS_ACPM_DVFS_H__ */
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.c b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.c
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+@@ -20,6 +20,8 @@
+ 
+ #define ACPM_DVFS_FREQ_REQ		0
+ #define ACPM_DVFS_FREQ_GET		1
++#define ACPM_DVFS_DATA_INIT		5
++#define ACPM_DVFS_SET_CONST		1
+ 
+ static void acpm_dvfs_init_set_rate_cmd(u32 cmd[4], unsigned int clk_id,
+ 					unsigned long rate)
+@@ -66,3 +68,39 @@
+ 
+ 	return xfer.rxd[1] * HZ_PER_KHZ;
+ }
++
++/*
++ * Exynos8895: before the APM scales a bus domain (MIF), it wants that
++ * domain's levels with the minimum frequency of the dependent domain (INT)
++ * for each, then the level count and the current rate. Vendor kernel:
++ * exynos8895_mif_constraint_parse(), channel "acpm-ipc-channel = <1>".
++ */
++int acpm_dvfs_set_constraint_table(struct acpm_handle *handle,
++				   unsigned int acpm_chan_id,
++				   const u32 (*levels)[2], unsigned int count,
++				   unsigned long cur_rate)
++{
++	struct acpm_xfer xfer;
++	u32 cmd[4];
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		cmd[0] = i;
++		cmd[1] = levels[i][0];
++		cmd[2] = ACPM_DVFS_DATA_INIT;
++		cmd[3] = levels[i][1];
++		acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
++		ret = acpm_do_xfer(handle, &xfer);
++		if (ret)
++			return ret;
++	}
++
++	cmd[0] = count;
++	cmd[1] = cur_rate / HZ_PER_KHZ;
++	cmd[2] = ACPM_DVFS_DATA_INIT;
++	cmd[3] = ACPM_DVFS_SET_CONST;
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
++
++	return acpm_do_xfer(handle, &xfer);
++}
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -857,6 +857,7 @@
+ 	.dvfs = {
+ 		.set_rate = acpm_dvfs_set_rate,
+ 		.get_rate = acpm_dvfs_get_rate,
++		.set_constraint_table = acpm_dvfs_set_constraint_table,
+ 	},
+ 
+ 	.pmic = {
+diff --git a/drivers/clk/samsung/clk-acpm.c b/drivers/clk/samsung/clk-acpm.c
+--- a/drivers/clk/samsung/clk-acpm.c
++++ b/drivers/clk/samsung/clk-acpm.c
+@@ -28,7 +28,7 @@
+ 	const struct acpm_clk_driver_data *drv_data;
+ 	/* Read-back SoCs: CMU of this clock (or NULL) and last rate set */
+ 	void __iomem *cmu;
+-	u32 div_offset;
++	const struct acpm_clk_readback *rb;
+ 	unsigned long rate;
+ };
+ 
+@@ -43,7 +43,10 @@
+ struct acpm_clk_readback {
+ 	unsigned int id;
+ 	phys_addr_t cmu;
+-	u32 div_offset;
++	u32 pll_offset;
++	u32 mux_offset;		/* 0: no PLL/switch mux */
++	u32 div_offset;		/* 0: no divider */
++	u32 post_div;		/* fixed divider after the PLL (MIF: DDR 2x) */
+ };
+ 
+ struct acpm_clk_driver_data {
+@@ -55,6 +58,14 @@
+ 	/* Read the rate from the CMU (or the last rate set) instead */
+ 	const struct acpm_clk_readback *readback;
+ 	unsigned int nr_readback;
++	/*
++	 * Levels {kHz, dependent domain minimum kHz} of one clock, sent once
++	 * on another channel before the firmware scales that clock.
++	 */
++	const u32 (*constraints)[2];
++	unsigned int nr_constraints;
++	unsigned int constraint_clk;
++	unsigned int constraint_chan_id;
+ };
+ 
+ #define to_acpm_clk(clk) container_of(clk, struct acpm_clk, hw)
+@@ -112,7 +123,6 @@
+  * the big cluster (CMU 0x16800000), CPUCL1 the little one (0x16900000).
+  */
+ #define EXYNOS8895_OSC_HZ		(26 * HZ_PER_MHZ)
+-#define EXYNOS8895_PLL_CON0		0x0120
+ #define EXYNOS8895_PLL_ENABLE		BIT(31)
+ #define EXYNOS8895_PLL_M		GENMASK(25, 16)
+ #define EXYNOS8895_PLL_P		GENMASK(13, 8)
+@@ -121,9 +131,29 @@
+ #define EXYNOS8895_MUX_SELECT		BIT(0)
+ #define EXYNOS8895_DIV_RATIO		GENMASK(11, 0)
+ 
++/*
++ * MIF: PLL_MIF in CMU_MIF0 runs at twice the MIF rate (1794 MHz = 3588 MHz
++ * PLL). From 845 MHz down the firmware turns PLL_MIF off and runs the DRAM
++ * from a switch clock; then the last rate set is reported.
++ */
+ static const struct acpm_clk_readback exynos8895_acpm_readback[] = {
+-	{ .id = 2, .cmu = 0x16800000, .div_offset = 0x180c },
+-	{ .id = 3, .cmu = 0x16900000, .div_offset = 0x1814 },
++	{ .id = 0, .cmu = 0x16000000, .pll_offset = 0x100, .post_div = 2 },
++	{ .id = 2, .cmu = 0x16800000, .pll_offset = 0x120,
++	  .mux_offset = 0x1000, .div_offset = 0x180c, .post_div = 1 },
++	{ .id = 3, .cmu = 0x16900000, .pll_offset = 0x120,
++	  .mux_offset = 0x1000, .div_offset = 0x1814, .post_div = 1 },
++};
++
++/*
++ * MIF levels with the INT minimum for each (ECT MINLOCK "dvfs_mif" of the
++ * S-Boot ECT, the same on every 8895), for channel 1. 2093/2002 MHz are
++ * left out: the APM has no voltage for them (fvmap 0 uV).
++ */
++static const u32 exynos8895_mif_constraints[][2] = {
++	{ 1794000, 400000 }, { 1540000, 267000 }, { 1352000, 267000 },
++	{ 1014000, 107000 }, { 845000, 107000 }, { 676000, 107000 },
++	{ 546000, 107000 }, { 421000, 107000 }, { 286000, 107000 },
++	{ 208000, 107000 },
+ };
+ 
+ static unsigned long bypass_acpm_exynos850_get_rate(struct clk_hw *hw,
+@@ -145,6 +175,10 @@
+ 	.mbox_chan_id = 0,
+ 	.readback = exynos8895_acpm_readback,
+ 	.nr_readback = ARRAY_SIZE(exynos8895_acpm_readback),
++	.constraints = exynos8895_mif_constraints,
++	.nr_constraints = ARRAY_SIZE(exynos8895_mif_constraints),
++	.constraint_clk = 0,
++	.constraint_chan_id = 1,
+ };
+ 
+ static const struct acpm_clk_driver_data acpm_clk_gs101 = {
+@@ -155,25 +189,29 @@
+ 
+ static unsigned long acpm_clk_readback_rate(struct acpm_clk *clk)
+ {
+-	u32 pll, m, p, s, div;
++	const struct acpm_clk_readback *rb = clk->rb;
++	u32 pll, m, p, s, div = 1;
+ 
+ 	if (!clk->cmu)
+ 		return clk->rate;
+ 
+-	pll = readl(clk->cmu + EXYNOS8895_PLL_CON0);
++	pll = readl(clk->cmu + rb->pll_offset);
+ 	m = FIELD_GET(EXYNOS8895_PLL_M, pll);
+ 	p = FIELD_GET(EXYNOS8895_PLL_P, pll);
+ 	s = FIELD_GET(EXYNOS8895_PLL_S, pll);
+ 
+ 	/* On the switch clock (mid-change) or PLL off: trust the last set. */
+ 	if (!(pll & EXYNOS8895_PLL_ENABLE) || !p ||
+-	    (readl(clk->cmu + EXYNOS8895_MUX_CPU_PLL) & EXYNOS8895_MUX_SELECT))
++	    (rb->mux_offset &&
++	     (readl(clk->cmu + rb->mux_offset) & EXYNOS8895_MUX_SELECT)))
+ 		return clk->rate;
+ 
+-	div = FIELD_GET(EXYNOS8895_DIV_RATIO,
+-			readl(clk->cmu + clk->div_offset)) + 1;
++	if (rb->div_offset)
++		div = FIELD_GET(EXYNOS8895_DIV_RATIO,
++				readl(clk->cmu + rb->div_offset)) + 1;
+ 
+-	return div_u64((u64)EXYNOS8895_OSC_HZ * m, (p << s) * div);
++	return div_u64((u64)EXYNOS8895_OSC_HZ * m,
++		       (p << s) * div * rb->post_div);
+ }
+ 
+ static unsigned long acpm_clk_recalc_rate(struct clk_hw *hw,
+@@ -293,7 +331,9 @@
+ 			aclk->cmu = devm_ioremap(dev, rb->cmu, SZ_8K);
+ 			if (!aclk->cmu)
+ 				return -ENOMEM;
+-			aclk->div_offset = rb->div_offset;
++			aclk->rb = rb;
++			/* Seed "last rate set" with the boot rate */
++			aclk->rate = acpm_clk_readback_rate(aclk);
+ 		}
+ 
+ 		hws[i] = &aclk->hw;
+@@ -304,6 +344,18 @@
+ 					     "Failed to register clock\n");
+ 	}
+ 
++	if (drv_data->nr_constraints) {
++		struct acpm_clk *aclk = &aclks[drv_data->constraint_clk];
++
++		err = acpm_handle->ops->dvfs.set_constraint_table(acpm_handle,
++				drv_data->constraint_chan_id,
++				drv_data->constraints, drv_data->nr_constraints,
++				clk_hw_get_rate(&aclk->hw));
++		if (err)
++			dev_warn(dev, "%s: constraint table not accepted (%d)\n",
++				 drv_data->clks[drv_data->constraint_clk].name, err);
++	}
++
+ 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+ 					   clk_data);
+ }

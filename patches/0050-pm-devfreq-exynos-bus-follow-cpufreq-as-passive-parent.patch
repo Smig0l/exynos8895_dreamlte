@@ -1,0 +1,85 @@
+PM / devfreq: exynos-bus: follow cpufreq as passive parent
+
+Add a "samsung,cpufreq-parent" property: the bus then uses the passive
+governor with cpufreq as parent (CPUFREQ_PARENT_DEV, as mtk-cci-devfreq
+does). The CPU OPPs name the minimum bus OPP each with required-opps.
+
+Exynos8895's MIF has no load monitor in the vendor kernel either: it
+follows CPU (ECT MINLOCK) and other minimum requests.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -337,7 +337,8 @@
+ }
+ 
+ static int exynos_bus_profile_init_passive(struct exynos_bus *bus,
+-					   struct devfreq_dev_profile *profile)
++					   struct devfreq_dev_profile *profile,
++					   bool cpufreq_parent)
+ {
+ 	struct device *dev = bus->dev;
+ 	struct devfreq_passive_data *passive_data;
+@@ -347,16 +348,24 @@
+ 	profile->target = exynos_bus_target;
+ 	profile->exit = exynos_bus_passive_exit;
+ 
+-	/* Get the instance of parent devfreq device */
+-	parent_devfreq = devfreq_get_devfreq_by_phandle(dev, "devfreq", 0);
+-	if (IS_ERR(parent_devfreq))
+-		return -EPROBE_DEFER;
+-
+ 	passive_data = devm_kzalloc_obj(dev, *passive_data);
+ 	if (!passive_data)
+ 		return -ENOMEM;
+ 
+-	passive_data->parent = parent_devfreq;
++	if (cpufreq_parent) {
++		/*
++		 * Follow the CPUs: the CPU OPPs point at this bus's OPPs with
++		 * required-opps (a minimum bus rate per CPU rate).
++		 */
++		passive_data->parent_type = CPUFREQ_PARENT_DEV;
++	} else {
++		/* Get the instance of parent devfreq device */
++		parent_devfreq = devfreq_get_devfreq_by_phandle(dev, "devfreq", 0);
++		if (IS_ERR(parent_devfreq))
++			return -EPROBE_DEFER;
++
++		passive_data->parent = parent_devfreq;
++	}
+ 
+ 	/* Add devfreq device for exynos bus with passive governor */
+ 	bus->devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_PASSIVE,
+@@ -378,7 +387,7 @@
+ 	struct exynos_bus *bus;
+ 	int ret, max_state;
+ 	unsigned long min_freq, max_freq;
+-	bool passive = false;
++	bool passive = false, cpufreq_parent;
+ 
+ 	if (!np) {
+ 		dev_err(dev, "failed to find devicetree node\n");
+@@ -396,8 +405,9 @@
+ 	if (!profile)
+ 		return -ENOMEM;
+ 
++	cpufreq_parent = of_property_read_bool(np, "samsung,cpufreq-parent");
+ 	node = of_parse_phandle(dev->of_node, "devfreq", 0);
+-	if (node) {
++	if (node || cpufreq_parent) {
+ 		of_node_put(node);
+ 		passive = true;
+ 	} else {
+@@ -412,7 +422,8 @@
+ 		goto err_reg;
+ 
+ 	if (passive)
+-		ret = exynos_bus_profile_init_passive(bus, profile);
++		ret = exynos_bus_profile_init_passive(bus, profile,
++						      cpufreq_parent);
+ 	else
+ 		ret = exynos_bus_profile_init(bus, profile);
+ 

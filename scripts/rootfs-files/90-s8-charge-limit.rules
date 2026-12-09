@@ -5,3 +5,13 @@
 # The end threshold is written first (start must stay below it).
 ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="max77865-battery", \
   ATTR{charge_control_end_threshold}="80", ATTR{charge_control_start_threshold}="75"
+
+# Input current limit: S-Boot leaves 1.0 A, less than the kiosk draws
+# (Firefox at 1080p), so the battery drained while docked. 1.8 A is the
+# vendor maximum; it is a ceiling, the phone draws only what it needs.
+# Tested 2026-12-09 with a Raspberry Pi USB-C supply through the HDMI
+# adapter (which advertises only 5 V 1 A): battery +0.3..0.7 A instead of
+# -0.2..-0.6 A. Not tested on weaker sources (e.g. a 5 V 0.9 A TV port):
+# see README "Battery and LED" before using one.
+ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="max77865-charger", \
+  ATTR{input_current_limit}="1800000"

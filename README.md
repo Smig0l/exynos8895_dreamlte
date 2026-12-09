@@ -9,7 +9,7 @@ into a normal Android `boot.img`.
 All kernel and uniLoader changes are kept as patch files in `patches/`, on
 top of clean upstream checkouts.
 
-## Status (2026-12-07)
+## Status (2026-12-09)
 
 | Area | Status | Notes |
 |---|---|---|
@@ -19,6 +19,7 @@ top of clean upstream checkouts.
 | CPU idle | ✅ on (short test) | PSCI core power down (0x10000) for both clusters, MCT broadcast timer (patch 0034). The firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). All 8 CPUs idled 140 s without problems; earlier versions froze intermittently. **Still needs a long test run** (hours, overnight idle); if it freezes, drop the cmdline option and idle starts disabled | Cluster power down not done. HANDOFF-CPU.md §0.9 |
 | Thermal (TMU) | ✅ works | New multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise CPU throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §0.9 |
 | Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
+| **Power domains, memory bus (MIF) scaling** | ✅ works (short test) | The 9 power domains of unused blocks (camera/ISP chain, DSP, G2D, MFC, VPU) are turned off at boot (patch 0048, `pd_ignore_unused` dropped). MIF devfreq through ACPM (patches 0049–0053): 421–1794 MHz, follows the CPUs (ECT MINLOCK table) and the GPU (vendor table); it was fixed at 1794 MHz. Kiosk about 0.3–0.5 W less. Long test run not done yet. [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.10 |
 | **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on the DECON0/DSIM pipeline S-Boot sets up: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). Replaced simpledrm, which copied every frame on the CPU (about one core). `exynos8895_decon.enable=0` brings simpledrm back. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event and was absent; patch 0039 resets it then (tested by emptying the event queue and binding again) |
@@ -52,7 +53,7 @@ Detailed engineering notes per subsystem are in the handoff files:
 | [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015); zero-copy panel KMS driver with test results (0040–0041) |
 | [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
 | [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
-| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results |
+| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results ; §0.10: power work list, power domains of unused blocks and MIF devfreq (0048–0053), ECT from S-Boot, ACPM by hand, measurements |
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | §0: Panfrost (0036), devfreq (0037), throttling (0038), Vulkan (G6) and the sway desktop on the GPU (G7) with test results. Study: Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
 
 ## Next goals
@@ -121,8 +122,10 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    scaling is done** (patches 0027–0030, §0.8). EAS numbers, the TMU driver
    with thermal zones (which removes the 1703/1456 MHz cap) work on the
    phone (patches 0031–0033); core idle (0034–0035) is on and passed a
-   short test; it still needs a long test run (§0.9). Still
-   open: cluster power down, MIF devfreq, s2idle. All DVFS
+   short test; it still needs a long test run (§0.9). **MIF devfreq and
+   the power domains of unused blocks are done** (patches 0048–0053, short
+   test, §0.10). Still open: cluster power down, VTS/abox/IVA domains,
+   a display bandwidth vote, s2idle. All DVFS
    domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
    running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
    "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
@@ -236,6 +239,12 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0039-input-s6sy761-reset-the-controller-if-it-missed-the-boot-event.patch` | Touch: software reset + wait when the boot-complete event is missing (warm reboot, placeholder supplies), as the vendor driver does |
 | `0040-drm-add-exynos8895-zero-copy-kms-for-the-sboot-panel.patch` | DRM driver `exynos8895` for the panel: keeps S-Boot's DECON0/DSIM/panel setup, page flips repoint DPU DMA G0 + DECON shadow update, vblank from the frame IRQs, GEM DMA (CMA) buffers, removes simpledrm |
 | `0041-arm64-dts-exynos8895-dreamlte-add-the-panel-kms-node.patch` | Its DT node: DECON0 + G0 registers, SPI 143/144, S-Boot's framebuffer as the "off" buffer |
+| `0048-arm64-dts-exynos8895-power-domains-of-unused-blocks.patch` | `exynos5433-pd` nodes for cam, isphq, isplp, srdz, dcam, dsp, g2d, mfc, vpu: genpd turns them off at boot |
+| `0049-firmware-acpm-clk-exynos8895-mif-constraints-and-rate.patch` | ACPM op for the MIF→INT constraint table (channel 1), sent by clk-acpm at probe; MIF rate read back from PLL_MIF |
+| `0050-pm-devfreq-exynos-bus-follow-cpufreq-as-passive-parent.patch` | exynos-bus: `samsung,cpufreq-parent` (passive governor, cpufreq as parent) |
+| `0051-arm64-dts-exynos8895-mif-devfreq-following-the-cpus.patch` | MIF OPP table 421–1794 MHz, `bus-mif` node, `required-opps` on every CPU OPP (ECT MINLOCK) |
+| `0052-pm-devfreq-exynos-bus-minimum-rate-votes.patch` | exynos-bus: `samsung,devfreq-voters` + `samsung,voter-levels`, PM QoS minimum from other devfreq devices (applied from a work item) |
+| `0053-arm64-dts-exynos8895-let-the-gpu-raise-the-mif-minimum.patch` | GPU 260/338/385/455/546 MHz → MIF ≥ 421/1014/1352/1540/1794 MHz |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -270,6 +279,8 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-growfs.service` | First boot of the UFS image: grows the filesystem to the whole USERDATA, once |
 | `scripts/backup-ufs-partitions.sh` | Run on the PC: read-only copy of every small UFS partition (EFS, PARAM, boot LUs) over ssh |
 | `scripts/ufs-install-rootfs.sh` | Run on the phone: backup of small UFS partitions, then copies the running SD root onto USERDATA (SD → UFS migration) |
+| `scripts/acpm-tool.py` | Run on the phone: ACPM messages by hand through `/dev/mem` (MIF/INT clock registers, channel table, MIF constraint table, MIF rate). Research tool, HANDOFF-CPU §0.10 |
+| `scripts/ect-parse.py` | Prints the DVFS levels and MINLOCK tables of the ECT inside an S-Boot image (`/dev/sdb` copied from the phone) |
 
 ## Prerequisites
 
@@ -831,6 +842,28 @@ The limit stops charging at 80 % and resumes below 75 %; the phone runs
 from the charger in between. The boot default is in
 `/etc/udev/rules.d/90-s8-charge-limit.rules`.
 
+The same rule raises the charger's input current limit from the
+bootloader's 1.0 A to 1.8 A. At 1.0 A the kiosk (Firefox on the TV) used
+more than the cable gave and the battery drained while docked. 1.8 A is a
+ceiling, not a demand: with a Raspberry Pi USB-C supply behind the HDMI
+adapter the battery charges at 0.3–0.7 A.
+
+**Weaker chargers are untested.** On a source that gives less than 1.8 A
+(a TV's USB port, 5 V 0.9 A) the charger chip should lower its own draw when
+the voltage sags; if it doesn't, the source's overload protection cuts out
+and the phone keeps seeing the cable unplug and replug. Before relying on
+such a source, test for up to 60 s:
+
+```sh
+C=/sys/class/power_supply/max77865-charger
+for i in $(seq 10); do sleep 3; echo "online $(cat $C/online) ibat $(cat $B/current_now)"; done
+dmesg | grep -iE 's2mm005.*(detached|attached)' | tail   # replug loop = bad
+```
+
+`online` must stay 1 with no detach/attach lines. If it flaps, go back to
+1.0 A with `echo 1000000 > $C/input_current_limit`. A source under about
+1.5 A can't run the kiosk anyway: the battery drains either way.
+
 | LED | Meaning |
 |---|---|
 | red | charging |
@@ -922,8 +955,9 @@ The Wi-Fi works, but the hardware and Samsung's firmware need workarounds:
   which doesn't read mainline's ramoops. Use the USB network, or the
   initramfs fallback that writes to SD p1 `s8-logs/`.
 - **Command line:** set at build time (`CONFIG_CMDLINE`) and includes
-  `clk_ignore_unused pd_ignore_unused`, because some bus clocks on the
-  USB/PCIe paths aren't described yet.
+  `clk_ignore_unused`, because some bus clocks on the USB/PCIe paths
+  aren't described yet (179 gate clocks are on without a consumer).
+  `pd_ignore_unused` is gone since patch 0048.
 - **USB:** high speed only; SuperSpeed PHY setup (CR-port writes) is skipped.
 - Removing the SD card while Debian runs *from it* (fallback boot) crashes
   userspace. With the UFS root it is safe.

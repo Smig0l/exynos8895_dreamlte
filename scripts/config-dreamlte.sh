@@ -131,6 +131,11 @@ $C -e EXYNOS8895_CPUPM
 # (simple_ondemand, already on) 260-546 MHz through ACPM g3d. No power
 # domain yet (S-Boot leaves pd_g3d on). See HANDOFF-GPU.md §0.
 $C -e DRM_PANFROST
+# Power (HANDOFF-CPU.md §0.10): unused power domains described in DT
+# (patch 0048) go off at late init now that pd_ignore_unused is gone from
+# CMDLINE. MIF devfreq (patches 0049-0051): exynos-bus on the ACPM MIF
+# clock, passive governor following cpufreq through required-opps.
+$C -e EXYNOS_PM_DOMAINS -e PM_DEVFREQ -e DEVFREQ_GOV_PASSIVE -e ARM_EXYNOS_BUS_DEVFREQ
 # Netconsole, set up at runtime over usb0 (configfs), to catch logs of hangs
 $C -e NETDEVICES -e NETCONSOLE -e NETCONSOLE_DYNAMIC -e CONFIGFS_FS
 $C -e PARTITION_ADVANCED -e EFI_PARTITION
@@ -152,6 +157,6 @@ $C -e IKCONFIG -e IKCONFIG_PROC -e PRINTK_TIME
 # Default cmdline (used when the dtb has no bootargs): root on SD partition 2
 # UFS verified at HS-G3 x2. Bring-up knobs if needed: ufs_exynos.max_hs_gear=N,
 # ufs_exynos.max_lanes=N (patch 0008); probe_enable/skip_smc need patches/debug/0011
-$C --set-str CMDLINE "console=tty0 root=/dev/mmcblk0p2 rootwait rw loglevel=7 clk_ignore_unused pd_ignore_unused exynos8895_cpupm.idle=1"
+$C --set-str CMDLINE "console=tty0 root=/dev/mmcblk0p2 rootwait rw loglevel=7 clk_ignore_unused exynos8895_cpupm.idle=1"
 
 make O=$O olddefconfig

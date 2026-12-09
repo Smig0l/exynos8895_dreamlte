@@ -1,0 +1,25 @@
+arm64: dts: exynos8895: let the GPU raise the MIF minimum
+
+The vendor gpu_dvfs_table asks MIF >= 421/1014/1352/1540/1794 MHz at
+GPU 260/338/385/455/546 MHz. Vote the same from the Panfrost devfreq.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -429,6 +429,14 @@
+ 		clock-names = "bus";
+ 		operating-points-v2 = <&mif_opp_table>;
+ 		samsung,cpufreq-parent;
++		/*
++		 * The GPU raises the MIF minimum (vendor gpu_dvfs_table):
++		 * <voter GPU-kHz MIF-kHz>.
++		 */
++		samsung,devfreq-voters = <&gpu>;
++		samsung,voter-levels = <0 260000 421000>, <0 338000 1014000>,
++				       <0 385000 1352000>, <0 455000 1540000>,
++				       <0 546000 1794000>;
+ 	};
+ 
+ 	/*

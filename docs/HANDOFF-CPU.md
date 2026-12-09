@@ -1,7 +1,12 @@
 # Handoff: Galaxy S8 (dreamlte) mainline — CPU clocks, DVFS, idle, thermal, scheduling, PM
 
 Study file (2026-12-07), now also the work log: DVFS is done (§0.8), EAS,
-thermal and idle are built and wait for a test (§0.9). It first recorded what
+thermal and idle work (§0.9, idle long run still open). §0.10 is the power
+work list. **Status 2026-12-09:** power domains of unused blocks off at
+boot and MIF devfreq following CPUs + GPU (patches 0048-0053) run on phone
+2 (kernel #59, short test passed; long run not done). Open: long run,
+display bandwidth vote / 4K30 with MIF below 1794, VTS/abox/IVA domains
+(P1b), clock gating (P3), cluster power down (P4), GPU runtime PM (P5). It first recorded what
 the current kernel does for the CPUs, what the vendor kernel does, what
 mainline (7.4-rc5, `linux/` @ d14d00a5fea1) already has that can be reused,
 and the work list to get there. It was first written from the sources only. The §8 runtime checks
@@ -572,7 +577,243 @@ step-by-step enabling, then the 5-minute soak with all CPUs on.
    (`echo 1 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`) to see
    which cluster it is.
 
+### 0.10 Power work list (2026-12-09): why the docked phone runs hot
+
+Trigger: the kiosk (Firefox on the TV, software rendering, 30 fps) froze
+the phone after about 2 h on the HDMI adapter. The big cores read 80-92 °C
+under that load and already sit at their first throttle trip (83 °C, big
+max 2314 → 2002 MHz). The TMU already reads **60-69 °C at boot**, before any
+load. Besides Firefox (its own topic, not tracked here), the kernel leaves a
+lot on that Android turns off. Read on the phone (kernel with 0001-0047,
+`clk_ignore_unused pd_ignore_unused exynos8895_cpupm.idle=1`):
+
+| What | State on the phone (2026-12-09) | Vendor |
+|---|---|---|
+| PMU power domains | **all 15 on** (CONFIGURATION 0xF, STATUS 0x3000F): abox, cam, dbg, dcam, dpu0, dpu1, dsp, g2d, g3d, isphq, isplp, iva, mfc, srdz, vpu. No PD driver, no `power-domains` in DT, `pd_ignore_unused` | genpd turns off every domain nobody uses |
+| CMU auto clock gating | `CMU_CONTROLLER_OPTION` (+0x800) bit 28 = 1 on **all 33 CMUs**; bit 29 (power management) only on APM, BUS1, BUSC, CMU(TOP), CORE, MIF0-3, PERIS | same bits; plus per-gate Q-channel (`QCH_CON_*`) and `BUS_COMPONENT_DRCG_EN` in the sysregs |
+| Unused gate clocks | `clk_ignore_unused`: 161 of 487 clocks in `clk_summary` have a rate, nothing gates those without a consumer | gated |
+| MIF / INT bus DVFS | none. **`clk_rate` of the ACPM `mif` and `int` clocks reads 0** (cpucl0 reads 1937 MHz fine) | devfreq MIF 421-2093 MHz (boot 1794), INT 107-667 MHz, CPU→MIF minimum tables |
+| CPU idle | per-core power down (state1) on all 8 CPUs, shallow only | + big-cluster power down (CPD), SICD |
+| GPU | Panfrost, devfreq 260-546 MHz, sits at 260 MHz idle, domain always on | runtime PM turns pd_g3d off when idle |
+
+Measuring: there is no input power meter, but the fuel gauge's
+`current_now` measures the battery side. To see the system draw, hold the
+charger off and the input low for the test, so the battery carries the load:
+```sh
+B=/sys/class/power_supply/max77865-battery; C=/sys/class/power_supply/max77865-charger
+echo inhibit-charge > $B/charge_behaviour; echo 100000 > $C/input_current_limit
+for i in $(seq 10); do sleep 3; cat $B/current_now; done   # average, negative = draw
+echo auto > $B/charge_behaviour; echo 1800000 > $C/input_current_limit
+```
+Compare averages before/after each change (same load, same screen state), plus
+the TMU zones after a few minutes. Firefox makes the load noisy: use long
+averages or a quiet desktop. Keep each run ≤60 s.
+
+Work list, cheapest first:
+
+| # | Step | How | Risk |
+|---|---|---|---|
+| P0 | Baseline | the method above, three states: kiosk on, sway idle, console only | none |
+| P1 | **Turn off unused power domains** — done: patch 0048 | First at runtime: write 0 to CONFIGURATION, wait for STATUS[3:0] = 0, leaves before parents (dcam → srdz → isplp → isphq → cam; dsp, g2d, mfc, vpu alone). Then DT: `samsung,exynos5433-pd` nodes (mainline `exynos-pm-domains.c` already does exactly the vendor's 9 plain sequences: write 0xF/0, poll +4) with the vendor parent links, and drop `pd_ignore_unused` from CMDLINE: genpd then powers off every described domain without consumers at `late_initcall_sync`. **Describe only unused domains**: leave dpu0/dpu1 (display, in use) and g3d out of DT until they have consumers, or genpd turns them off under the display/GPU | low: nothing in Linux touches these blocks. A bus access to a powered-off block hangs the bus (no CMU driver exists for them, so `clk_summary` does not read them) |
+| P1b | iva, abox | iva_off first stops the VMCU (`0x136D0028` bit 0 = 0, then `0x136D0000` bit 0 = 0); abox_off first sets `ABOX_CA7_OPTION` (PMU 0x2528) bit 16. Needs a small pd variant or a one-shot quirk | medium |
+| P1c | dbg | CoreSight; vendor keeps it `disabled` (unmanaged). Leave on unless debug is never needed | — |
+| P2 | MIF/INT bus DVFS — MIF done: patches 0049-0053; INT follows through the APM constraint | first find why ACPM FREQ_GET returns 0 for mif/int (does the APM need a DVFS init for those domains, like the vendor `exynos_devfreq` probe sends?). Then devfreq on the ACPM `mif` clock with the vendor OPPs (ECT/fvmap), `passive` governor following cpufreq (vendor `mif-perf` tables), INT the same | medium: memory too slow = display underruns (DECON reads the framebuffer from DRAM; 4K30 on DP needs the most bandwidth) |
+| P3 | Clock gating | check per-gate state first: the CMUs already have auto gating on, so dropping `clk_ignore_unused` may gain little. Read `CLK_CON_GAT_*` (manual vs auto bits) for the mainline CMUs (TOP, PERIS, PERIC0/1, FSYS0/1) and the vendor `QCH_CON_*` / `BUS_COMPONENT_DRCG_EN`. Mainline has `auto_clock_gate` + `drcg_offset` support in `clk.c` (gs101, 5515). Then test without `clk_ignore_unused`: everything a driver uses must claim its clocks (DP pclk does; check UFS, SD, USB, Wi-Fi PCIe, DECON) | medium: an unclaimed clock gated = a dead device or bus hang |
+| P4 | Idle soak + big-cluster power down | finish the §0.9 long run first. Then CPD (§2 "CPU idle states"): `CLUSTERn_CPUSEQUENCER_OPTION` bit 0 + PSCI 0x01000000 from the last big core | medium-high (the B2/B3 hangs) |
+| P5 | GPU off when idle | HANDOFF-GPU G3c: pd_g3d with the PLL steps (g3d_off writes 0x13800100/0x140/0x148), runtime PM in Panfrost | medium |
+
+P1 is the first step: no new driver, the largest silicon blocks (camera
+ISP chain, DSP, IVA, VPU, MFC) and an easy runtime test.
+
+#### P0/P1 first results (2026-12-09, at runtime with /dev/mem, kiosk running)
+
+Script: write CONFIGURATION, poll STATUS[3:0] for up to 100 ms, order
+dcam, srdz, isplp, isphq, cam, dsp, g2d, mfc, vpu (reverse to power on).
+
+| State | Battery current (avg of 12 × 2 s, input held at 100 mA) |
+|---|---|
+| baseline, all on | −1530 mA at 3.68 V (≈ 5.6 W from the battery, ≈ 6 W in all) |
+| 9 domains off | −1616 mA |
+| back on | −1551 mA |
+| (off attempt that failed, see below: still on) | −1492 mA |
+
+- **The first power-off from S-Boot's state works**: all 9 went to STATUS
+  0x001C0000 at once, no dmesg noise, the system kept running.
+- **No difference visible under the kiosk load**: the spread with Firefox
+  running is about ±100 mA, larger than any change. The saving of these
+  domains is below ~0.4 W here, probably because their clocks were already
+  auto-gated (bit 28 on every CMU) and only leakage was left. Still to
+  measure on a quiet system (sway idle / console), where 0.1-0.3 W would
+  show. The kiosk heat is the CPU (Firefox) and whatever P2/P3 find, not
+  these domains.
+- **Power on → off again fails**: after switching them back on (0xF,
+  STATUS 0x0009000F), a second power-off times out and stays at 0x0009000F
+  (sequencer stuck in the power-down request). Put back to 0xF, the system
+  is fine. So power-on leaves the block in a state (reset CMU defaults:
+  Q-channels / bus LPI handshake not answering) that blocks the next
+  power-down. The vendor `*_on`/`*_save` sequences restore the CMU
+  registers (QCH_CON_*, CONTROLLER_OPTION, DRCG) on every power-on, which
+  is probably what makes the cycle work. For P1 as planned (genpd turns
+  unused domains off once at boot) this does not matter; any domain that
+  later gets a consumer (MFC, G3D) needs that restore before runtime PM.
+- Because of the small gain, P2 (bus DVFS) and P3 (per-gate state) move
+  ahead of the P1 DT work in priority; P1 stays cheap to do anyway.
+
+#### P2 research: MIF DVFS through ACPM works by hand (2026-12-09)
+
+Tools: `scripts/acpm-tool.py` (ACPM by hand through /dev/mem: `regs`,
+`chans`, `send`, `mif-init`, `mif KHZ`) and `scripts/ect-parse.py`.
+`busybox` is not part of the rootfs: copy the workspace's `busybox/busybox`
+to `/usr/local/bin/` when `devmem` is needed.
+
+**ECT found.** It ships inside S-Boot on the boot LUN `/dev/sdb` ("PARA",
+version 003j, 44904 bytes at byte 285696; blocks PLL, DVFS, ASV, GEN,
+NEWTIME, THERMAL, MINLOCK). No reserved-memory dump needed (§8 check 3 is
+done this way). `ect-parse.py` prints any DVFS domain and the MINLOCK tables:
+
+| MIF kHz | PLL_MIF (0x16000100) | CMU_TOP regs (ECT dvfs_mif list) | MINLOCK INT min |
+|---|---|---|---|
+| 2093000, 2002000 | idx 0, 1 | — | 400000 (fvmap 0 µV: not used) |
+| **1794000** (boot) | idx 2: M=414 P=3 → 3588 MHz | PLL_SHARED1 0x140, CORE_BUS mux 0x1034 = 1, div 0x1834 = 0 | 400000 |
+| 1540000 / 1352000 | idx 3 / 4 | mux 2 / 3 | 267000 |
+| 1014000 | idx 5 | mux 4 | 107000 |
+| 845000 … 208000 | **PLL off** (DDR from the switch clock, PLL_SHARED1 retuned) | mux 5, top idx 6…11 | 107000 |
+
+MINLOCK also has big-CPU → MIF minimums (2808 MHz → 845, 2704-1469 →
+676, 1261 → 546, ≤1170 → 208 MHz) and G3D → INT ones. The `mif-perf`
+numbers in §2 (big 2314 → MIF 1794) are from the vendor DT's cpufreq node,
+the ECT asks much less.
+
+**The sequence that works** (cpufreq held on the userspace governor while
+sending on ch 0, see the tool's docstring):
+
+1. Channel 1, once: per MIF level `{level, kHz, DATA_INIT 5, INT min}` for
+   1794000 … 208000 (10 levels), then `{10, 1794000, 5, SET_CONST 1}`
+   (vendor `exynos8895_mif_constraint_parse`). Every reply: `0x003f0000, kHz`.
+2. Channel 0: `{0 (MIF), kHz, FREQ_REQ 0, 0}` = the same request as the CPUs.
+   Reply echoes the rate. FREQ_GET still answers 0: read the CMU (table above).
+
+Not tested: step 2 without step 1.
+
+| MIF | PLL_MIF | PLL_SHARED1 | Battery current, kiosk, CPUs pinned | TV (DP 1080p) |
+|---|---|---|---|---|
+| 1794 MHz (control) | 3588 MHz | 1866 MHz | −1335 mA | ok |
+| 1540 MHz | 3078 MHz | 1866 MHz (stable bit clear) | — | ok |
+| 845 MHz | off | 1690 MHz | −1315 mA | ok |
+| 421 MHz | off | 842 MHz | −1235 mA (temps 1-3 °C lower) | ok |
+
+Every switch went back to 1794 MHz cleanly, and no dmesg message. Results:
+
+- **MIF scaling is worth ~0.35 W at the floor under the kiosk load**, less
+  than hoped (the kiosk is CPU-bound). Probably more at idle (not measured).
+- **Pinning cpufreq (userspace governor at the current rate) alone took
+  ~200 mA off** compared with schedutil (−1335 vs −1530…−1616 mA). schedutil
+  pushes the big cores to high OPPs for Firefox: a big-core frequency cap
+  in kiosk mode is the bigger, cheaper win.
+
+Kernel plan for P2:
+
+1. clk-acpm: MIF/INT readback from the CMU (PLL_MIF on, else the switch
+   path) or cache the last set rate, so `clk_get_rate` is not 0.
+2. A small driver (or an ACPM client in clk-acpm's probe) sends the ch-1
+   table once. Values from DT (an OPP table with `opp-peak-kBps` or a
+   custom `samsung,int-min-khz` per OPP) instead of parsing the ECT in the
+   kernel.
+3. devfreq: mainline `exynos-bus` (`samsung,exynos-bus`) on the ACPM `mif`
+   clock + OPP table 208-1794 MHz. Governor: `simple_ondemand` with PPMU
+   (`samsung,exynos-ppmu-v2` devfreq-event, addresses from the vendor
+   `um_list`), or passive on cpufreq via `required-opps` (MINLOCK table).
+   Plus a floor while DP runs at 4K (not tested below 1794 MHz at 4K30).
+4. INT the same way later (it follows the MIF constraint in the APM now).
+
+#### More runtime findings (2026-12-09)
+
+- **Modem (CP) is already off**: PMU `CP_STAT` (0x16480038) = 1
+  (CP_PWRDN_DONE). `CP_CTRL_NS` cannot be read from Linux (secure).
+- **VTS** (voice trigger, PMU 0x41A0) was a 16th domain left on. **VTS, abox
+  and IVA power off fine** with the vendor pre-steps, from S-Boot's state:
+  VTS: `MUX_CLK_VTS_CMUREF` (0x14001000) bit 0 = 0 (it already was), wait
+  bit 16; abox: `ABOX_CA7_OPTION` (PMU 0x2528) bit 16 = 1; IVA: VMCU_CTRL
+  (0x136D0028) bit 0 = 0, then 0x136D0000 bit 0 = 0 (they were 3 and 5).
+  Each then reached STATUS 0x001C0000; the kiosk kept running. These need a
+  small pd variant or a one-time quirk before they can go into DT (P1b).
+- **Clock survey (P3)**: 179 gate clocks are hardware-enabled with no
+  consumer: CMU_TOP 54, PERIC1 37, PERIS 26, FSYS1 23, FSYS0 22, PERIC0 16.
+  Many feed devices that work today without claiming their clocks (UFS,
+  PCIe Wi-Fi, SD, DP, USIs), so dropping `clk_ignore_unused` would gate live
+  hardware; with CMU auto gating on, the gain is small. Low priority.
+- **Core idle under the kiosk load**: idle disabled −1386 mA, enabled
+  −1421 mA: no difference while the cores are busy, as expected. The
+  value of idle (and of CPD) is when the phone is quiet; not measured.
+
+#### Kernel patches 0048-0053 (2026-12-09, booted on phone 2: kernel #59)
+
+| Patch | What |
+|---|---|
+| 0048 | DT: `samsung,exynos5433-pd` nodes for cam, isphq, isplp, srdz, dcam (parent chain as the vendor), dsp, g2d, mfc, vpu |
+| 0049 | ACPM DVFS op `set_constraint_table` (channel 1, DATA_INIT/SET_CONST); clk-acpm sends the MIF table at probe, reads MIF back (PLL_MIF / 2, else the last rate set) and seeds the last rate from the hardware |
+| 0050 | exynos-bus: `samsung,cpufreq-parent` = passive governor with cpufreq as parent |
+| 0051 | DT: MIF OPP table 421-1794 MHz, `bus-mif` node, `required-opps` on every CPU OPP (big ≤1170 → 421, 1261 → 546, ≥1469 → 676; little → 421) |
+
+`config-dreamlte.sh`: `ARM_EXYNOS_BUS_DEVFREQ` (pulls in
+`DEVFREQ_EVENT_EXYNOS_PPMU`), and **`pd_ignore_unused` is gone from
+CMDLINE** (`clk_ignore_unused` stays). Config diff against the previous
+build: exactly these three lines.
+
+Image for phone 2: `out/new-boot-phone2-power.img` (md5
+1ee1f7ddf994e9e15743a0752f057991, template `repack/phone2-backup/sda7-BOOT.img`).
+Fallback: `out/new-boot-phone2-prime.img` (md5 2b2b0106…).
+
+Known limits: MIF never goes above 676 MHz unless asked (only the CPUs vote;
+the vendor Mali driver also asked for MIF per GPU level, e.g. 546 MHz →
+1794). Raise the floor by hand with
+`echo 1794000000 > /sys/class/devfreq/bus-mif/min_freq` if the GPU or a 4K
+DP mode suffers. The display has no bandwidth vote yet.
+
+Test plan (each step ≤60 s):
+1. Boots, ssh over Wi-Fi, kiosk on the TV.
+2. `dmesg | grep -iE "exynos-bus|acpm|constraint|genpd|power-domain"`: the
+   bus registers "(421000 KHz ~ 1794000 KHz)", no "constraint table not
+   accepted".
+3. Domains: `acpm-tool.py`-style read of STATUS for the 9 domains = 0
+   (`/sys/kernel/debug/pm_genpd/pm_genpd_summary` lists them "off").
+4. MIF: `cat /sys/class/devfreq/bus-mif/{cur_freq,trans_stat}`; with the
+   cores idle it should sit at 421 MHz; `acpm-tool.py regs` shows PLL_MIF off.
+5. Display: TV and panel without glitches; `glmark2-es2-drm` or vkmark
+   score against kernel #56 (GPU with MIF ≤676 MHz).
+6. `meas.sh` (§0.10 method) against the −1335…−1616 mA baseline.
+
+Added after the first boot: **0052** (exynos-bus `samsung,devfreq-voters` +
+`samsung,voter-levels`: other devfreq devices set a PM QoS minimum on the
+bus) and **0053** (the GPU votes MIF 421/1014/1352/1540/1794 MHz at
+260/338/385/455/546 MHz, vendor `gpu_dvfs_table`).
+
+**Results on phone 2:**
+
+| Kernel / image | Result |
+|---|---|
+| #57 `new-boot-phone2-power.img` (0048-0051) | boots; 9 domains off (`pm_genpd_summary`); bus-mif 421-676 MHz, PLL_MIF off; DP 1080p fine. **vkmark 492** against 797 with MIF pinned at 1794: the GPU starved |
+| #58 `…-power2.img` (+0052 first version, + 0053) | **GPU hung**: `gpu sched timeout` at 28 s, vkmark stuck, devfreq sysfs hung. sysrq-w: `devfreq_cooling_set_cur_state` → `dev_pm_qos_update_request` (holds `dev_pm_qos_mtx`) → GPU devfreq set_target → our POSTCHANGE notifier → `dev_pm_qos_update_request` again: self-deadlock |
+| **#59 `new-boot-phone2-power3.img`** (md5 6d51917d…, 0052 applies the vote from a work item) | boots; vkmark **1040**, MIF follows the GPU (546 → 1794, 455 → 1540) and drops to 421-676 when idle; 0 GPU timeouts; 9 domains off; DP fine (one DECON2 underrun at boot, also on #56) |
+
+Power with the kiosk (§0.10 method): −1354 mA at 3.81 V and −1445 mA at
+3.77 V ≈ 5.2-5.45 W, against 5.6-5.9 W on #56; sensors 79-92 °C against
+84-95 °C. About 0.3-0.5 W less, the same order as Firefox's noise.
+
+Boot noise, harmless: "exynos-bus bus-mif: failed to add devfreq dev with
+passive governor" (deferral until cpufreq is up) and one "cpu cpu0: Failed
+to set required opps: -16" (cpufreq sets an OPP before the MIF OPP table
+exists; the OPP core links it lazily, later calls succeed).
+
+Still open: a long stability run of #59 (MIF switching ~10 times a second
+with the kiosk; the vendor waits 20 ms between MIF changes), the display
+bandwidth vote (4K30 DP not tested with MIF below 1794), 208/286 MHz,
+VTS/abox/IVA in DT (P1b), a quiet-system measurement.
+
 ## 1. Where we are today
+
+(Original study table. Since then: CPU frequency, thermal, EAS and core idle
+are done, §0.8-0.9; power management is the open part, §0.10.)
 
 | Item | State in our kernel | Notes |
 |---|---|---|

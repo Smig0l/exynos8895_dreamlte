@@ -1,0 +1,224 @@
+arm64: dts: exynos8895: MIF devfreq following the CPUs
+
+MIF stayed at S-Boot's 1794 MHz. Add the MIF OPP table (421-1794 MHz)
+on the ACPM MIF clock, an exynos-bus node following cpufreq, and
+required-opps on every CPU OPP from the ECT MINLOCK table: big cluster
+up to 1170 MHz -> 421 (vendor 208), 1261 -> 546, 1469 and up -> 676;
+little cluster -> 421. 208/286 MHz stay out until the display has
+been tested at them.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -220,78 +220,91 @@
+ 			opp-hz = /bits/ 64 <741000000>;
+ 			opp-microvolt = <631250>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-858000000 {
+ 			opp-hz = /bits/ 64 <858000000>;
+ 			opp-microvolt = <650000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-962000000 {
+ 			opp-hz = /bits/ 64 <962000000>;
+ 			opp-microvolt = <662500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1066000000 {
+ 			opp-hz = /bits/ 64 <1066000000>;
+ 			opp-microvolt = <675000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1170000000 {
+ 			opp-hz = /bits/ 64 <1170000000>;
+ 			opp-microvolt = <693750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1261000000 {
+ 			opp-hz = /bits/ 64 <1261000000>;
+ 			opp-microvolt = <712500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_546>;
+ 		};
+ 
+ 		opp-1469000000 {
+ 			opp-hz = /bits/ 64 <1469000000>;
+ 			opp-microvolt = <743750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-1703000000 {
+ 			opp-hz = /bits/ 64 <1703000000>;
+ 			opp-microvolt = <793750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-1807000000 {
+ 			opp-hz = /bits/ 64 <1807000000>;
+ 			opp-microvolt = <825000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-1937000000 {
+ 			opp-hz = /bits/ 64 <1937000000>;
+ 			opp-microvolt = <862500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-2002000000 {
+ 			opp-hz = /bits/ 64 <2002000000>;
+ 			opp-microvolt = <881250>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-2158000000 {
+ 			opp-hz = /bits/ 64 <2158000000>;
+ 			opp-microvolt = <925000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 
+ 		opp-2314000000 {
+ 			opp-hz = /bits/ 64 <2314000000>;
+ 			opp-microvolt = <981250>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_676>;
+ 		};
+ 	};
+ 
+@@ -308,58 +321,117 @@
+ 			opp-hz = /bits/ 64 <455000000>;
+ 			opp-microvolt = <618750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-598000000 {
+ 			opp-hz = /bits/ 64 <598000000>;
+ 			opp-microvolt = <643750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-715000000 {
+ 			opp-hz = /bits/ 64 <715000000>;
+ 			opp-microvolt = <675000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-832000000 {
+ 			opp-hz = /bits/ 64 <832000000>;
+ 			opp-microvolt = <712500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-949000000 {
+ 			opp-hz = /bits/ 64 <949000000>;
+ 			opp-microvolt = <743750>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1053000000 {
+ 			opp-hz = /bits/ 64 <1053000000>;
+ 			opp-microvolt = <775000>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1248000000 {
+ 			opp-hz = /bits/ 64 <1248000000>;
+ 			opp-microvolt = <831250>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1456000000 {
+ 			opp-hz = /bits/ 64 <1456000000>;
+ 			opp-microvolt = <937500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 
+ 		opp-1690000000 {
+ 			opp-hz = /bits/ 64 <1690000000>;
+ 			opp-microvolt = <1062500>;
+ 			clock-latency-ns = <500000>;
++			required-opps = <&mif_opp_421>;
+ 		};
+ 	};
+ 
+ 	/*
++	 * Memory interface (MIF) levels, set by the APM firmware through ACPM
++	 * (it also moves INT to the MINLOCK minimum of each level). The CPU
++	 * OPPs ask for a minimum MIF level each (ECT MINLOCK "dvfs_cpucl0";
++	 * 208/286 MHz left out until the display is tested that low).
++	 */
++	mif_opp_table: opp-table-3 {
++		compatible = "operating-points-v2";
++
++		mif_opp_421: opp-421000000 {
++			opp-hz = /bits/ 64 <421000000>;
++		};
++
++		mif_opp_546: opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++		};
++
++		mif_opp_676: opp-676000000 {
++			opp-hz = /bits/ 64 <676000000>;
++		};
++
++		mif_opp_845: opp-845000000 {
++			opp-hz = /bits/ 64 <845000000>;
++		};
++
++		mif_opp_1014: opp-1014000000 {
++			opp-hz = /bits/ 64 <1014000000>;
++		};
++
++		mif_opp_1352: opp-1352000000 {
++			opp-hz = /bits/ 64 <1352000000>;
++		};
++
++		mif_opp_1540: opp-1540000000 {
++			opp-hz = /bits/ 64 <1540000000>;
++		};
++
++		mif_opp_1794: opp-1794000000 {
++			opp-hz = /bits/ 64 <1794000000>;
++		};
++	};
++
++	bus_mif: bus-mif {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_MIF>;
++		clock-names = "bus";
++		operating-points-v2 = <&mif_opp_table>;
++		samsung,cpufreq-parent;
++	};
++
++	/*
+ 	 * Mali-G71 levels of the vendor DT (gpu_dvfs_table, capped at 546 MHz
+ 	 * like gpu_max_clock); voltages are this phone's fvmap (APM SRAM),
+ 	 * only for the energy model: the APM sets the voltage itself.

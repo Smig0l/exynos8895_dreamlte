@@ -1,0 +1,188 @@
+PM / devfreq: exynos-bus: minimum rate votes from other devfreq devices
+
+A bus that follows cpufreq (passive) still has other masters that need
+bandwidth: on Exynos8895 the vendor Mali driver raised MIF with the GPU
+rate (546 MHz GPU -> 1794 MHz MIF). With MIF following only the CPUs
+(at most 676 MHz), vkmark dropped from 797 to 492.
+
+Add "samsung,devfreq-voters" (devfreq devices) and "samsung,voter-levels"
+(<voter voter-kHz bus-kHz> triplets): on each rate change of a voter the
+bus gets a PM QoS minimum from the table. The table lives in the bus node,
+not as required-opps in the voter's OPP table, so the voter's own OPP
+setting never waits for this bus.
+
+The notifier runs with the voter's devfreq lock held, sometimes inside a
+PM QoS update of the voter itself (devfreq_cooling sets its max), so the
+bus request is updated from a work item: calling dev_pm_qos_update_request
+there took dev_pm_qos_mtx a second time and hung the GPU (found on the
+phone with sysrq-w).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -18,7 +18,10 @@
+ #include <linux/of.h>
+ #include <linux/pm_opp.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <linux/workqueue.h>
+ 
+ #define DEFAULT_SATURATION_RATIO	40
+ 
+@@ -36,6 +39,25 @@
+ 	int opp_token;
+ 	struct clk *clk;
+ 	unsigned int ratio;
++
++	struct exynos_bus_voter *voters;
++	unsigned int nr_voters;
++	const u32 *levels;		/* <voter voter-kHz bus-kHz> triplets */
++	unsigned int nr_levels;
++};
++
++/*
++ * Another devfreq device (e.g. the GPU) that needs a minimum bus rate for
++ * each of its own rates ("samsung,devfreq-voters" + "samsung,voter-levels").
++ */
++struct exynos_bus_voter {
++	struct exynos_bus *bus;
++	unsigned int index;
++	struct devfreq *devfreq;
++	struct notifier_block nb;
++	struct dev_pm_qos_request req;
++	struct work_struct work;
++	s32 min_khz;
+ };
+ 
+ /*
+@@ -336,6 +358,115 @@
+ 	return ret;
+ }
+ 
++/* Bus minimum (kHz) for a voter rate: the row with the highest voter rate <= it */
++static s32 exynos_bus_voter_min(struct exynos_bus_voter *v, unsigned long hz)
++{
++	struct exynos_bus *bus = v->bus;
++	u32 khz = hz / HZ_PER_KHZ, best = 0, min = 0;
++	unsigned int i;
++
++	for (i = 0; i < bus->nr_levels; i++) {
++		const u32 *l = &bus->levels[3 * i];
++
++		if (l[0] == v->index && l[1] <= khz && l[1] >= best) {
++			best = l[1];
++			min = l[2];
++		}
++	}
++
++	return min;
++}
++
++static void exynos_bus_voter_work(struct work_struct *work)
++{
++	struct exynos_bus_voter *v = container_of(work, struct exynos_bus_voter,
++						  work);
++
++	dev_pm_qos_update_request(&v->req, READ_ONCE(v->min_khz));
++}
++
++/*
++ * Called with the voter's devfreq lock held, and possibly from inside a
++ * PM QoS update of that voter (thermal cooling sets its max frequency):
++ * dev_pm_qos_update_request() here would take dev_pm_qos_mtx again and
++ * deadlock. Apply the vote from a work item.
++ */
++static int exynos_bus_voter_notify(struct notifier_block *nb,
++				   unsigned long event, void *ptr)
++{
++	struct exynos_bus_voter *v = container_of(nb, struct exynos_bus_voter, nb);
++	struct devfreq_freqs *freqs = ptr;
++
++	if (event != DEVFREQ_POSTCHANGE)
++		return NOTIFY_DONE;
++
++	WRITE_ONCE(v->min_khz, exynos_bus_voter_min(v, freqs->new));
++	schedule_work(&v->work);
++
++	return NOTIFY_OK;
++}
++
++static void exynos_bus_voter_remove(void *data)
++{
++	struct exynos_bus_voter *v = data;
++
++	cancel_work_sync(&v->work);
++	dev_pm_qos_remove_request(&v->req);
++}
++
++static int exynos_bus_add_voters(struct exynos_bus *bus)
++{
++	struct device *dev = bus->dev;
++	struct device_node *np = dev->of_node;
++	struct exynos_bus_voter *v;
++	int count, len, i, ret;
++
++	count = of_count_phandle_with_args(np, "samsung,devfreq-voters", NULL);
++	if (count <= 0)
++		return 0;
++
++	len = of_property_count_u32_elems(np, "samsung,voter-levels");
++	if (len <= 0 || len % 3)
++		return dev_err_probe(dev, -EINVAL, "bad samsung,voter-levels\n");
++
++	bus->levels = devm_kcalloc(dev, len, sizeof(u32), GFP_KERNEL);
++	bus->voters = devm_kcalloc(dev, count, sizeof(*v), GFP_KERNEL);
++	if (!bus->levels || !bus->voters)
++		return -ENOMEM;
++	of_property_read_u32_array(np, "samsung,voter-levels",
++				   (u32 *)bus->levels, len);
++	bus->nr_levels = len / 3;
++
++	for (i = 0; i < count; i++) {
++		v = &bus->voters[i];
++		v->bus = bus;
++		v->index = i;
++		v->devfreq = devfreq_get_devfreq_by_phandle(dev,
++						"samsung,devfreq-voters", i);
++		if (IS_ERR(v->devfreq))
++			return -EPROBE_DEFER;
++
++		ret = dev_pm_qos_add_request(dev, &v->req,
++				DEV_PM_QOS_MIN_FREQUENCY,
++				exynos_bus_voter_min(v, v->devfreq->previous_freq));
++		if (ret < 0)
++			return ret;
++		INIT_WORK(&v->work, exynos_bus_voter_work);
++		ret = devm_add_action_or_reset(dev, exynos_bus_voter_remove, v);
++		if (ret)
++			return ret;
++
++		v->nb.notifier_call = exynos_bus_voter_notify;
++		ret = devm_devfreq_register_notifier(dev, v->devfreq, &v->nb,
++					DEVFREQ_TRANSITION_NOTIFIER);
++		if (ret)
++			return ret;
++	}
++	bus->nr_voters = count;
++
++	return 0;
++}
++
+ static int exynos_bus_profile_init_passive(struct exynos_bus *bus,
+ 					   struct devfreq_dev_profile *profile,
+ 					   bool cpufreq_parent)
+@@ -430,6 +561,10 @@
+ 	if (ret < 0)
+ 		goto err;
+ 
++	ret = exynos_bus_add_voters(bus);
++	if (ret < 0)
++		goto err;
++
+ 	/* Create child platform device for the interconnect provider */
+ 	if (of_property_present(dev->of_node, "#interconnect-cells")) {
+ 		bus->icc_pdev = platform_device_register_data(
