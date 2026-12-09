@@ -1,0 +1,154 @@
+drm: exynos8895: PRIME import without swiotlb
+
+The DPU DMA scans out one physically contiguous buffer below 4 GiB, so
+the device has a 32-bit DMA mask. When sway tries to scan out a
+fullscreen client directly (Firefox on the 4K TV), it imports the
+client's Panfrost buffer: shmem pages anywhere in RAM. Mapped for our
+device they went through swiotlb, which cannot bounce a framebuffer:
+"swiotlb buffer is full (sz: 2097152 bytes)" about twice a second, and
+sway composited anyway.
+
+Map imported buffers for a faux "import" device with a 64-bit mask (not
+DMA-coherent, like the DPU) and refuse, at debug level, any buffer that
+is not contiguous or not below 4 GiB. Our own CMA buffers still come
+from the 32-bit device; same-device imports are unchanged.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/gpu/drm/exynos8895/exynos8895_drv.h |  4 ++
+ drivers/gpu/drm/exynos8895/exynos8895_kms.c | 66 +++++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_drv.h b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+index 0ffc91675e54f..829fd86f045f8 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_drv.h
++++ b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+@@ -19,6 +19,7 @@
+ 
+ struct acpm_handle;
+ struct clk_bulk_data;
++struct faux_device;
+ struct gpio_desc;
+ struct platform_device;
+ struct regmap;
+@@ -93,6 +94,9 @@ struct e8895_drm {
+ 	void __iomem *win;	/* window block in DECON0's space */
+ 	void __iomem *cmu_dpu1;
+ 	struct e8895_dp *dp;
++
++	/* maps imported (PRIME) buffers without the 4 GiB limit, see probe */
++	struct faux_device *import_dev;
+ };
+ 
+ #define to_e8895(d) container_of(d, struct e8895_drm, drm)
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_kms.c b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+index 26ab3c886cc85..a99734839f114 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_kms.c
++++ b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+@@ -28,6 +28,7 @@
+ #include <linux/aperture.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
++#include <linux/device/faux.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
+@@ -56,6 +57,7 @@
+ #include <drm/drm_managed.h>
+ #include <drm/drm_modeset_helper_vtables.h>
+ #include <drm/drm_plane.h>
++#include <drm/drm_prime.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
+@@ -874,12 +876,51 @@ static const struct drm_mode_config_helper_funcs e8895_mode_config_helpers = {
+ 	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+ };
+ 
++/*
++ * PRIME import. The DPU DMA scans out one physically contiguous buffer
++ * below 4 GiB (32-bit IN_BASE_ADDR_Y, sysmmus in bypass), and our device
++ * has a 32-bit DMA mask for its own (CMA) buffers. Buffers from other
++ * drivers, e.g. Panfrost's shmem pages for a fullscreen client that the
++ * compositor tries to scan out directly, can sit anywhere in RAM: mapped
++ * for our device they went through swiotlb, which cannot bounce a
++ * framebuffer ("swiotlb buffer is full" on every try). Map them for a
++ * helper device without the limit and refuse what the DMA cannot read,
++ * so the compositor composites instead, without the bounce attempt.
++ */
++static struct drm_gem_object *e8895_gem_prime_import(struct drm_device *drm,
++						     struct dma_buf *buf)
++{
++	struct e8895_drm *e = to_e8895(drm);
++
++	return drm_gem_prime_import_dev(drm, buf, e->import_dev ?
++					&e->import_dev->dev : drm->dev);
++}
++
++static struct drm_gem_object *
++e8895_gem_prime_import_sg_table(struct drm_device *drm,
++				struct dma_buf_attachment *attach,
++				struct sg_table *sgt)
++{
++	size_t size = attach->dmabuf->size;
++	dma_addr_t addr = sg_dma_address(sgt->sgl);
++
++	if (drm_prime_get_contiguous_size(sgt) < size ||
++	    addr + size - 1 > U32_MAX) {
++		drm_dbg_prime(drm, "not scannable: %zu bytes at %pad\n",
++			      size, &addr);
++		return ERR_PTR(-EINVAL);
++	}
++	return drm_gem_dma_prime_import_sg_table(drm, attach, sgt);
++}
++
+ DEFINE_DRM_GEM_DMA_FOPS(e8895_fops);
+ 
+ static const struct drm_driver e8895_driver = {
+ 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+ 	.fops = &e8895_fops,
+ 	DRM_GEM_DMA_DRIVER_OPS,
++	.gem_prime_import = e8895_gem_prime_import,
++	.gem_prime_import_sg_table = e8895_gem_prime_import_sg_table,
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ 	.name = "exynos8895",
+ 	.desc = "Exynos 8895 DECON (panel + DisplayPort)",
+@@ -1083,6 +1124,11 @@ static int e8895_request_irqs(struct e8895_drm *e, struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static void e8895_import_dev_destroy(struct drm_device *drm, void *data)
++{
++	faux_device_destroy(data);
++}
++
+ static int e8895_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1139,6 +1185,26 @@ static int e8895_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Import device: no 4 GiB limit (no swiotlb), not DMA-coherent like
++	 * the DPU, so mapping an imported buffer cleans the CPU caches.
++	 * Without it, imports map for our device as before.
++	 */
++	e->import_dev = faux_device_create("exynos8895-drm-import", dev, NULL);
++	if (e->import_dev) {
++		/* kept until the last GEM object (import) is gone */
++		ret = drmm_add_action_or_reset(&e->drm, e8895_import_dev_destroy,
++					       e->import_dev);
++		if (ret)
++			return ret;
++		ret = dma_coerce_mask_and_coherent(&e->import_dev->dev,
++						   DMA_BIT_MASK(64));
++		if (ret)
++			return ret;
++	} else {
++		dev_warn(dev, "no import device, PRIME imports use swiotlb\n");
++	}
++
+ 	ret = e8895_modeset_init(e);
+ 	if (ret)
+ 		return ret;
