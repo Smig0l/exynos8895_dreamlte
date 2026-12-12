@@ -291,9 +291,15 @@ USB link (usb0) is in HANDOFF-UFS.md.
 
 ## Limits and next steps
 
-- **DECON/DSIM keep running** while the panel sleeps (60 Hz frames into a
-  sleeping panel). Stopping the DECON trigger would save power but needs
-  the DECON registers worked out. The full path, DECON/DSIM initialised by
+- **DECON/DSIM keep running** while the panel sleeps with its output on
+  (60 Hz frames into a sleeping panel, `bl_power` 4 alone). With the
+  output off (sway `output DSI-1 power off`, as `s8-panel-auto` does when
+  the TV is on) patch 0061 masks DECON0's TE trigger
+  (`HW_SW_TRIG_CONTROL`: `HW_TRIG_MASK_DECON` set, `HW_TRIG_EN` clear,
+  as vendor `decon_reg_set_trigger()`) after a black frame is latched;
+  `exynos8895_decon.panel_off_stop=0` turns that off. Untested on the
+  phone. The vendor masks after every update (frames only on change);
+  ours still sends 60 frames/s while the output is on. The full path, DECON/DSIM initialised by
   Linux plus an S6E3HA6 panel driver (mainline has neither), is the real
   fix.
 - **Brightness range** is bounded by S-Boot's gamma: 255 is AOR 0x000C on

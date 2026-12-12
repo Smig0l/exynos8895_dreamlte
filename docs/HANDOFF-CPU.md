@@ -717,7 +717,7 @@ P5 = K4.)
 | K7 | System idle (SICD) / s2idle | open, last (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
 | K9 | Direct scanout of a fullscreen client | not happening (§8.4) |
-| K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1): DECON2 + DP PHY/link + their MIF votes, or leakage at ~80 °C. Measure TV on/off back to back; all freezes so far were docked |
+| K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
 
 ### 8.4 K9: why sway composites every frame
 
@@ -785,6 +785,61 @@ Summary in README "Kiosk (Chromium)". Details that matter for power work:
   single 3.3-3.5 W readings for all cores at 30 Hz were not reproduced (charger
   cut in): ignore. Default now: all cores, TV at 1080p30.
 
+### 8.6 Docked heat and throttling (K10, 2026-12-12)
+
+User report: docked on the TV the phone runs hot and throttles, where
+Android DeX on the same phone did not; 1080p or 4K makes little
+difference. Scanout at 1080p30 reads ~0.25 GB/s, at 4K30 ~1 GB/s: if the
+mode barely matters, the cost is not in the pixels. It is static (on
+whenever docked) or CPU (Chromium).
+
+What is known: the kiosk's big cores sit at 80-87 °C (§8.5), right on the
+big0 passive trip (83 °C, step_wise, §5.2), so they throttle. The docked
+quiet floor (3.25 W, phone 2) against the panel floor (1.15 W, phone 1)
+came from two phones in different states (phone 2 was hot from the
+kiosk), so it does not say how much DP itself costs.
+
+Differences from Android found in the code:
+
+1. **The panel kept running while docked** (fixed by 0061, untested on
+   the phone). DECON0 never masked its TE trigger: with the panel output
+   off it still read S-Boot's black 1440×2960 buffer at 60 Hz (~1 GB/s,
+   as much as 4K30 on the TV) and sent it over DSI to a sleeping panel.
+   0061 masks the trigger while the panel CRTC is off, as the vendor does.
+2. **The vendor masks the panel trigger after every update even with the
+   panel on** (`decon_reg_wait_update_done_and_mask`): frames only when
+   something changed. Ours sends 60 frames/s always; fbcon's direct fbdev
+   writes rely on that. A panel-side power goal, not docked.
+3. **Charging heat is outside every measurement here**: the §8.1 method
+   holds the charger off. Docked, the phone also runs the charger (5 V,
+   up to 1.8 A in) and charges between 75 and 80 %. Compare zone
+   temperatures over 10 min with charging allowed and inhibited.
+4. As before: no cluster power down (K3), no system idle (K7), step_wise
+   instead of IPA (K6), and Chromium's main thread on the big cores.
+
+**Measuring it:** `s8-dock-diag` (rootfs, `/usr/local/bin`) runs on one
+docked phone, back to back, with the charger held off: `kiosk`, `quiet`
+(Chromium SIGSTOPped), `panel-frames` / `panel-stop` (0061 off / on, read
+at each panel CRTC disable, so the script cycles the panel output with the
+backlight left off), `dp-off` (sway `output DP-1 power off`: DECON2 and
+the stream stop, link and USB stay). Per step: battery-side power (mean,
+sd), CPU busy and mean clock per cluster (`time_in_state`), idle residency
+per CPU, devfreq means, zone temperatures with their rise, cooling states,
+the busiest IRQs. Output in `/root/dock-diag-<date>.txt`. Reading it:
+
+- `quiet` − `dp-off` = what the running TV output costs (DECON2, DP
+  stream, its memory reads);
+- `panel-frames` − `panel-stop` = what 0061 saves;
+- `kiosk` − `quiet` = Chromium;
+- `quiet` itself, against the 1.15 W panel floor, = static docked cost
+  (USB 3 hub link, DP PHY, charger and rails, leakage at the current
+  temperature): if it is large, unplug the TV but keep the hub (and then
+  the hub too) and run `STEPS=quiet`;
+- a DECON or s2mm005 IRQ rate far above the refresh rate, or a USB
+  controller IRQ in the thousands, is a bug of its own.
+
+Not done yet: a run on the phone.
+
 ## 9. Big-cluster power down (K3): open
 
 ### 9.1 Vendor mechanism
@@ -807,7 +862,7 @@ handling:
 Mainline has no hook for "write PMU registers before a cluster PSCI suspend",
 and PSCI v0.1 means no OSI (so no `ARM_PSCI_CPUIDLE_DOMAIN` in OSI mode).
 
-### 9.2 Attempt in kernels #64-#66 (patches 0061/0062, deleted 2026-12-12)
+### 9.2 Attempt in kernels #64-#66 (former patches 0061/0062, deleted 2026-12-12; the numbers are reused)
 
 What they did, for the next attempt:
 

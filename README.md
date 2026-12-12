@@ -94,7 +94,7 @@ devfreq and unused power domains, GPU with sway. What is still open:
 2. **Lower the idle power floor (kernel).** Goals K1–K10 in
    [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §8.3. Docked on the TV the phone
    draws ~3.25 W quiet against 1.15 W on the panel alone (K10: what the DP
-   output costs). Open: idle long run, docked (K2), big-cluster power down
+   output costs; first fix 0061, measure with `s8-dock-diag`, §8.6). Open: idle long run, docked (K2), big-cluster power down
    (K3, §9), GPU domain off (K4), the power-allocator thermal governor
    (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
    (K8), direct scanout of fullscreen clients (K9: needs source crop in the
@@ -247,6 +247,7 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0058-iio-adc-exynos-add-the-exynos8895-adc.patch` | `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
 | `0059-arm64-dts-exynos8895-adc-battery-and-charger-thermistors.patch` | ADC node, battery and charger thermistors as thermal zones (hot 50 / 46 °C) |
 | `0060-power-supply-max77865-battery-temperature-and-charging-limits.patch` | Battery `temp`/`health`, charging paused outside 0–50 °C, temperature written to the fuel gauge |
+| `0061-drm-exynos8895-stop-panel-frames-while-the-panel-is-off.patch` | Panel output off (TV docked): DECON0's TE trigger masked, no more 60 Hz frames into the sleeping panel (~1 GB/s of reads). `exynos8895_decon.panel_off_stop=0` for the old behaviour. **Not yet tested on the phone** |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -275,6 +276,7 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
 | `scripts/rootfs-files/s8-kiosk`, `s8-kiosk.conf`, `s8-kiosk-login`, `s8-panel-auto` | Chromium kiosk started by sway, auto-login over DevTools, panel off while the TV is on (see [Kiosk](#kiosk-chromium)) |
+| `scripts/rootfs-files/s8-dock-diag` | Docked power/heat A/B in one run: kiosk, Chromium stopped, panel frames on/off, TV output off; power, clocks, idle, temperatures, IRQs per step (HANDOFF-CPU.md §8.6) |
 | `scripts/rootfs-files/70-usb-ethernet.network`, `60-wlan.network`, `wpa_supplicant-wlp1s0.conf` | DHCP on USB Ethernet (metric 100) and Wi-Fi; wpa_supplicant config with no networks |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
 | `scripts/rootfs-files/s8-ledd.c`, `.service`, `90-s8-charge-limit.rules` | Notification LED daemon; charge limit 80/75 % and 1.8 A input limit at boot |

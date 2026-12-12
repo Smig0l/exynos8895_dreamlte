@@ -500,4 +500,5 @@ the DP PHY and link, its MIF needs) plus leakage at that temperature
 probably make most of the difference, and every hard freeze so far
 happened docked. To measure when a TV is available: the HANDOFF-CPU.md §8.1 method with
 the TV connected and disconnected back to back, then with the DP output
-off (`swaymsg output DP-1 power off`).
+off (`swaymsg output DP-1 power off`). `s8-dock-diag` does this in one
+run, and 0061 stops the panel's frames while docked: HANDOFF-CPU.md §8.6.
