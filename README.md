@@ -234,6 +234,9 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0021-power-supply-max77865-add-otg-vbus-regulator.patch` | Charger boost as the `usb-otg-vbus` regulator (5 V for OTG devices) |
 | `0022-usb-typec-add-s2mm005.patch` | S2MM005 Type-C/PD driver: USB role switch, VBUS, typec port; power negotiation start |
 | `0023-arm64-dts-exynos8895-dreamlte-usb-c-dual-role.patch` | USI12 I2C1 + `hsi2c_30` + `typec@33` with a `usb-c-connector`, dwc3 dual role, OTG regulator |
+| `0024-phy-exynos5-usbdrd-exynos8895-typec-orientation-and-dp-lanes.patch` | Plug orientation (USB 3 on PHY port 0 or 1), USB/DP lane mux for pin C/D/E, CR-port override retry |
+| `0025-usb-typec-s2mm005-orientation-and-displayport-alt-mode.patch` | Orientation from the CCIC, DP alt mode entry (Discover → Enter Mode → Status → Configure), pin choice, HPD |
+| `0026-arm64-dts-exynos8895-dreamlte-usb-c-ss-lanes-to-phy.patch` | SuperSpeed lanes from the connector to the PHY |
 | `0027-mailbox-exynos-add-exynos8895.patch` | AP→APM mailbox (`samsung,exynos8895-mbox`): Exynos850 layout, optional pclk |
 | `0028-firmware-samsung-acpm-add-exynos8895.patch` | ACPM IPC for the 8895 (initdata 0x2850) + loader for the DVFS plugin (`exynos8895_acpm_dvfs.fw`, built in) |
 | `0029-clk-samsung-acpm-add-exynos8895.patch` | ACPM DVFS clocks; CPU rates read back from the cluster PLLs (firmware FREQ_GET returns 0) |
@@ -249,12 +252,25 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0039-input-s6sy761-reset-the-controller-if-it-missed-the-boot-event.patch` | Touch: software reset + wait when the boot-complete event is missing (warm reboot, placeholder supplies), as the vendor driver does |
 | `0040-drm-add-exynos8895-zero-copy-kms-for-the-sboot-panel.patch` | DRM driver `exynos8895` for the panel: keeps S-Boot's DECON0/DSIM/panel setup, page flips repoint DPU DMA G0 + DECON shadow update, vblank from the frame IRQs, GEM DMA (CMA) buffers, removes simpledrm |
 | `0041-arm64-dts-exynos8895-dreamlte-add-the-panel-kms-node.patch` | Its DT node: DECON0 + G0 registers, SPI 143/144, S-Boot's framebuffer as the "off" buffer |
+| `0042-drm-exynos8895-add-the-displayport-output.patch` | DP output: DECON2 + DPP G1 + DP TX as a second CRTC (`DP-1`) of the `exynos8895` DRM device; LDO37, AUX/EDID, link training, PLL_DPU |
+| `0043-usb-typec-s2mm005-report-displayport-hpd-to-drm.patch` | HPD from the Type-C chip to DRM (`drm_connector_oob_hotplug_event()`) |
+| `0044-arm64-dts-exynos8895-dreamlte-add-the-displayport-output.patch` | DP output on the display controller node, `displayport` phandle in the USB-C connector |
+| `0045-drm-exynos8895-dp-4-lanes-link-retraining-debugfs.patch` | 4 lanes, HBR2 modes, retraining on IRQ_HPD, `exynos_dp_link` debugfs |
+| `0046-usb-typec-s2mm005-data-role-from-the-chip-dr-swap.patch` | Data role from the chip (IS_DFP): a dock attached at boot enters DP mode; DR_Swap requests |
+| `0047-drm-exynos8895-prime-import-without-swiotlb.patch` | PRIME import of contiguous buffers below 4 GiB without swiotlb (sway scans out Panfrost buffers on the TV) |
 | `0048-arm64-dts-exynos8895-power-domains-of-unused-blocks.patch` | `exynos5433-pd` nodes for cam, isphq, isplp, srdz, dcam, dsp, g2d, mfc, vpu: genpd turns them off at boot |
 | `0049-firmware-acpm-clk-exynos8895-mif-constraints-and-rate.patch` | ACPM op for the MIF→INT constraint table (channel 1), sent by clk-acpm at probe; MIF rate read back from PLL_MIF |
 | `0050-pm-devfreq-exynos-bus-follow-cpufreq-as-passive-parent.patch` | exynos-bus: `samsung,cpufreq-parent` (passive governor, cpufreq as parent) |
 | `0051-arm64-dts-exynos8895-mif-devfreq-following-the-cpus.patch` | MIF OPP table 421–1794 MHz, `bus-mif` node, `required-opps` on every CPU OPP (ECT MINLOCK) |
 | `0052-pm-devfreq-exynos-bus-minimum-rate-votes.patch` | exynos-bus: `samsung,devfreq-voters` + `samsung,voter-levels`, PM QoS minimum from other devfreq devices (applied from a work item) |
 | `0053-arm64-dts-exynos8895-let-the-gpu-raise-the-mif-minimum.patch` | GPU 260/338/385/455/546 MHz → MIF ≥ 421/1014/1352/1540/1794 MHz |
+| `0054-pmdomain-samsung-exynos8895-abox-iva-vts-domains.patch` | `samsung,exynos8895-pd-{abox,iva,vts}`: the vendor step before power-off on a second reg range |
+| `0055-arm64-dts-exynos8895-abox-iva-vts-power-domains.patch` | The abox, iva and vts domains: genpd turns them off at late init |
+| `0056-pm-devfreq-exynos-bus-limit-how-often-the-rate-changes.patch` | exynos-bus: `samsung,min-switch-interval-ms`, `samsung,down-hold-ms` |
+| `0057-arm64-dts-exynos8895-rate-limit-the-mif-bus.patch` | MIF: at most one change per 20 ms, decreases held 100 ms (the rare DP underruns came with MIF switches) |
+| `0058-iio-adc-exynos-add-the-exynos8895-adc.patch` | `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
+| `0059-arm64-dts-exynos8895-adc-battery-and-charger-thermistors.patch` | ADC node, battery and charger thermistors as thermal zones (hot 50 / 46 °C) |
+| `0060-power-supply-max77865-battery-temperature-and-charging-limits.patch` | Battery `temp`/`health`, charging paused outside 0–50 °C, temperature written to the fuel gauge |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -282,13 +298,17 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
 | `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
+| `scripts/rootfs-files/s8-kiosk`, `s8-kiosk.conf`, `s8-kiosk-login`, `s8-panel-auto` | Chromium kiosk started by sway, auto-login over DevTools, panel off while the TV is on (see [Kiosk](#kiosk-chromium)) |
+| `scripts/rootfs-files/70-usb-ethernet.network`, `60-wlan.network`, `wpa_supplicant-wlp1s0.conf` | DHCP on USB Ethernet (metric 100) and Wi-Fi; wpa_supplicant config with no networks |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
+| `scripts/rootfs-files/s8-ledd.c`, `.service`, `90-s8-charge-limit.rules` | Notification LED daemon; charge limit 80/75 % and 1.8 A input limit at boot |
 | `scripts/rootfs-files/10-s8-powerkey.conf` | logind drop-in: leave the power key to `s8-displayd` (5 s hold = power off as a fallback) |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
 | `scripts/make-ufs-image.sh` | Builds `out/userdata.img` (sparse ext4, for Download mode) and `out/debian-ufs-rootfs.tar` (for TWRP) from the rootfs tarball, with UFS fstab, marker, Wi-Fi firmware and first-boot grow; no root needed |
 | `scripts/rootfs-files/s8-growfs.service` | First boot of the UFS image: grows the filesystem to the whole USERDATA, once |
 | `scripts/backup-ufs-partitions.sh` | Run on the PC: read-only copy of every small UFS partition (EFS, PARAM, boot LUs) over ssh |
 | `scripts/ufs-install-rootfs.sh` | Run on the phone: backup of small UFS partitions, then copies the running SD root onto USERDATA (SD → UFS migration) |
+| `scripts/dptool.c`, `scripts/dpu-m0-read.sh` | Run on the phone: DisplayPort bring-up from userspace (PHY, AUX/DPCD, training) and a read-only dump of the display blocks. Research tools, HANDOFF-HDMI.md |
 | `scripts/acpm-tool.py` | Run on the phone: ACPM messages by hand through `/dev/mem` (MIF/INT clock registers, channel table, MIF constraint table, MIF rate). Research tool, HANDOFF-CPU §0.10 |
 | `scripts/ect-parse.py` | Prints the DVFS levels and MINLOCK tables of the ECT inside an S-Boot image (`/dev/sdb` copied from the phone) |
 
@@ -890,7 +910,7 @@ from the charger in between. The boot default is in
 `/etc/udev/rules.d/90-s8-charge-limit.rules`.
 
 The same rule raises the charger's input current limit from the
-bootloader's 1.0 A to 1.8 A. At 1.0 A the kiosk (Firefox on the TV) used
+bootloader's 1.0 A to 1.8 A. At 1.0 A the kiosk on the TV used
 more than the cable gave and the battery drained while docked. 1.8 A is a
 ceiling, not a demand: with a Raspberry Pi USB-C supply behind the HDMI
 adapter the battery charges at 0.3–0.7 A.
@@ -1007,7 +1027,10 @@ The Wi-Fi works, but the hardware and Samsung's firmware need workarounds:
   `clk_ignore_unused`, because some bus clocks on the USB/PCIe paths
   aren't described yet (179 gate clocks are on without a consumer).
   `pd_ignore_unused` is gone since patch 0048.
-- **USB:** high speed only; SuperSpeed PHY setup (CR-port writes) is skipped.
+- **USB:** the gadget (link to the PC) runs at high speed only. As a host,
+  USB 3 works at 5 Gbit/s in both plug orientations (also next to DP pin
+  D), without the vendor SuperSpeed
+  CR-port writes.
 - Removing the SD card while Debian runs *from it* (fallback boot) crashes
   userspace. With the UFS root it is safe.
 

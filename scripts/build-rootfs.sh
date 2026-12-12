@@ -13,14 +13,14 @@ aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-displayd $P/scripts/rootfs-
 # Notification LED daemon (battery state colours, like Android)
 aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-files/s8-ledd.c
 
-# GPU userspace (HANDOFF-GPU.md §0.2): the Exynos8895 G71 reports product
+# GPU userspace (HANDOFF-GPU.md §5): the Exynos8895 G71 reports product
 # ID 0x60a0, which Mesa <= 25.2 (trixie has 25.0) does not match: take Mesa
 # from trixie-backports. mesa-vulkan-drivers = PanVK (experimental on G71).
 # libglx-mesa0 too: mesa-utils-bin pulls it in later, and the trixie one
 # needs the trixie mesa-libgallium (apt then fails on the version clash).
 MESA="libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgbm1 mesa-vulkan-drivers"
 
-# Desktop (HANDOFF-GPU.md §0.2e): sway on the zero-copy panel KMS driver
+# Desktop (HANDOFF-GPU.md §6): sway on the zero-copy panel KMS driver
 # (HANDOFF-DISPLAY.md, patch 0040; simpledrm if it is off), rendered by
 # Panfrost. s8-desktop.service is enabled: sway starts on tty1 at boot.
 # s8-settings (display/Wi-Fi/network applet) is Python + GTK3.
