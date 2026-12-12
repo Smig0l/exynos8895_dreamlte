@@ -1,0 +1,11 @@
+# Galaxy S8: the power allocator (IPA) on the big0 thermal zone, as the vendor
+# kernel throttles (patch 0062: switch on 70 C, control 83 C, one power budget
+# for the big and little clusters and the GPU). The other zones keep step_wise
+# as a backstop (little 86 C, GPU 88 C, big1-4 103 C).
+# Back to the old behaviour at runtime:
+#   for z in /sys/class/thermal/thermal_zone*; do
+#     [ "$(cat $z/type)" = big0-thermal ] && echo step_wise > $z/policy; done
+# or delete this file. Tuning: sustainable_power (mW, energy model units),
+# k_po / k_pu / k_i in the same directory (HANDOFF-CPU.md §5.4).
+ACTION=="add", SUBSYSTEM=="thermal", KERNEL=="thermal_zone*", \
+  ATTR{type}=="big0-thermal", ATTR{policy}="power_allocator"

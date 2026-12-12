@@ -116,9 +116,12 @@ $C -e PM_OPP -e ENERGY_MODEL
 # Thermal (patches 0031, 0033): the 8895 multi-probe TMU driver, DT zones
 # polled, step_wise throttling through the cpufreq cooling devices, critical
 # trips power off. THERMAL_EMULATION lets a test fake a zone temperature.
+# The power allocator (IPA) is built in for the big0 zone (patch 0062); step_wise
+# stays the default, udev (90-s8-thermal.rules) switches big0 to IPA.
 $C -e THERMAL -e THERMAL_OF -e CPU_THERMAL -e CPU_FREQ_THERMAL -e THERMAL_GOV_STEP_WISE
 $C -e THERMAL_DEFAULT_GOV_STEP_WISE -e THERMAL_EMULATION -e EXYNOS8895_THERMAL
-$C -d EXYNOS_THERMAL -d EXYNOS_ACPM_THERMAL -d THERMAL_GOV_POWER_ALLOCATOR
+$C -e THERMAL_GOV_POWER_ALLOCATOR -e DEVFREQ_THERMAL -e ENERGY_MODEL
+$C -d EXYNOS_THERMAL -d EXYNOS_ACPM_THERMAL
 # Battery and charger thermistors: Exynos ADC (patch 0058) read by
 # generic-adc-thermal zones (0059); the charger driver uses the battery zone.
 $C -e IIO -e EXYNOS_ADC -e GENERIC_ADC_THERMAL

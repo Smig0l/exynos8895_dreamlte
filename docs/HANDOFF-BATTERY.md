@@ -199,6 +199,7 @@ stale.
 | 0058 | exynos_adc: `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
 | 0059 | DT: ADC node with a 400 MHz fixed stand-in clock (CMU_BUSC has no driver; claiming CMU_TOP `gout_cmu_busc_bus` would gate the BUSC bus on release), `generic-adc-thermal` sensors on channels 1 and 3 with the vendor table, zones `battery-thermal` (hot 50 °C) and `charger-thermal` (hot 46 °C), `maxim,battery-thermal-zone` on the PMIC |
 | 0060 | max77865: `temp` (0.1 °C) and `health` from the zone; charging paused outside 0–50 °C, resumes at 5–45 °C (vendor `temp_*_normal`); the temperature is written to the fuel gauge (TEX) every poll |
+| 0063 | max77865: `maxim,charger-thermal-zone`; from 46 °C to 44 °C on the charger thermistor the fast charge current is capped at `hot_charge_ua` (module parameter, default 500 mA), the previous setting restored after. Vendor `chg_high_temp` also drops the input to 1.0 A: not done, the docked kiosk needs more. **Untested on the phone** (docs/TESTPLAN-DOCKED.md §4) |
 
 Results on phone 2 (docked, kiosk on the TV):
 
@@ -213,13 +214,16 @@ Results on phone 2 (docked, kiosk on the TV):
 
 While docked with the kiosk the battery sits above 50 °C, so it does not
 charge until it cools below 45 °C; the system still runs from the adapter.
+So 0063 matters only while the battery is cool enough to charge: the
+charger's own heat docked comes from feeding the system (~5 W through the
+buck), and only a lower system power reduces that (HANDOFF-CPU.md §8.6).
 
 ## Open items
 
 - Cool-down check of the temperature table (battery near room temperature).
-- Charger-temperature input limit (vendor `chg_high_temp` 46 °C → lower
-  input current); `s8-ledd` showing "too hot"; the wireless coil and AP
-  thermistors.
+- Charger-temperature **input** limit (vendor `chg_high_temp` 46 °C →
+  1.0 A input): left out, see 0063; `s8-ledd` showing "too hot"; the
+  wireless coil and AP thermistors.
 - **Interrupts** (gpa1-6) instead of polling.
 - **Cable type** (USB vs. charger, BC1.2 via the MUIC; PD needs the S2MM005
   CCIC). Long term: set the input limit from the PD/Rp current the CCIC

@@ -1,0 +1,90 @@
+arm64: dts: exynos8895: power allocator on the big0 zone
+
+The kiosk keeps the big cores at 80-87 C, right on the big0 passive trip
+(83 C). step_wise then moves the big cluster up and down one frequency
+step at a time and leaves the little cluster and the GPU alone. The vendor
+kernel runs the power allocator (IPA) on this zone instead.
+
+Set the zone up for IPA: a switch-on trip at 70 C, the existing 83 C trip
+as the control temperature, and the big cluster, the little cluster and
+the GPU as power actors on it, so one budget is shared by all three.
+Give the GPU an energy model: the vendor's gpu_power_coeff (625), on the
+same scale as the CPU coefficients of patch 0032. sustainable-power 500
+mW in those units is a first guess, to be tuned on the phone in sysfs.
+
+The governor stays step_wise by default; userspace switches big0 to
+power_allocator (90-s8-thermal.rules). With step_wise, the 83 C trip now
+throttles all three actors.
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 36 +++++++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index d47032a8c..53a6ea007 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1999,6 +1999,12 @@ gpu: gpu@13900000 {
+ 			 */
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_G3D>;
+ 			operating-points-v2 = <&gpu_opp_table>;
++			/*
++			 * Energy model for the power allocator (big0 zone): the
++			 * vendor's gpu_power_coeff, on the same scale as the
++			 * CPU coefficients (fitted to the vendor's tables).
++			 */
++			dynamic-power-coefficient = <625>;
+ 			#cooling-cells = <2>;
+ 		};
+ 
+@@ -2175,13 +2181,31 @@ apm_sram: sram@16500000 {
+ 	};
+ 
+ 	thermal-zones {
+-		/* Big cluster (M2), main probe. The vendor kernel throttles at 83 C. */
++		/*
++		 * Big cluster (M2), main probe. The vendor kernel throttles at 83 C
++		 * with the power allocator (IPA). Here the zone is set up for it:
++		 * switch on at 70 C, control temperature 83 C, a power budget
++		 * shared by the big and little clusters and the GPU (all three
++		 * heat the same die). The governor is chosen from userspace
++		 * (udev 90-s8-thermal.rules); with step_wise the 83 C trip
++		 * throttles all three step by step. sustainable-power is in the
++		 * energy model's units (CPU and GPU coefficients from the vendor
++		 * tables, which read low against measured power) and is a
++		 * first guess: tune it in sysfs (HANDOFF-CPU.md §5.4).
++		 */
+ 		big0-thermal {
+ 			polling-delay-passive = <100>;
+ 			polling-delay = <1000>;
+ 			thermal-sensors = <&tmu_top 0>;
++			sustainable-power = <500>;
+ 
+ 			trips {
++				big0_switch_on: big0-switch-on {
++					temperature = <70000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
+ 				big0_alert: big0-alert {
+ 					temperature = <83000>;
+ 					hysteresis = <5000>;
+@@ -2200,6 +2224,16 @@ map0 {
+ 					trip = <&big0_alert>;
+ 					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
++
++				map1 {
++					trip = <&big0_alert>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map2 {
++					trip = <&big0_alert>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
+ 			};
+ 		};
+ 

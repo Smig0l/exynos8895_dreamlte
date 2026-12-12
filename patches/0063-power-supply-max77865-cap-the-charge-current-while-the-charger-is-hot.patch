@@ -1,0 +1,208 @@
+power: supply: max77865: cap the charge current while the charger is hot
+
+Docked, the phone runs from the charger for hours and charges between
+75 and 80 %, next to a SoC that is already at 80 C. The vendor kernel
+watches the charger IC's own thermistor and above 46 C (back below 44 C)
+lowers the charge current to 1250 mA and the input to 1.0 A
+(battery,chg_high_temp in battery_data_dreamlte_common.dtsi). This
+driver read only the battery thermistor.
+
+Read the zone named by "maxim,charger-thermal-zone" in the same poll and
+cap the fast charge current while it is hot (hot_charge_ua, default 500
+mA, writable; read at the next transition). The fast charge current set
+by the bootloader or by userspace is kept and restored. The input limit
+is left alone: at 1.0 A the kiosk on the TV draws more than the input
+gives and the battery drains (README "Battery and LED").
+
+The dreamlte DT names its charger-thermal zone.
+
+Assisted-by: Claude (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts |   7 +-
+ drivers/power/supply/max77865_charger.c            | 102 ++++++++++++++++++++-
+ 2 files changed, 105 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index c0f6a9a95..3ab273b3f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -70,7 +70,11 @@ battery-hot {
+ 			};
+ 		};
+ 
+-		/* The vendor kernel lowers the charge input above 46 C. */
++		/*
++		 * The charger driver reads this zone (maxim,charger-thermal-zone)
++		 * and caps the charge current from 46 C to 44 C; the vendor
++		 * kernel also lowers the input there.
++		 */
+ 		charger-thermal {
+ 			polling-delay-passive = <0>;
+ 			polling-delay = <5000>;
+@@ -290,6 +294,7 @@ pmic@66 {
+ 		compatible = "maxim,max77865";
+ 		reg = <0x66>;
+ 		maxim,battery-thermal-zone = "battery-thermal";
++		maxim,charger-thermal-zone = "charger-thermal";
+ 
+ 		regulators {
+ 			/* Charger boost: 5 V on VBUS for OTG devices */
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 216dfffbe..011d2cd80 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -22,6 +22,13 @@
+  * vendor's normal-mode limits). The temperature is also written to the
+  * fuel gauge when it expects it from the host (Config.TEX).
+  *
++ * The charger IC's own thermistor ("maxim,charger-thermal-zone", optional):
++ * at 46 C the fast charge current is capped (hot_charge_ua, default
++ * 500 mA) until it is back at 44 C, the vendor's chg_high_temp rule. The
++ * vendor also drops the input limit to 1.0 A there; that is left alone,
++ * since a docked kiosk needs more than 1.0 A and would run from the
++ * battery instead.
++ *
+  * Register meanings from Samsung's vendor kernel
+  * (drivers/battery_v2/max77865_{charger,fuelgauge}.c).
+  */
+@@ -56,6 +63,14 @@
+ #define TEMP_COLD		0
+ #define TEMP_COLD_RESUME	50
+ 
++/* Charger thermistor: cap the charge current (vendor chg_high_temp), 0.1 C */
++#define CHG_TEMP_HOT		460
++#define CHG_TEMP_HOT_RESUME	440
++
++static unsigned int hot_charge_ua = 500000;
++module_param(hot_charge_ua, uint, 0644);
++MODULE_PARM_DESC(hot_charge_ua, "Charge current cap while the charger thermistor is hot (uA, default 500000)");
++
+ /* DETAILS_00 */
+ #define CHGIN_DTLS_MASK		GENMASK(6, 5)
+ #define CHGIN_DTLS_VALID	3
+@@ -121,6 +136,13 @@ struct max77865_charger {
+ 	int temp;
+ 	bool temp_blocked;	/* charging paused: too hot or too cold */
+ 
++	/* charger thermistor: charge current capped while hot */
++	const char *chg_tz_name;
++	bool chg_hot;
++	int chg_temp;		/* 0.1 C, valid if chg_temp_valid */
++	bool chg_temp_valid;
++	unsigned int cc_reg;	/* CNFG_02 CC setting to restore (and set by users) */
++
+ 	/* last reported state, to send uevents on changes */
+ 	int last_online;
+ 	int last_status;
+@@ -257,6 +279,60 @@ static void max77865_update_temp(struct max77865_charger *c)
+ 			     (u16)(s16)(mc * 256 / 1000));
+ }
+ 
++static unsigned int max77865_cc_reg(int ua)
++{
++	return max(ua / CC_STEP_UA, 2);
++}
++
++/* Write the fast charge current, capped while the charger is hot. c->lock held. */
++static int max77865_write_cc(struct max77865_charger *c)
++{
++	unsigned int reg = c->cc_reg;
++
++	if (c->chg_hot)
++		reg = min(reg, max77865_cc_reg(hot_charge_ua));
++	return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_02,
++				  CNFG_02_CC_MASK, reg);
++}
++
++/* Charger thermistor zone. Called with c->lock held. */
++static void max77865_update_chg_temp(struct max77865_charger *c)
++{
++	struct thermal_zone_device *tz;
++	bool hot = c->chg_hot;
++	int mc, t;
++
++	if (!c->chg_tz_name)
++		return;
++
++	tz = thermal_zone_get_zone_by_name(c->chg_tz_name);
++	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &mc)) {
++		c->chg_temp_valid = false;
++		return;
++	}
++	t = mc / 100;
++	c->chg_temp = t;
++	c->chg_temp_valid = true;
++
++	if (t >= CHG_TEMP_HOT)
++		hot = true;
++	else if (t <= CHG_TEMP_HOT_RESUME)
++		hot = false;
++	if (hot == c->chg_hot)
++		return;
++
++	c->chg_hot = hot;
++	if (max77865_unlock(c) || max77865_write_cc(c))
++		dev_warn(c->dev, "charger at %d C: could not set the charge current\n",
++			 mc / 1000);
++	else if (hot)
++		dev_warn(c->dev, "charger at %d C: charge current capped at %u mA\n",
++			 mc / 1000, hot_charge_ua / 1000);
++	else
++		dev_info(c->dev, "charger at %d C: charge current back to %u mA\n",
++			 mc / 1000, c->cc_reg * CC_STEP_UA / 1000);
++}
++
+ /* Called with c->lock held. */
+ static void max77865_apply_limit(struct max77865_charger *c)
+ {
+@@ -313,6 +389,7 @@ static void max77865_work(struct work_struct *work)
+ 	mutex_lock(&c->lock);
+ 	blocked = c->temp_blocked;
+ 	max77865_update_temp(c);
++	max77865_update_chg_temp(c);
+ 	max77865_apply_limit(c);
+ 	blocked = blocked != c->temp_blocked;
+ 	mutex_unlock(&c->lock);
+@@ -444,9 +521,12 @@ static int max77865_chg_set_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		if (val->intval < 100000 || val->intval > CC_MAX_UA)
+ 			return -EINVAL;
+-		reg = max(val->intval / CC_STEP_UA, 2);
+-		return regmap_update_bits(c->chg, MAX77865_CHG_REG_CNFG_02,
+-					  CNFG_02_CC_MASK, reg);
++		/* kept as the setting to return to after a hot charger */
++		mutex_lock(&c->lock);
++		c->cc_reg = max77865_cc_reg(val->intval);
++		ret = max77865_write_cc(c);
++		mutex_unlock(&c->lock);
++		return ret;
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 		if (val->intval < CV_MIN_UV || val->intval > CV_MAX_UV)
+ 			return -EINVAL;
+@@ -809,10 +889,26 @@ static int max77865_charger_probe(struct platform_device *pdev)
+ 			 c->fg_tex ? ", also written to the fuel gauge" : "");
+ 	}
+ 
++	if (pdev->dev.parent->of_node &&
++	    !of_property_read_string(pdev->dev.parent->of_node,
++				     "maxim,charger-thermal-zone", &c->chg_tz_name))
++		dev_info(dev, "charger temperature from %s: charge current capped at %u mA from 46 C\n",
++			 c->chg_tz_name, hot_charge_ua / 1000);
++
+ 	ret = max77865_unlock(c);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "charger not responding\n");
+ 
++	/* the bootloader's fast charge current, restored after a hot charger */
++	{
++		unsigned int reg;
++
++		ret = regmap_read(c->chg, MAX77865_CHG_REG_CNFG_02, &reg);
++		if (ret)
++			return dev_err_probe(dev, ret, "charger not responding\n");
++		c->cc_reg = FIELD_GET(CNFG_02_CC_MASK, reg);
++	}
++
+ 	cfg.drv_data = c;
+ 	c->psy_chg = devm_power_supply_register(dev, &max77865_chg_desc, &cfg);
+ 	if (IS_ERR(c->psy_chg))
