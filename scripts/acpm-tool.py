@@ -11,7 +11,7 @@ The kernel's ACPM driver also uses channel 0 (cpufreq). It re-reads the queue
 pointers from SRAM on every transfer, so a manual message works if the kernel
 is not sending at the same moment: hold cpufreq still first (userspace
 governor). Manual messages use sequence number 63 and only their own reply is
-consumed. Layout: HANDOFF-CPU §0.2-0.4 and §0.10.
+consumed. Layout: HANDOFF-CPU.md §2 and §7.3.
 """
 import mmap, os, struct, sys, time
 

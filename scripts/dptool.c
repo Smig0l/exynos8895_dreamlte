@@ -2,7 +2,7 @@
 /*
  * dptool - Exynos8895 DisplayPort TX bring-up from userspace (/dev/mem).
  *
- * Prototype for HANDOFF-HDMI part 3 (M1-M5): PHY init + PLL lock, AUX/DPCD,
+ * Prototype for the DP output (HANDOFF-HDMI.md §2.4, M1-M5): PHY init + PLL lock, AUX/DPCD,
  * EDID over I2C-over-AUX, link training, DP BIST colour bars. Sequences follow
  * the vendor driver (vendor-kernel/drivers/video/fbdev/exynos/dpu/
  * displayport_reg.c / displayport_drv.c). Needs the USB-C hub in DP alt mode

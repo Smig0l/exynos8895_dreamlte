@@ -387,7 +387,7 @@ patch 0042, HANDOFF-HDMI.md):
 
 ## 7. Power findings (2026-12-12, phone 1, kernel #66, panel)
 
-Details in HANDOFF-CPU §0.11 (goals K4, K5, K9).
+Details in HANDOFF-CPU.md §8.3 (goals K4, K5, K9).
 
 - **pd_g3d off when idle is worth ~0.02 W** (1.10 → 1.08 W, desktop
   stopped, done by hand with the vendor g3d_off steps). Panfrost's runtime
@@ -442,8 +442,8 @@ Details in HANDOFF-CPU §0.11 (goals K4, K5, K9).
 
 ### 9.1 `pd_g3d` power domain and runtime PM (old G3c)
 
-Low priority (~0.02 W, §7). Part of the power list in HANDOFF-CPU §0.10
-(P5) and §0.11 (K4).
+Low priority (~0.02 W, §7). Part of the power list in HANDOFF-CPU.md §7.2
+(P5) and §8.3 (K4).
 
 - Mainline `samsung,exynos5433-pd` matches the CONFIGURATION/STATUS pattern
   (0x164840E0/E4), but the vendor G3D sequence also writes CMU_G3D around

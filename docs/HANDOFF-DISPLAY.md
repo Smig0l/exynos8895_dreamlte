@@ -127,7 +127,7 @@ does not blend, see above). Roughly half the copy cost; the copy stays.
 
 ### Direct scanout of fullscreen clients (2026-12-12): not happening
 
-Goal K9 of HANDOFF-CPU.md (phone 1, Chromium kiosk fullscreen on DSI-1):
+Goal K9 of HANDOFF-CPU.md §8.3–8.4 (phone 1, Chromium kiosk fullscreen on DSI-1):
 sway composites every frame on the GPU (3.2–3.8 s of GPU time per 10 s)
 instead of handing Chromium's buffer to the plane.
 

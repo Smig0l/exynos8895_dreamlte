@@ -46,7 +46,7 @@ for p in $EXTRA_PATCHES; do
 done
 
 # ACPM DVFS plugin, built into the kernel (CONFIG_EXTRA_FIRMWARE): the APM
-# firmware only scales CPU clocks once Linux loads it (HANDOFF-CPU.md §0.3).
+# firmware only scales CPU clocks once Linux loads it (HANDOFF-CPU.md §2.3).
 # It ships in Samsung's kernel source as Intel hex.
 FW=$P/out/firmware/exynos8895_acpm_dvfs.fw
 IHEX=$P/vendor-kernel/firmware/exynos8895_acpm_dvfs.fw.ihex

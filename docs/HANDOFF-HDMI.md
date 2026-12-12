@@ -493,11 +493,11 @@ underruns.
 
 ### 5.5 Power note (2026-12-12)
 
-From HANDOFF-CPU §0.10-0.11 (goal K10): docked on the TV at 1080p with the
+From HANDOFF-CPU.md §8 (goal K10): docked on the TV at 1080p with the
 browser stopped, phone 2 drew **~3.25 W** at ~80 °C; phone 1 on its panel
 in the same quiet state draws **1.15 W** at 36 °C. The DP path (DECON2,
 the DP PHY and link, its MIF needs) plus leakage at that temperature
 probably make most of the difference, and every hard freeze so far
-happened docked. To measure when a TV is available: the §0.10 method with
+happened docked. To measure when a TV is available: the HANDOFF-CPU.md §8.1 method with
 the TV connected and disconnected back to back, then with the DP output
 off (`swaymsg output DP-1 power off`).

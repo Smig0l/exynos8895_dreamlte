@@ -4,7 +4,7 @@
 The ECT ships inside S-Boot on the boot LUN (/dev/sdb on the phone, "PARA003j"
 at byte 285696 on the tested S8). Copy the LUN: ssh root@phone 'cat /dev/sdb' > sdb.bin
   ect-parse.py sdb.bin [dvfs_mif dvfs_int ...]   DVFS levels + MINLOCK tables
-Layout from vendor drivers/soc/samsung/ect_parser.c. See HANDOFF-CPU §0.10.
+Layout from vendor drivers/soc/samsung/ect_parser.c. See HANDOFF-CPU.md §12.3.
 """
 import struct,sys
 d=open(sys.argv[1],'rb').read(); d=d[d.index(b'PARA0'):]; d=d[:struct.unpack_from('<I',d,8)[0]]
