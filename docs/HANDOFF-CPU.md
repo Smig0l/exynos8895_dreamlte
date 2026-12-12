@@ -47,7 +47,8 @@ Open items:
 
 1. **Idle long run (K2)**: hours, overnight idle with Wi-Fi up, and the docked
    (DP) case where every hard freeze so far happened. If it freezes, drop
-   `exynos8895_cpupm.idle=1` from the cmdline.
+   `exynos8895_cpupm.idle=1` from the cmdline. Working ramoops first would make a
+   freeze leave a log (README "Next goals" 1).
 2. **MIF devfreq long run** (switching with the kiosk, 4K30).
 3. **Big-cluster power down (K3)**: first apply the PMU part of the vendor's
    `pmucal_lpm_init` (§9.3), then retry.

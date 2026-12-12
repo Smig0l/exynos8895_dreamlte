@@ -70,7 +70,28 @@ Done: display (zero-copy KMS, brightness, on/off), battery and charging,
 USB-C host/OTG/PD, HDMI over USB-C, CPU frequency/thermal/EAS/idle, MIF
 devfreq and unused power domains, GPU with sway. What is still open:
 
-1. **Lower the idle power floor (kernel).** Goals K1–K10 in
+1. **Crash logs that survive a reboot (ramoops).** Hard freezes (the
+   docked idle hangs, K2/K3) leave nothing: the journal misses the last
+   seconds, there is no panic, and ramoops at 0x92000000 (32 KiB: 16 KiB
+   dump + 16 KiB console, from the mainline dreamlte DT) kept nothing, not
+   even a `/dev/kmsg` marker across a warm reboot (HANDOFF-CPU.md §9.2).
+   Likely cause (not tested): S-Boot clears or reuses that memory. Samsung's
+   kernel keeps its log and a 32 KiB pstore in the "exynos-snapshot" region
+   that S-Boot passes as `ess_setup=size@addr` on its command line, which
+   uniLoader drops (vendor `drivers/trace/exynos-ss.c`,
+   `CONFIG_EXYNOS_SNAPSHOT_PSTORE`). Steps:
+   - find the `ess_setup=` value: `strings` on the S-Boot image (`/dev/sdb`
+     from the phone), or have uniLoader keep S-Boot's command line;
+   - test what survives: write a pattern with `devmem` at 0x92000000 and in
+     S-Boot's region, warm reboot, read back; then the same with a forced
+     restart (Vol Down + Power);
+   - move ramoops to a surviving address, larger console buffer, add
+     `pmsg-size` (`PSTORE_PMSG` is on but has no buffer);
+   - make hangs end in a record: a watchdog driver for the 8895 and
+     panic on soft/hard lockup, so the phone reboots by itself with a dump;
+   - read it back in Debian: `/sys/fs/pstore`, `systemd-pstore` archiving
+     to `/var/lib/systemd/pstore`.
+2. **Lower the idle power floor (kernel).** Goals K1–K10 in
    [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §8.3. Docked on the TV the phone
    draws ~3.25 W quiet against 1.15 W on the panel alone (K10: what the DP
    output costs). Open: idle long run, docked (K2), big-cluster power down
@@ -78,24 +99,24 @@ devfreq and unused power domains, GPU with sway. What is still open:
    (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
    (K8), direct scanout of fullscreen clients (K9: needs source crop in the
    DECON plane).
-2. **Display, full path.** DECON/DSIM initialised by Linux plus an S6E3HA6
+3. **Display, full path.** DECON/DSIM initialised by Linux plus an S6E3HA6
    panel driver (mainline has neither): the panel's full brightness range
    and stopping DECON while the panel sleeps. HANDOFF-DISPLAY.md.
-3. **HDMI leftovers.** 4 lanes / 4K60 on a pin C adapter, plug B at HBR2,
+4. **HDMI leftovers.** 4 lanes / 4K60 on a pin C adapter, plug B at HBR2,
    retraining after a real link loss, a CMU_DPU1 clock driver.
    HANDOFF-HDMI.md §4.
-4. **USB-C / battery leftovers.** USB Ethernet untested, PD above 5 V,
+5. **USB-C / battery leftovers.** USB Ethernet untested, PD above 5 V,
    charger input limit from the PD contract, charger interrupts instead of
    polling, cable type detection. HANDOFF-USBC.md, HANDOFF-BATTERY.md.
-5. **On-screen keyboard / touch UI.** The sway session has a touch bar and
+6. **On-screen keyboard / touch UI.** The sway session has a touch bar and
    wvkbd. Still to do: a black theme, and for the text console
    `INPUT_MISC` + `INPUT_UINPUT` in `config-dreamlte.sh` (the Terminus
    16x32 console font is already in, 90x92 characters).
-6. **GPU and hardware video.** `pd_g3d` runtime PM, the PanVK job faults, a
+7. **GPU and hardware video.** `pd_g3d` runtime PM, the PanVK job faults, a
    quirk for fused-off cores on other units; MFC v11 (0x13CE0000): new
    s5p-mfc variant based on v10, plus CMU_MFC gates, `pd_mfc`, SysMMU and
    the stock `mfc_fw.bin`. HANDOFF-GPU.md §9.
-7. **Later: sensor hub (accelerometer → automatic screen rotation).** The
+8. **Later: sensor hub (accelerometer → automatic screen rotation).** The
    accelerometer, gyro, compass, light and proximity sensors are not
    reachable from the AP: they hang off the BCM4774 GPS chip, which is also
    the sensor hub, on SPI (vendor DT node `ssp,BCM4773`). In the vendor
@@ -975,9 +996,12 @@ The Wi-Fi works, but the hardware and Samsung's firmware need workarounds:
 - **No PMIC driver:** uniLoader enables LDO2/34/35 (SD I/O, touch) and
   LDO6/LDO10 (USB PHY) before Linux starts. Linux sees fixed or dummy
   regulators.
-- **No persistent kernel log across reboots:** TWRP runs the vendor kernel,
-  which doesn't read mainline's ramoops. Use the USB network, or the
-  initramfs fallback that writes to SD p1 `s8-logs/`.
+- **No persistent kernel log across reboots:** ramoops keeps nothing yet
+  (see [Next goals](#next-goals) 1), and TWRP runs the vendor kernel, which
+  doesn't read it anyway. `journalctl -k -b -1` has the previous boot, but
+  not the last seconds before a hard freeze. Live: the USB network,
+  netconsole (HANDOFF-UFS.md, HANDOFF-DISPLAY.md), or the initramfs
+  fallback that writes to SD p1 `s8-logs/`.
 - **Command line:** set at build time (`CONFIG_CMDLINE`) and includes
   `clk_ignore_unused`, because some bus clocks on the USB/PCIe paths
   aren't described yet (179 gate clocks are on without a consumer).
