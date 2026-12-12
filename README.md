@@ -9,101 +9,93 @@ into a normal Android `boot.img`.
 All kernel and uniLoader changes are kept as patch files in `patches/`, on
 top of clean upstream checkouts.
 
-## Status (2026-12-09)
+## Status (2026-12-12)
 
 | Area | Status | Notes |
 |---|---|---|
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
 | CPUs / RAM | ✅ works | 8 cores (4× A53 = logical cpu0,5,6,7; 4× Mongoose M2 = cpu1-4), 4 GB |
-| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). See [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.8. With thermal (patch 0033) the full range is on: little 455–1690 MHz, big 741–2314 MHz |
-| CPU idle | ✅ on (short test) | PSCI core power down (0x10000) for both clusters, MCT broadcast timer (patch 0034). The firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). All 8 CPUs idled 140 s without problems; earlier versions froze intermittently. **Still needs a long test run** (hours, overnight idle); if it freezes, drop the cmdline option and idle starts disabled | Cluster power down not done. HANDOFF-CPU.md §0.9 |
-| Thermal (TMU) | ✅ works | New multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise CPU throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §0.9 |
-| Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 fitted from the vendor currents (patch 0032). Light tasks stay on the A53s, busy ones move to the M2s |
-| **Power domains, memory bus (MIF) scaling** | ✅ works (short test) | The 9 power domains of unused blocks (camera/ISP chain, DSP, G2D, MFC, VPU) are turned off at boot (patch 0048, `pd_ignore_unused` dropped). MIF devfreq through ACPM (patches 0049–0053): 421–1794 MHz, follows the CPUs (ECT MINLOCK table) and the GPU (vendor table); it was fixed at 1794 MHz. Kiosk about 0.3–0.5 W less. Long test run not done yet. [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §0.10 |
-| **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on the DECON0/DSIM pipeline S-Boot sets up: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). Replaced simpledrm, which copied every frame on the CPU (about one core). `exynos8895_decon.enable=0` brings simpledrm back. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
+| **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). Little 455–1690 MHz, big 741–2314 MHz. [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §2 |
+| CPU idle | ✅ on (short tests) | PSCI core power down for both clusters, MCT broadcast timer (patch 0034); the firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). Short soaks pass; **a long run (hours, overnight, docked) is still open**, and two hard freezes happened docked. If it freezes, drop the cmdline option. Cluster power down tried and dropped. HANDOFF-CPU.md §6, §9 |
+| Thermal (TMU) | ✅ works | Multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §5 |
+| Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 (patch 0032). HANDOFF-CPU.md §4 |
+| **Power domains, memory bus (MIF) scaling** | ✅ works (short tests) | The 12 power domains of unused blocks (camera/ISP chain, DSP, G2D, MFC, VPU, audio, IVA, VTS) are off at boot (patches 0048, 0054–0055). MIF devfreq through ACPM 421–1794 MHz, follows the CPUs and the GPU, rate limited (patches 0049–0053, 0056–0057). HANDOFF-CPU.md §7 |
+| **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on S-Boot's DECON0/DSIM pipeline: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). `exynos8895_decon.enable=0` brings simpledrm back. [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
-| Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event and was absent; patch 0039 resets it then (tested by emptying the event queue and binding again) |
+| **HDMI / DisplayPort over USB-C** | ✅ works | DP alt mode (patches 0024–0026, 0043, 0046) and a DP KMS output `DP-1` on DECON2 (0042, 0044–0045, 0047): up to 4K30 or 1080p120 on 2 lanes next to USB 3. [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md) |
+| Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event; patch 0039 resets it then |
 | Buttons | ✅ works | Power: short = display on/off, 2 s hold = power off. Volume = brightness (`s8-displayd`) |
 | Power off / reboot | ✅ works | Power off waits for the key release and stays halted while a charger is plugged in (patches 0013–0015) |
-| USB gadget | ✅ works | CDC NCM network (always on) + CDC ACM serial (optional, off by default) |
+| USB gadget | ✅ works | CDC NCM network (always on) + CDC ACM serial (optional, off by default). [HANDOFF-USB.md](docs/HANDOFF-USB.md) |
+| **USB-C host, OTG, PD** | ✅ works | S2MM005 driver switches gadget ↔ host, 5 V OTG, PD role swaps; hubs at 5 Gbit/s (patches 0020–0023). [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) |
 | microSD | ✅ works | High speed (≈41 MHz). No UHS: no driver to switch the I/O voltage |
 | **Debian on internal UFS** | ✅ boots | trixie arm64 on USERDATA (sda24), the default root since 2026-12-06. See [Internal UFS](#internal-ufs) |
 | Debian on SD | ✅ boots (fallback) | SD partition 2; used when the UFS root is missing/broken, or with `s8.root=sd` |
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
-| Bluetooth, audio, modem, camera | ❌ not started | |
-| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM g3d with simple_ondemand (patch 0037), checked against the PLL. Needs Mesa ≥ 25.3 because this G71 reports ID 0x60a0: Mesa 26.1.6 from trixie-backports (build-rootfs.sh adds it) gives GLES 3.1 / GL 3.1. glmark2 build 308→541 FPS at 1440×2960 off-screen. Throttled at 88 °C (patch 0038). Vulkan (PanVK, 1.0) needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and logs GPU job faults unless `PANVK_DEBUG=sync`; `/etc/profile.d/s8-panvk.sh` sets both (and the sway session gets them from `s8-desktop`). No power domain/runtime PM yet. See [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) §0 |
-| **Desktop (sway)** | ✅ works on the panel | sway on the zero-copy panel driver (`DSI-1`), rendered by Panfrost (GLES), 60 FPS vsync-locked, touch bar + wvkbd on-screen keyboard. Starts at boot (`s8-desktop.service`, enabled). External monitor waits for the DP KMS driver. See [Desktop](#desktop) |
-| Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; register map follows mainline s5p-mfc v8/v10, firmware `mfc_fw.bin` from stock |
-| Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) 5. Console is portrait only, Terminus 16x32 font |
-| **Battery, charger, charge limit** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default. See [Battery and LED](#battery-and-led) |
+| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM (0037); throttled at 88 °C (0038). Needs Mesa ≥ 25.3 (this G71 reports ID 0x60a0): Mesa 26.1.6 from trixie-backports gives GLES 3.1 / GL 3.1. Vulkan (PanVK 1.0) needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and `PANVK_DEBUG=sync` (`/etc/profile.d/s8-panvk.sh`). No GPU power domain / runtime PM yet. [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
+| **Desktop (sway)** | ✅ works | sway on the panel (`DSI-1`) and the TV (`DP-1`), rendered by Panfrost, touch bar, wvkbd on-screen keyboard, settings applet. Starts at boot (`s8-desktop.service`). See [Desktop](#desktop) |
+| **Kiosk (Chromium)** | ✅ works | Fullscreen on the TV at 1080p30, auto-login, panel off while the TV is on. See [Kiosk](#kiosk-chromium) |
+| **Battery, charger, charge limit, temperature** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default; battery temperature from the AP ADC, charging paused outside 0–50 °C (0058–0060). [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) |
 | **Notification LED** | ✅ works | MAX77865 RGB LED (patch 0018), `s8-ledd`: red = charging, green = full/limit, blinking red = low battery |
+| Hardware video (MFC v11) | ❌ not started, studied | H.264/HEVC/VP8/VP9 decode + encode; HANDOFF-GPU.md §9.4 |
+| Sensors (accelerometer etc.), screen rotation | ❌ not started | Behind the BCM4774 GPS/sensor hub, see [Next goals](#next-goals) |
+| Bluetooth, audio, modem, camera | ❌ not started | |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
-| Suspend / runtime PM | ❌ none | s2idle possible once cpuidle is in; suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §7) |
+| Suspend / runtime PM | ❌ none | s2idle first; suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §10) |
 
-Detailed engineering notes per subsystem are in the handoff files:
+Detailed engineering notes per subsystem: status, how it works, hardware
+facts, what failed and why, open items.
 
 | File | Covers |
 |---|---|
-| [HANDOFF-USB.md](docs/HANDOFF-USB.md) | Workspace layout, build/repack flow, USB PHY + dwc3 bring-up, LDO6/LDO10, optional serial |
-| [HANDOFF-SDCARD.md](docs/HANDOFF-SDCARD.md) | SD card power fix, Debian rootfs, card layout |
-| [HANDOFF-WIFI.md](docs/HANDOFF-WIFI.md) | Exynos 8895 PCIe host, brcmfmac BCM4361, firmware, Wi-Fi setup |
-| [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: vendor references, driver choices (patches 0007–0010), bring-up history, read-only setup, Debian on USERDATA |
-| [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Panel brightness/on-off over the DSIM, `s8-displayd`, power off with a charger, UFS shutdown oops (patches 0011–0015); zero-copy panel KMS driver with test results (0040–0041) |
-| [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd`, hardware test plan (patches 0016–0019) |
-| [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | USB-C: S2MM005 Type-C/PD driver, dwc3 host/gadget switching, OTG VBUS, PD role swaps, hub test results (patches 0020–0023) |
-| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | CPU DVFS through the APM/ACPM firmware (patches 0027–0030, done), EAS, TMU thermal and PSCI idle (0031–0034, §0.9, to test), the plan for suspend; runtime findings and test results ; §0.10: power work list, power domains of unused blocks and MIF devfreq (0048–0053), ECT from S-Boot, ACPM by hand, measurements |
-| [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | §0: Panfrost (0036), devfreq (0037), throttling (0038), Vulkan (G6) and the sway desktop on the GPU (G7) with test results. Study: Mali-G71 MP20 with Panfrost, G3D power/clock, fused core mask, Mesa GL/Vulkan status, MFC v11 hardware video; runtime checks and plan |
+| [HANDOFF-USB.md](docs/HANDOFF-USB.md) | USB PHY + dwc3 gadget, S2MPS17 LDO6/LDO10 from uniLoader, NCM/ACM gadget, optional serial (patches 0001–0003) |
+| [HANDOFF-SDCARD.md](docs/HANDOFF-SDCARD.md) | SD card power fix (0004), SD root, card layout |
+| [HANDOFF-WIFI.md](docs/HANDOFF-WIFI.md) | Exynos 8895 PCIe host, brcmfmac BCM4361, firmware and CID, Wi-Fi setup (0005–0006) |
+| [HANDOFF-UFS.md](docs/HANDOFF-UFS.md) | Internal UFS: hardware, driver choices (0007–0010), bring-up failures, read-only policy, Debian on USERDATA |
+| [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) | Zero-copy panel KMS driver (0040–0041), brightness/on-off over the DSIM (0011–0012), `s8-displayd`, power off with a charger, UFS shutdown oops (0013–0015), direct scanout |
+| [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) | MAX77865 charger, fuel gauge, charge limit, RGB LED, `s8-ledd` (0016–0019), battery temperature (0058–0060) |
+| [HANDOFF-USBC.md](docs/HANDOFF-USBC.md) | S2MM005 Type-C/PD driver, host/gadget switching, OTG VBUS, PD role swaps, hub results (0020–0023) |
+| [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md) | DP alt mode, orientation and lane mux (0024–0026), DP hardware map and programming sequence, DP KMS output (0042–0047), dptool, tested docks and TVs |
+| [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | ACPM/APM DVFS (0027–0030), EAS, TMU thermal, core idle (0031–0035), power domains and MIF devfreq (0048–0057), power measurements and goals K1–K10, cluster power down and suspend plans |
+| [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Mali-G71 with Panfrost (0036–0038), fused-off shader cores, Mesa GL/Vulkan, sway on the GPU, power; MFC v11 hardware video study |
 
 ## Next goals
 
 The phone is mostly used **docked** (on external power), in **portrait only**
-(landscape is not a goal).
+on the panel (landscape is not a goal), driving a TV kiosk.
 
-1. ~~**Screen dimming and display on/off.**~~ Done 2026-12-07 (the "cheap
-   path"): a backlight-class driver sends DCS commands through the DSIM that
-   S-Boot configured, and `s8-displayd` handles the power key, volume keys
-   and idle blanking. See [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md).
-   **Zero-copy KMS** done 2026-12-07 (patches 0040–0041): a DRM driver on
-   S-Boot's DECON0/DSIM setup scans out the GPU's buffers directly.
-   Still open: the full path, DECON/DSIM initialised by Linux plus an
-   S6E3HA6 panel driver (mainline has neither), for the panel's full
-   brightness range and to stop DECON while the panel sleeps.
-2. ~~**Battery level and charging control.**~~ Done 2026-12-07: MAX77865 charger and fuel
-   gauge as power supplies, a charge limit (`charge_control_*_threshold`,
-   80 % → 75 % by default), and the RGB notification LED with Android's
-   colours (`s8-ledd`). See [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md).
-   Battery temperature: patches 0058-0060 (AP ADC thermistors, charging
-   paused outside 0-50 °C), tested on hardware (HANDOFF-BATTERY.md).
-   Still open: interrupts instead of polling, cable type detection.
-3. ~~**USB-C dock / multiport adapter: USB host, keyboard + mouse, Ethernet,
-   PD charging.**~~ Done 2026-12-07 (without HDMI): the S2MM005 Type-C/PD
-   chip has a mainline-style driver that switches dwc3 between gadget (NCM to
-   the PC) and xHCI host, gives 5 V from the MAX77865 boost to OTG devices,
-   and follows the PD power/data role swaps of a powered hub. Tested with a
-   USB 3.1 PD hub: hub and card reader at 5 Gbit/s, wireless keyboard +
-   mouse, charging from the hub while in host mode. See
-   [HANDOFF-USBC.md](docs/HANDOFF-USBC.md).
-   Still open: USB 3 in the flipped plug orientation (lane mux), USB
-   Ethernet untested (drivers for CDC ECM/NCM, r8152, AX88179 are in), PD
-   above 5 V, and **HDMI (DisplayPort alt mode)**: needs DP alt mode entry
-   through the S2MM005, the 8895 DisplayPort controller + PHY
-   (`vendor-kernel/drivers/video/fbdev/exynos/dpu/displayport*`) and a DECON
-   output, so it mostly depends on the full display driver from goal 1.
-   **3b. HDMI:** alt mode entry, pin assignment, orientation and the
-   USB/DP lane mux are done (patches 0024–0026). Part 3, the DECON + DP
-   KMS driver, is planned in [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md): a
-   minimal KMS output, then the sway session across the monitor and the
-   internal panel. The session already exists and renders on the GPU
-   ([Desktop](#desktop)); it expects the monitor as `DP-1`. What the DP
-   driver must provide for that is in HANDOFF-HDMI.md "Status update 4".
-4. **On-screen keyboard / touch UI.** Partly done: the sway session
-   ([Desktop](#desktop)) has a touch bar and the wvkbd keyboard. Still to do:
-   a black theme, and for the text console: `INPUT_MISC` + `INPUT_UINPUT` in `config-dreamlte.sh` (the
-   Terminus 16x32 console font is already in, 90x92 characters). Depends
-   on goal 1 for burn-in protection.
-5. **Later: sensor hub (accelerometer → automatic screen rotation).** The
+Done: display (zero-copy KMS, brightness, on/off), battery and charging,
+USB-C host/OTG/PD, HDMI over USB-C, CPU frequency/thermal/EAS/idle, MIF
+devfreq and unused power domains, GPU with sway. What is still open:
+
+1. **Lower the idle power floor (kernel).** Goals K1–K10 in
+   [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §8.3. Docked on the TV the phone
+   draws ~3.25 W quiet against 1.15 W on the panel alone (K10: what the DP
+   output costs). Open: idle long run, docked (K2), big-cluster power down
+   (K3, §9), GPU domain off (K4), the power-allocator thermal governor
+   (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
+   (K8), direct scanout of fullscreen clients (K9: needs source crop in the
+   DECON plane).
+2. **Display, full path.** DECON/DSIM initialised by Linux plus an S6E3HA6
+   panel driver (mainline has neither): the panel's full brightness range
+   and stopping DECON while the panel sleeps. HANDOFF-DISPLAY.md.
+3. **HDMI leftovers.** 4 lanes / 4K60 on a pin C adapter, plug B at HBR2,
+   retraining after a real link loss, a CMU_DPU1 clock driver.
+   HANDOFF-HDMI.md §4.
+4. **USB-C / battery leftovers.** USB Ethernet untested, PD above 5 V,
+   charger input limit from the PD contract, charger interrupts instead of
+   polling, cable type detection. HANDOFF-USBC.md, HANDOFF-BATTERY.md.
+5. **On-screen keyboard / touch UI.** The sway session has a touch bar and
+   wvkbd. Still to do: a black theme, and for the text console
+   `INPUT_MISC` + `INPUT_UINPUT` in `config-dreamlte.sh` (the Terminus
+   16x32 console font is already in, 90x92 characters).
+6. **GPU and hardware video.** `pd_g3d` runtime PM, the PanVK job faults, a
+   quirk for fused-off cores on other units; MFC v11 (0x13CE0000): new
+   s5p-mfc variant based on v10, plus CMU_MFC gates, `pd_mfc`, SysMMU and
+   the stock `mfc_fw.bin`. HANDOFF-GPU.md §9.
+7. **Later: sensor hub (accelerometer → automatic screen rotation).** The
    accelerometer, gyro, compass, light and proximity sensors are not
    reachable from the AP: they hang off the BCM4774 GPS chip, which is also
    the sensor hub, on SPI (vendor DT node `ssp,BCM4773`). In the vendor
@@ -118,43 +110,6 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    (re-applied after VT switches: new VTs start unrotated), or the output
    transform in a Wayland session. No button toggle: rotation should follow
    the sensor only.
-6. **CPU power management: frequency, idle, thermal, scheduling.** Studied
-   2026-12-07, see [HANDOFF-CPU.md](docs/HANDOFF-CPU.md). **CPU frequency
-   scaling is done** (patches 0027–0030, §0.8). EAS numbers, the TMU driver
-   with thermal zones (which removes the 1703/1456 MHz cap) work on the
-   phone (patches 0031–0033); core idle (0034–0035) is on and passed a
-   short test; it still needs a long test run (§0.9). **MIF devfreq and
-   the power domains of unused blocks are done** (patches 0048–0053, short
-   test, §0.10). Still open: cluster power down, VTS/abox/IVA domains,
-   a display bandwidth vote, s2idle. All DVFS
-   domains (CPU clusters, GPU, MIF, ...) are set by the APM (Cortex-M core
-   running Samsung's ACPM firmware, loaded by S-Boot): Linux only sends
-   "rate X kHz on domain N" over a mailbox. Mainline's ACPM IPC (gs101),
-   `exynos850-mbox` and `clk-acpm` match the 8895 except for the SRAM
-   initdata offset (0x2850), so the plan is ACPM 8895 variant → clk-acpm
-   table → OPP tables + cpufreq-dt + schedutil. Little 455–1690 MHz, big
-   741–2314 MHz; the OPP voltages come from the APM's fvmap in SRAM.
-   Note the vendor names are swapped: "CPUCL0" = big M2.
-7. **GPU and hardware video.** Studied 2026-12-07, see
-   [HANDOFF-GPU.md](docs/HANDOFF-GPU.md). Mali-G71 MP20 at 0x13900000
-   (SPI 60/61/59) with Panfrost + Mesa (GLES 3.1, GL 3.1, PanVK only with
-   `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`). Needs the ACPM work of goal 6
-   for its clock, the `pd_g3d` power domain (+ CMU_G3D steps), and a quirk
-   for the fused-off shader cores (vendor reads a fuse at 0x1000A024).
-   **Done:** Panfrost, devfreq, throttling, Vulkan tried (G6), sway rendering
-   on the GPU (G7), scanned out with zero copy by the panel KMS driver. Open: `pd_g3d` runtime
-   PM, the PanVK job faults, a quirk for fused-off cores on other units.
-   MFC v11 (0x13CE0000): new s5p-mfc variant based on v10, plus CMU_MFC
-   gates, `pd_mfc`, SysMMU and the stock `mfc_fw.bin`.
-
-8. **Lower the idle power floor (kernel).** Docked with the browser paused
-   the phone still draws ~3.25 W (Android: well under 1 W), so it runs hot
-   under any load. Goals K1-K9 in [HANDOFF-CPU.md](docs/HANDOFF-CPU.md)
-   §0.11: big cores stuck at 1703 MHz when idle (K1), idle stability (K2),
-   big-cluster power down (K3), GPU power domain off when idle (K4), a
-   lighter GPU → MIF vote (K5), the power-allocator thermal governor (K6),
-   system idle (K7), INT/DISP DVFS and clock gating (K8), direct scanout
-   of fullscreen clients (K9).
 
 ## How it boots
 
@@ -234,6 +189,9 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0021-power-supply-max77865-add-otg-vbus-regulator.patch` | Charger boost as the `usb-otg-vbus` regulator (5 V for OTG devices) |
 | `0022-usb-typec-add-s2mm005.patch` | S2MM005 Type-C/PD driver: USB role switch, VBUS, typec port; power negotiation start |
 | `0023-arm64-dts-exynos8895-dreamlte-usb-c-dual-role.patch` | USI12 I2C1 + `hsi2c_30` + `typec@33` with a `usb-c-connector`, dwc3 dual role, OTG regulator |
+| `0024-phy-exynos5-usbdrd-exynos8895-typec-orientation-and-dp-lanes.patch` | Plug orientation (USB 3 on PHY port 0 or 1), USB/DP lane mux for pin C/D/E, CR-port override retry |
+| `0025-usb-typec-s2mm005-orientation-and-displayport-alt-mode.patch` | Orientation from the CCIC, DP alt mode entry (Discover → Enter Mode → Status → Configure), pin choice, HPD |
+| `0026-arm64-dts-exynos8895-dreamlte-usb-c-ss-lanes-to-phy.patch` | SuperSpeed lanes from the connector to the PHY |
 | `0027-mailbox-exynos-add-exynos8895.patch` | AP→APM mailbox (`samsung,exynos8895-mbox`): Exynos850 layout, optional pclk |
 | `0028-firmware-samsung-acpm-add-exynos8895.patch` | ACPM IPC for the 8895 (initdata 0x2850) + loader for the DVFS plugin (`exynos8895_acpm_dvfs.fw`, built in) |
 | `0029-clk-samsung-acpm-add-exynos8895.patch` | ACPM DVFS clocks; CPU rates read back from the cluster PLLs (firmware FREQ_GET returns 0) |
@@ -249,12 +207,25 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0039-input-s6sy761-reset-the-controller-if-it-missed-the-boot-event.patch` | Touch: software reset + wait when the boot-complete event is missing (warm reboot, placeholder supplies), as the vendor driver does |
 | `0040-drm-add-exynos8895-zero-copy-kms-for-the-sboot-panel.patch` | DRM driver `exynos8895` for the panel: keeps S-Boot's DECON0/DSIM/panel setup, page flips repoint DPU DMA G0 + DECON shadow update, vblank from the frame IRQs, GEM DMA (CMA) buffers, removes simpledrm |
 | `0041-arm64-dts-exynos8895-dreamlte-add-the-panel-kms-node.patch` | Its DT node: DECON0 + G0 registers, SPI 143/144, S-Boot's framebuffer as the "off" buffer |
+| `0042-drm-exynos8895-add-the-displayport-output.patch` | DP output: DECON2 + DPP G1 + DP TX as a second CRTC (`DP-1`) of the `exynos8895` DRM device; LDO37, AUX/EDID, link training, PLL_DPU |
+| `0043-usb-typec-s2mm005-report-displayport-hpd-to-drm.patch` | HPD from the Type-C chip to DRM (`drm_connector_oob_hotplug_event()`) |
+| `0044-arm64-dts-exynos8895-dreamlte-add-the-displayport-output.patch` | DP output on the display controller node, `displayport` phandle in the USB-C connector |
+| `0045-drm-exynos8895-dp-4-lanes-link-retraining-debugfs.patch` | 4 lanes, HBR2 modes, retraining on IRQ_HPD, `exynos_dp_link` debugfs |
+| `0046-usb-typec-s2mm005-data-role-from-the-chip-dr-swap.patch` | Data role from the chip (IS_DFP): a dock attached at boot enters DP mode; DR_Swap requests |
+| `0047-drm-exynos8895-prime-import-without-swiotlb.patch` | PRIME import of contiguous buffers below 4 GiB without swiotlb (sway scans out Panfrost buffers on the TV) |
 | `0048-arm64-dts-exynos8895-power-domains-of-unused-blocks.patch` | `exynos5433-pd` nodes for cam, isphq, isplp, srdz, dcam, dsp, g2d, mfc, vpu: genpd turns them off at boot |
 | `0049-firmware-acpm-clk-exynos8895-mif-constraints-and-rate.patch` | ACPM op for the MIF→INT constraint table (channel 1), sent by clk-acpm at probe; MIF rate read back from PLL_MIF |
 | `0050-pm-devfreq-exynos-bus-follow-cpufreq-as-passive-parent.patch` | exynos-bus: `samsung,cpufreq-parent` (passive governor, cpufreq as parent) |
 | `0051-arm64-dts-exynos8895-mif-devfreq-following-the-cpus.patch` | MIF OPP table 421–1794 MHz, `bus-mif` node, `required-opps` on every CPU OPP (ECT MINLOCK) |
 | `0052-pm-devfreq-exynos-bus-minimum-rate-votes.patch` | exynos-bus: `samsung,devfreq-voters` + `samsung,voter-levels`, PM QoS minimum from other devfreq devices (applied from a work item) |
 | `0053-arm64-dts-exynos8895-let-the-gpu-raise-the-mif-minimum.patch` | GPU 260/338/385/455/546 MHz → MIF ≥ 421/1014/1352/1540/1794 MHz |
+| `0054-pmdomain-samsung-exynos8895-abox-iva-vts-domains.patch` | `samsung,exynos8895-pd-{abox,iva,vts}`: the vendor step before power-off on a second reg range |
+| `0055-arm64-dts-exynos8895-abox-iva-vts-power-domains.patch` | The abox, iva and vts domains: genpd turns them off at late init |
+| `0056-pm-devfreq-exynos-bus-limit-how-often-the-rate-changes.patch` | exynos-bus: `samsung,min-switch-interval-ms`, `samsung,down-hold-ms` |
+| `0057-arm64-dts-exynos8895-rate-limit-the-mif-bus.patch` | MIF: at most one change per 20 ms, decreases held 100 ms (the rare DP underruns came with MIF switches) |
+| `0058-iio-adc-exynos-add-the-exynos8895-adc.patch` | `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
+| `0059-arm64-dts-exynos8895-adc-battery-and-charger-thermistors.patch` | ADC node, battery and charger thermistors as thermal zones (hot 50 / 46 °C) |
+| `0060-power-supply-max77865-battery-temperature-and-charging-limits.patch` | Battery `temp`/`health`, charging paused outside 0–50 °C, temperature written to the fuel gauge |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -282,14 +253,18 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-displayd.c`, `.service` | Power key (short = display on/off, hold = power off), volume = brightness, idle dim/off. Built static by `build-rootfs.sh` |
 | `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
+| `scripts/rootfs-files/s8-kiosk`, `s8-kiosk.conf`, `s8-kiosk-login`, `s8-panel-auto` | Chromium kiosk started by sway, auto-login over DevTools, panel off while the TV is on (see [Kiosk](#kiosk-chromium)) |
+| `scripts/rootfs-files/70-usb-ethernet.network`, `60-wlan.network`, `wpa_supplicant-wlp1s0.conf` | DHCP on USB Ethernet (metric 100) and Wi-Fi; wpa_supplicant config with no networks |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
+| `scripts/rootfs-files/s8-ledd.c`, `.service`, `90-s8-charge-limit.rules` | Notification LED daemon; charge limit 80/75 % and 1.8 A input limit at boot |
 | `scripts/rootfs-files/10-s8-powerkey.conf` | logind drop-in: leave the power key to `s8-displayd` (5 s hold = power off as a fallback) |
 | `scripts/rootfs-files/60-ufs-readonly.rules` | udev: all UFS partitions read-only except USERDATA (the Debian root) |
 | `scripts/make-ufs-image.sh` | Builds `out/userdata.img` (sparse ext4, for Download mode) and `out/debian-ufs-rootfs.tar` (for TWRP) from the rootfs tarball, with UFS fstab, marker, Wi-Fi firmware and first-boot grow; no root needed |
 | `scripts/rootfs-files/s8-growfs.service` | First boot of the UFS image: grows the filesystem to the whole USERDATA, once |
 | `scripts/backup-ufs-partitions.sh` | Run on the PC: read-only copy of every small UFS partition (EFS, PARAM, boot LUs) over ssh |
 | `scripts/ufs-install-rootfs.sh` | Run on the phone: backup of small UFS partitions, then copies the running SD root onto USERDATA (SD → UFS migration) |
-| `scripts/acpm-tool.py` | Run on the phone: ACPM messages by hand through `/dev/mem` (MIF/INT clock registers, channel table, MIF constraint table, MIF rate). Research tool, HANDOFF-CPU §0.10 |
+| `scripts/dptool.c`, `scripts/dpu-m0-read.sh` | Run on the phone: DisplayPort bring-up from userspace (PHY, AUX/DPCD, training) and a read-only dump of the display blocks. Research tools, HANDOFF-HDMI.md |
+| `scripts/acpm-tool.py` | Run on the phone: ACPM messages by hand through `/dev/mem` (MIF/INT clock registers, channel table, MIF constraint table, MIF rate). Research tool, HANDOFF-CPU.md §7.3 |
 | `scripts/ect-parse.py` | Prints the DVFS levels and MINLOCK tables of the ECT inside an S-Boot image (`/dev/sdb` copied from the phone) |
 
 ## Prerequisites
@@ -820,7 +795,7 @@ style/layout/paint ~40 %, Grafana's scripts ~35 %, the dashboard page's
 Grafana loads and updates slowly. All cores at 30 Hz keeps the page fluid
 for 0.4-0.8 W more; 60 Hz doubles the frames for another ~1.4 W and pushes
 the GPU near its top step. Firefox for comparison (little cores, 8 fps):
-4.0 W software, 4.4 W on the GPU. Details in HANDOFF-CPU.md §0.10.
+4.0 W software, 4.4 W on the GPU. Details in HANDOFF-CPU.md §8.5.
 
 **Keyboard caveat:** Chromium 156 segfaults in libxkbcommon
 (`xkb_state_update_mask`) when the seat carries the keymap of a virtual
@@ -890,7 +865,7 @@ from the charger in between. The boot default is in
 `/etc/udev/rules.d/90-s8-charge-limit.rules`.
 
 The same rule raises the charger's input current limit from the
-bootloader's 1.0 A to 1.8 A. At 1.0 A the kiosk (Firefox on the TV) used
+bootloader's 1.0 A to 1.8 A. At 1.0 A the kiosk on the TV used
 more than the cable gave and the battery drained while docked. 1.8 A is a
 ceiling, not a demand: with a Raspberry Pi USB-C supply behind the HDMI
 adapter the battery charges at 0.3–0.7 A.
@@ -1007,7 +982,10 @@ The Wi-Fi works, but the hardware and Samsung's firmware need workarounds:
   `clk_ignore_unused`, because some bus clocks on the USB/PCIe paths
   aren't described yet (179 gate clocks are on without a consumer).
   `pd_ignore_unused` is gone since patch 0048.
-- **USB:** high speed only; SuperSpeed PHY setup (CR-port writes) is skipped.
+- **USB:** the gadget (link to the PC) runs at high speed only. As a host,
+  USB 3 works at 5 Gbit/s in both plug orientations (also next to DP pin
+  D), without the vendor SuperSpeed
+  CR-port writes.
 - Removing the SD card while Debian runs *from it* (fallback boot) crashes
   userspace. With the UFS root it is safe.
 

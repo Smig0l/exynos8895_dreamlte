@@ -137,7 +137,7 @@ $C -e EXYNOS8895_CPUPM
 # (simple_ondemand, already on) 260-546 MHz through ACPM g3d. No power
 # domain yet (S-Boot leaves pd_g3d on). See HANDOFF-GPU.md §0.
 $C -e DRM_PANFROST
-# Power (HANDOFF-CPU.md §0.10): unused power domains described in DT
+# Power (HANDOFF-CPU.md §7): unused power domains described in DT
 # (patch 0048) go off at late init now that pd_ignore_unused is gone from
 # CMDLINE. MIF devfreq (patches 0049-0051): exynos-bus on the ACPM MIF
 # clock, passive governor following cpufreq through required-opps.
