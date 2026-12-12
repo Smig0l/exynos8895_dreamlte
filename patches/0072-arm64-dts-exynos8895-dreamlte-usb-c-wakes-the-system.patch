@@ -1,0 +1,20 @@
+arm64: dts: exynos8895-dreamlte: USB-C wakes the system
+
+wakeup-source on the S2MM005: plugging a charger, dock or cable wakes the
+phone from s2idle (next to the power and Bixby keys).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 3ab273b3f..bdc12dd23 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -319,6 +319,8 @@ typec@33 {
+ 		interrupts-extended = <&gpa1 7 IRQ_TYPE_EDGE_FALLING>;
+ 		pinctrl-0 = <&usbpd_irq>;
+ 		pinctrl-names = "default";
++		/* plugging a charger, dock or cable wakes the phone */
++		wakeup-source;
+ 
+ 		connector {
+ 			compatible = "usb-c-connector";

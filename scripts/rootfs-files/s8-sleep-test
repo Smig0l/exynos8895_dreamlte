@@ -1,0 +1,86 @@
+#!/bin/bash
+# s8-sleep-test: staged s2idle tests (TESTPLAN-S2IDLE.md). Run as root.
+#
+#   s8-sleep-test freezer|devices|platform   pm_test stage: suspends up to
+#                                            that point, waits 5 s, resumes
+#   s8-sleep-test sleep                      real s2idle; wake with the power
+#                                            key (or plug a cable/dock)
+#   s8-sleep-test gpu                        pd_g3d state and GPU runtime PM
+#
+# Options (before the stage): -c  allow sleeping with a charger/USB cable
+# plugged in (max77865_charger.sleep_on_charger=1 for this run only).
+#
+# Prints the kernel log of the run, the suspend stats and the wakeup
+# source; also saved to /root/sleep-test-<stage>-<time>.txt.
+set -u
+
+CHG=/sys/module/max77865_charger/parameters/sleep_on_charger
+allow_chg=0
+[ "${1:-}" = "-c" ] && { allow_chg=1; shift; }
+stage=${1:-}
+
+gpu_state() {
+	echo "== pd_g3d / GPU"
+	grep -E '^(G3D|domain)|g3d|13900000' /sys/kernel/debug/pm_genpd/pm_genpd_summary 2>/dev/null ||
+		echo "(mount debugfs: mount -t debugfs none /sys/kernel/debug)"
+	for d in /sys/devices/platform/soc*/13900000.gpu; do
+		[ -d "$d" ] || continue
+		echo "runtime_status $(cat $d/power/runtime_status)  active_ms $(cat $d/power/runtime_active_time)  suspended_ms $(cat $d/power/runtime_suspended_time)"
+		cat $d/devfreq/*/cur_freq 2>/dev/null | sed 's/^/gpu cur_freq /'
+	done
+	cat /sys/class/devfreq/*bus*/cur_freq 2>/dev/null | sed 's/^/mif cur_freq /'
+}
+
+case $stage in
+freezer|devices|platform|sleep) ;;
+gpu) gpu_state; exit 0 ;;
+*) sed -n '2,15p' "$0"; exit 1 ;;
+esac
+
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+grep -q s2idle /sys/power/mem_sleep 2>/dev/null || { echo "no s2idle: kernel without CONFIG_SUSPEND?"; exit 1; }
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+out=/root/sleep-test-$stage-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee "$out") 2>&1
+
+old_chg=$(cat $CHG 2>/dev/null || echo N)
+[ $allow_chg = 1 ] && echo Y > $CHG
+restore() { echo "$old_chg" > $CHG 2>/dev/null; echo none > /sys/power/pm_test 2>/dev/null; }
+trap restore EXIT
+
+echo "== $(date)  stage $stage  $(uname -r)"
+gpu_state
+echo 1 > /sys/power/pm_print_times
+echo 1 > /sys/power/pm_debug_messages 2>/dev/null
+echo s2idle > /sys/power/mem_sleep
+
+if [ $stage = sleep ]; then
+	echo none > /sys/power/pm_test
+	echo ">> sleeping now: press the power key to wake"
+else
+	echo $stage > /sys/power/pm_test
+	echo ">> pm_test $stage: back in about 5 s"
+fi
+sync
+marker="s8-sleep-test $stage $$"
+echo "$marker" > /dev/kmsg
+t0=$(date +%s)
+if echo mem > /sys/power/state; then rc=ok; else rc="failed ($?)"; fi
+t1=$(date +%s)
+
+echo "== result: $rc after $((t1 - t0)) s"
+echo "== kernel log of the run (slowest devices first, then errors)"
+dmesg | sed -n "/$marker/,\$p" > /tmp/sleep-test.dmesg
+grep -E 'call .* returned .* after' /tmp/sleep-test.dmesg |
+	sed -E 's/.*call ([^ ]+) returned ([-0-9]+) after ([0-9]+) usecs/\3 \2 \1/' |
+	sort -rn | head -15 | awk '{printf "  %8d us  ret %s  %s\n", $1, $2, $3}'
+grep -iE 'error|fail|timeout|refus|not sleeping|abort|wakeup|warn|oops|bug' /tmp/sleep-test.dmesg | head -40
+echo "== whole log: $(wc -l < /tmp/sleep-test.dmesg) lines in /tmp/sleep-test.dmesg"
+echo "== suspend_stats"
+for f in success fail failed_freeze failed_prepare failed_suspend failed_suspend_noirq failed_resume failed_resume_noirq last_failed_dev last_failed_errno last_failed_step; do
+	printf '  %-22s %s\n' $f "$(cat /sys/power/suspend_stats/$f 2>/dev/null)"
+done
+echo "== last wakeup: $(cat /sys/power/pm_wakeup_irq 2>/dev/null || echo -)"
+gpu_state
+echo "== saved to $out"

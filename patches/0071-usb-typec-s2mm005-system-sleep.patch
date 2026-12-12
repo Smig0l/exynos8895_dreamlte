@@ -1,0 +1,54 @@
+usb: typec: s2mm005: system sleep
+
+Stop the optional poll work on suspend (its I2C reads fail once the
+adapter is suspended) and read the state once on resume, for plug changes
+while asleep. With wakeup-source in DT the I2C core arms the chip's IRQ
+as a wake IRQ, so plugging a cable or dock wakes the system.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/usb/typec/s2mm005.c b/drivers/usb/typec/s2mm005.c
+index a01a93077..ff5b103a8 100644
+--- a/drivers/usb/typec/s2mm005.c
++++ b/drivers/usb/typec/s2mm005.c
+@@ -1168,6 +1168,32 @@ static void s2mm005_remove(struct i2c_client *client)
+ 	debugfs_lookup_and_remove("s2mm005", NULL);
+ }
+ 
++/*
++ * The IRQ wakes the system when DT marks the chip "wakeup-source" (the I2C
++ * core arms it). Only the optional poll work needs stopping: its I2C reads
++ * would fail once the adapter is suspended. An edge during suspend is
++ * latched and handled on resume.
++ */
++static int s2mm005_suspend(struct device *dev)
++{
++	struct s2mm005 *s = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&s->poll_work);
++	return 0;
++}
++
++static int s2mm005_resume(struct device *dev)
++{
++	struct s2mm005 *s = dev_get_drvdata(dev);
++
++	/* One read now in any case: plug changes while asleep */
++	mod_delayed_work(system_percpu_wq, &s->poll_work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(s2mm005_pm_ops, s2mm005_suspend,
++				s2mm005_resume);
++
+ static const struct of_device_id s2mm005_of_match[] = {
+ 	{ .compatible = "samsung,s2mm005" },
+ 	{ }
+@@ -1178,6 +1204,7 @@ static struct i2c_driver s2mm005_driver = {
+ 	.driver = {
+ 		.name = "s2mm005",
+ 		.of_match_table = s2mm005_of_match,
++		.pm = pm_sleep_ptr(&s2mm005_pm_ops),
+ 	},
+ 	.probe = s2mm005_probe,
+ 	.remove = s2mm005_remove,

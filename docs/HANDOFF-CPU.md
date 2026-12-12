@@ -54,10 +54,11 @@ Open items:
    `pmucal_lpm_init` (§9.3), then retry.
 4. **What the DP output costs (K10)**: TV on/off back to back.
 5. **Thermal**: TMU interrupts instead of polling, the hardware trip, IPA (K6).
-6. **Suspend**: s2idle, then SICD / suspend-to-RAM (K7).
+6. **Suspend**: s2idle written (0069-0072, untested, TESTPLAN-SLEEP.md), then
+   SICD / suspend-to-RAM (K7).
 7. **Direct scanout** (K9): needs DECON source crop.
 8. CPU hotplug `online=1`; INT/DISP DVFS; clock gating (K8); GPU domain (K4,
-   ~0.02 W, low priority).
+   written 0066-0068, untested).
 9. Not chased: Panfrost `js fault ... DATA_INVALID_FAULT` (once a sched
    timeout) when Chromium starts and now and then while it draws (the page
    keeps running); two gpiolib WARNs (`gpiochip_get_direction`) at boot.
@@ -559,7 +560,11 @@ leakage was left.
 switched off again without the vendor's CMU restore. Fine for once-at-boot
 genpd; any domain that gets a runtime-PM consumer (MFC, G3D) needs the restore.
 
-### 7.2 GPU domain (K4, not done)
+### 7.2 GPU domain (K4, written, untested)
+
+Patches 0066-0068 (HANDOFF-GPU.md §9.1, TESTPLAN-SLEEP.md part A). Notes from
+the hand test:
+
 
 Vendor g3d_off, done by hand on phone 1: EMBEDDED_G3D_CONFIGURATION
 0x164840e0 = 0 (STATUS → 0x001C0000 at once); CMU_G3D +0x100 bit 4 = 0, +0x140
@@ -735,10 +740,10 @@ P5 = K4.)
 | K1 | Big cores at 1703 MHz while ~1 % busy | **not real**: 20 s of `time_in_state` with Chromium stopped: big 19.9 s at 741 MHz, little 19.1 s at 455 MHz, every CPU < 1 % busy, EAS on. The 1703 MHz was a `scaling_cur_freq` sample |
 | K2 | Idle stability | short runs pass on the panel (§6.4); long and docked runs open |
 | K3 | Big-cluster power down (CPD) | second attempt written (0064/0065, off by default): vendor PMU init + CPD with the droop detector step and status waits (§9.4); untested |
-| K4 | GPU domain off when idle | ~0.02 W, low priority (§7.2) |
+| K4 | GPU domain off when idle | written (0066-0068), untested; ~0.02 W plus the MIF vote now dropping while the GPU sleeps (§7.2) |
 | K5 | Lighter GPU → MIF vote | no clear gain on the panel (§7.5) |
 | K6 | Thermal IPA | written (0062 + udev rule): big0 zone, big + little + GPU as actors (§5.4); untested, `sustainable_power` to tune |
-| K7 | System idle (SICD) / s2idle | deferred: no gain docked (§10) |
+| K7 | System idle (SICD) / s2idle | s2idle written (0069-0072), untested; SICD deferred, no gain docked (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
 | K9 | Direct scanout of a fullscreen client | not happening (§8.4) |
 | K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
@@ -986,7 +991,32 @@ forced restart expected.
   `cpd_freq_wakes` in `/sys/module/exynos8895_cpupm/parameters/`.
 - Test: docs/TESTPLAN-DOCKED.md §5 and §6.
 
-## 10. System idle and suspend (K7): deferred
+## 10. System idle and suspend (K7)
+
+**s2idle written 2026-12-12, untested (TESTPLAN-SLEEP.md part B).**
+`CONFIG_SUSPEND` + `PM_DEBUG`/`PM_SLEEP_DEBUG` (pm_test). No platform
+suspend ops, so `mem` = s2idle: tasks frozen, devices suspended, CPUs in the
+deepest cpuidle state (core power down when `exynos8895_cpupm.idle=1`) with
+the tick frozen. What the drivers do:
+
+- UFS (0069): link, device and clocks stay up (spm_lvl 0, system
+  suspend/resume skipped): hibern8 and clock gating were never tested and
+  the root is on UFS.
+- Charger (0070): refuses with -EBUSY while a charger is online, because
+  the limit, the 0-50 °C pause and the charger watchdog kick live in its 5 s
+  poll; `max77865_charger.sleep_on_charger=1` overrides. On battery the poll
+  stops and runs again on resume.
+- Type-C (0071/0072): `wakeup-source` (the I2C core arms the IRQ), poll work
+  stopped, one read on resume.
+- Wake sources: power key and Bixby key (gpio-keys `wakeup-source`, gpa
+  wakeup EINTs, which stay enabled; pinctrl writes no PMU wake mask without
+  retention data, only a warning), USB-C.
+- Not handled: brcmfmac's PCIe D3 with a host driver that has no PM ops
+  (may lose Wi-Fi), DRM keeps scanning out (turn the panel off first), the
+  dwc3 gadget disconnects (USB network drops).
+- Phone script: `s8-sleep-test freezer|devices|platform|sleep|gpu`.
+
+Earlier decision (still true for SICD): no gain for the docked kiosk.
 
 Decision 2026-12-12: no gain for the docked kiosk. SICD needs every block
 of the vendor's idle-IP list idle, DECON included, and the TV is scanned
@@ -1004,8 +1034,8 @@ used). The APM takes part (MIF/INT to `suspend_freq`). SICD uses 0x00000001
 
 Plan:
 
-1. **s2idle** first, no platform code: `SUSPEND`, `PM_SLEEP` (now `-d SUSPEND
-   -d HIBERNATION` in `config-dreamlte.sh`) with the cpuidle states. Wakeup
+1. **s2idle** first, no platform code (done, see above): `SUSPEND`,
+   `PM_SLEEP` with the cpuidle states. Wakeup
    sources: power key (gpio-keys, `wakeup-source` already set), USB-C (S2MM005
    IRQ), charger IRQ. Saves only what drivers suspend.
 2. **SICD / suspend-to-RAM**: vendor-like platform code: the PMU init of §9.3,
