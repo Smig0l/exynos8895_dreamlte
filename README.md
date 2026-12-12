@@ -147,6 +147,15 @@ The phone is mostly used **docked** (on external power), in **portrait only**
    MFC v11 (0x13CE0000): new s5p-mfc variant based on v10, plus CMU_MFC
    gates, `pd_mfc`, SysMMU and the stock `mfc_fw.bin`.
 
+8. **Lower the idle power floor (kernel).** Docked with the browser paused
+   the phone still draws ~3.25 W (Android: well under 1 W), so it runs hot
+   under any load. Goals K1-K9 in [HANDOFF-CPU.md](docs/HANDOFF-CPU.md)
+   §0.11: big cores stuck at 1703 MHz when idle (K1), idle stability (K2),
+   big-cluster power down (K3), GPU power domain off when idle (K4), a
+   lighter GPU → MIF vote (K5), the power-allocator thermal governor (K6),
+   system idle (K7), INT/DISP DVFS and clock gating (K8), direct scanout
+   of fullscreen clients (K9).
+
 ## How it boots
 
 ```

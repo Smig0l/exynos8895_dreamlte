@@ -50,11 +50,15 @@ PY
 }
 
 # Wait up to 60 s for Wi-Fi/DNS, so the first load is not an error page.
-HOST=$(echo "$URL" | sed 's|^[a-z]*://||; s|[/:?].*||')
-i=0
-while ! getent hosts "$HOST" >/dev/null && [ $i -lt 60 ]; do
-	sleep 1; i=$((i + 1))
-done
+# Local pages (file://) have no host: no wait.
+case $URL in
+http://*|https://*)
+	HOST=$(echo "$URL" | sed 's|^[a-z]*://||; s|[/:?].*||')
+	i=0
+	while ! getent hosts "$HOST" >/dev/null && [ $i -lt 60 ]; do
+		sleep 1; i=$((i + 1))
+	done ;;
+esac
 
 # Open on the TV (DP-1) when there is one: wait up to 30 s for it, then
 # focus it so Chromium maps there. Without a TV it stays on the panel.

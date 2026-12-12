@@ -6,7 +6,13 @@ work list. **Status 2026-12-09:** power domains of unused blocks off at
 boot and MIF devfreq following CPUs + GPU (patches 0048-0053) run on phone
 2 (kernel #59, short test passed; long run not done). Open: long run,
 display bandwidth vote / 4K30 with MIF below 1794, VTS/abox/IVA domains
-(P1b), clock gating (P3), cluster power down (P4), GPU runtime PM (P5). It first recorded what
+(P1b), clock gating (P3), cluster power down (P4), GPU runtime PM (P5).
+**§0.11 (2026-12-12): the kernel power goals K1-K10** to lower the idle
+floor. Summary: on the panel the quiet floor is 1.15 W (docked on the TV
+it was 3.25 W: K10, DP cost, to measure); K1 not real; K2 short runs
+pass; K3 cluster power down hung the phone (patches dropped),
+lead = the vendor PMU init S-Boot does not do; K4 ~0.02 W; K5 no clear
+gain; K9 no direct scanout. It first recorded what
 the current kernel does for the CPUs, what the vendor kernel does, what
 mainline (7.4-rc5, `linux/` @ d14d00a5fea1) already has that can be reused,
 and the work list to get there. It was first written from the sources only. The §8 runtime checks
@@ -1004,6 +1010,199 @@ Firefox from a copy of the kiosk profile with every pref explicit):**
   with Firefox running; while restarting Firefox after Chromium). Nothing
   in the journal or kernel log, temperatures 68-75 °C, 2.6 GB free: looks
   like the idle hang of §0.9 (idle on via cmdline), not heat or memory.
+
+### 0.11 Kernel power goals (2026-12-12): lower the idle floor
+
+Why the same phone runs cool on Android: the vendor kernel switches off
+what nobody uses (cluster power down, system idle, GPU domain, bus DVFS),
+the hardware composer keeps the GPU out of composition, and the scheduler
+keeps light work on the little cores at low clocks. Here the phone draws
+**~3.25 W with the browser paused and the CPUs ~1 % busy** (§0.10, #60);
+Android docked at rest is well under 1 W. The kiosk adds only 0.7-1.5 W on
+top, so the floor is the target. Leakage grows with temperature (TMU
+60-69 °C at boot), so a lower floor also lowers the cost of every load.
+
+Out of scope here (user, 2026-12-12): CPU/GPU frequency caps and kiosk page
+optimisation. Every phone test ≤60 s.
+
+| # | Goal | Notes | Status |
+|---|---|---|---|
+| K1 | **Big cores at 1703 MHz while ~1 % busy** (not reproduced, below) | §0.10: with the browser paused policy4 sat at 1703 MHz and MIF switched ~25/s. Check schedutil `rate_limit_us`, the energy model in debugfs (`/sys/kernel/debug/energy_model`), EAS on (`/proc/sys/kernel/sched_energy_aware`, needs SCHED_MC + EM + schedutil + asymmetric capacity), iowait boost, what runs on the big cores (`/proc/stat`, `perf`/`trace` sched_switch), uclamp | open |
+| K2 | **Idle stability** | §0.9 long run is still open, and two hard freezes of phone 2 in §0.10 look like the idle hang. Short soaks (≤60 s each) with every CPU idling, then under light load; pstore/ramoops to catch the freeze | short runs pass on the panel; docked (DP) not covered |
+| K3 | **Big-cluster power down (CPD)** | §2 "CPU idle states": `CLUSTERn_CPUSEQUENCER_OPTION` bit 0, PSCI 0x01000000 cluster state from the last big core (the M2 cluster leaks the most). After K2 | tried in kernels #64-#66, hangs the phone; patches dropped (2026-12-12), lead = missing PMU init (below) |
+| K4 | **GPU off when idle** | HANDOFF-GPU G3c / P5: `pd_g3d` with the CMU_G3D pre/post writes, Panfrost runtime PM (autosuspend ~50 ms) | measured by hand: ~0.02 W, low priority |
+| K5 | **Lighter GPU → MIF vote** | 0053 votes MIF ~1.2 GHz for a GPU at 340 MHz; most of GPU-mode power in §0.10 was that vote. Retune the low GPU OPPs against vkmark (4 s scenes) | no clear gain on the panel (below) |
+| K6 | **Thermal: IPA** | `THERMAL_GOV_POWER_ALLOCATOR` is off; step_wise jumps between trips. The DT already has `dynamic-power-coefficient`; needs `sustainable-power` and a GPU power model | open |
+| K7 | **System idle (SICD) / s2idle** | the vendor's whole-SoC low-power state when every core idles; needs the PMU sequences of §2/§7. Last, after K2/K3 | open |
+| K8 | **INT / DISP bus DVFS, clock gating** | INT follows MIF in the APM today; DISP not scaled; P3 clock gating (low gain measured) | open |
+| K9 | **Direct scanout of a fullscreen client** | check that sway scans out Chromium's buffer on DP-1 without a GPU composition pass (after 0047 PRIME import); the vendor uses DECON planes as a hardware composer | not happening: Chromium's buffers are larger than the output (cropped); needs DECON source crop (below) |
+
+| K10 | **What the DP output costs** | quiet docked (TV, 1080p) was 3.25 W on phone 2 vs 1.15 W on the panel on phone 1 (below): DECON2 + DP PHY/link + their MIF votes, or heat-driven leakage at ~80 °C. Measure TV on/off back to back when a TV is available; all freezes so far were docked | open (no TV now) |
+
+Order: K1 (cheap, maybe tenths of a watt) → K2 → K3 → K4 → K5 → K6 → rest.
+
+#### Results, phone 1, panel only (2026-12-12)
+
+Phone 1 (kernel #55 → **#63**, all patches to 0060; rootfs brought up to
+date in place: chromium, wtype, curl, pciutils and every project file of
+`build-rootfs.sh`). No TV: tests on the internal panel. Load: the kiosk Chromium fullscreen
+on a local test page (not kept in the repo) with four canvas line charts
+redrawn every frame, a small table updated twice a second, one CSS
+animation and a blurred glow; its frame rate was read from the tab title
+through DevTools (`curl -s 127.0.0.1:9222/json`). "dash" below = that page.
+`/root/meas.sh <label>`: the §0.10 method in 30 s (charger held off, 12 × 2 s).
+
+| State (#63, panel on, brightness 12) | Power | CPU busy | MIF / GPU avg | Max zone |
+|---|---|---|---|---|
+| Chromium stopped (SIGSTOP) | **1.15 W** | 0.3 % | 484 / 260 MHz | 36 °C |
+| test page `dash` (60 fps, longest frame gap 17 ms) | 2.12 W | 25 % | 1479 / 409 MHz | 43 °C |
+
+- **K1 not reproduced**: with Chromium stopped, 20 s of `time_in_state`:
+  big (policy1, CPUs 1-4) 19.9 s at 741 MHz, little 19.1 s at 455 MHz,
+  every CPU < 1 % busy; EAS on (`sched_energy_aware` 1, EM for both
+  clusters). The 1703 MHz of §0.10 was a `scaling_cur_freq` sample, which
+  keeps the last rate set before the core went idle. Use `time_in_state`.
+- MIF sits at 676 MHz rather than its 421 floor at times while quiet: to
+  look at with K5.
+- **K2 short runs pass**: `/root/idlestress.py N` (one process per CPU,
+  random 0.5-4 ms sleeps): 45 s quiet ≈ 92,000 core power downs, 40 s with
+  the test page ≈ 48,000 (page still 60 fps): no hang, no kernel message.
+  This does not cover the docked case (DP), where all freezes happened.
+- Recurring Panfrost `js fault ... DATA_INVALID_FAULT` (and once a sched
+  timeout) when Chromium starts and now and then while it draws; the page
+  keeps running. Also two gpiolib WARNs (`gpiochip_get_direction`) at
+  boot. Both noted, not chased yet.
+
+#### K3: big-cluster power down, tried in kernels #64-#66 (patches dropped)
+
+The two patches of this attempt (0061, 0062) were deleted on 2026-12-12
+because enabling them hangs the phone; the kernel is built without them
+again. What they did, for the next attempt:
+
+PSCI part: `psci_set_suspend_override()` in drivers/firmware/psci/psci.c (a CPU PM notifier picks the
+power_state of this CPU's next suspend; only for states that lose context,
+so `cpu_suspend`/`cpu_resume` stay). exynos8895-cpupm part: the vendor
+CPD: the last big core (all online big cores in core power down, tick
+stopped, expected sleep ≥ `cpd_residency_us` 3000) runs cluster0_off
+(SYS_PWR, QCH, CLKSTOP_OPEN, CLKSTOP, CPUSEQUENCER_OPTION bit 0) and
+suspends with 0x01000000; the first big core to wake runs cluster0_on
+(QCH and CLKSTOP CONFIGURATION, wait STATUS, clear the sequencer bit). A
+cpufreq transition notifier blocks CPD and wakes the cluster (IPI, wait)
+during big cluster frequency changes. Off by default:
+`/sys/module/exynos8895_cpupm/parameters/cpd`, counters `cpd_entries`,
+`cpd_exits`, `cpd_wake_timeouts`.
+
+Boot log #64: the bootloader leaves the cluster0 "off" values in place
+(SYS_PWR 0xfffffff0, QCH 0xffffffff, CLKSTOP_OPEN 3, CLKSTOP 1), QCH and
+CLKSTOP CONFIGURATION/STATUS 1/1, sequencer status 1.
+
+**First test (quiet, cpd=1 for 20 s): ❌ hang.** Counters rose ~13,000/s
+(238,191 entries = exits in 20 s, 0 wake timeouts, sequencer status 1 at
+every sample, big cluster at 1469 MHz instead of 741): each cluster
+suspend ends at once. A minute after cpd was set back to 0 the phone
+answered ping but no ssh (processes stuck): forced restart needed.
+Reading: the firmware either refuses 0x01000000 at once or does part of
+a cluster power down and returns; a core left non-coherent would fit the
+later hang. Next: count PSCI return codes and time per cluster suspend,
+read CLUSTER0_CPUSEQUENCER_STATUS before the "on" sequence, read pstore.
+
+**Kernel #65/#66** add bring-up counters (`cpd_short` < 100 µs, `cpd_long`
+≥ 1 ms, `cpd_seq_off`) and `cpd_mode` (0 full, 1 PMU sequences only with
+the core PSCI state, 2 PSCI cluster state only). Test logger
+`/root/cpdtest.sh MODE SECONDS` (counters to `/root/cpdlog`, fsync at 10 Hz).
+
+- #65, mode 0, 3 s: hung inside the window (no counters).
+- #66, **mode 2** (PSCI 0x01000000, no PMU writes), 10 s: ran; 19,913
+  cluster suspends, 19,912 shorter than 100 µs, PSCI almost never
+  refused (cpuidle `rejected` +1..+6 per big core), entries stopped
+  growing partway. **The phone hung ~30 s after the run, with cpd back
+  at 0.** So the firmware's handling of the cluster state alone breaks
+  the system later, when the cluster does not really power off: it
+  probably tears down cluster state (L2/coherency) and only rebuilds it
+  on a real cluster power-up.
+- ramoops keeps nothing here, not even across a warm reboot (a
+  /dev/kmsg marker was gone): pstore is no help for these hangs.
+- Three forced restarts in total. K3 set aside (2026-12-12).
+
+**Why the cluster probably never powers off: the vendor's one-time PMU
+init is mostly missing.** Read-only check of the 101 PMU entries of
+`pmucal_lpm_init` (pmucal_system_exynos8895.h; script
+`/root/lpmcheck.sh` + `/root/lpm_pmu.txt`) on #66: **61 differ** from the
+vendor values. Not set by S-Boot:
+
+| Register(s) | Now | Vendor |
+|---|---|---|
+| SEQ_TRANSITION0-2 (0x220-0x228) | 0 | 0x80640066, 0x80690065, 0x80650080 |
+| SEQ_MIF_TRANSITION0-3 (0x260-0x26c) | 0 | 0x80640066, 0x80690065, 0x80650080, 0x80010003 |
+| UP_SCHEDULER (0x120) [1:0] | 0 | 3 |
+| TOP_PWR(_MIF)_OPTION [31:30] | 0 | 3 |
+| TOP_PWR_APM_OPTION, every `<block>_OPTION` and `MEMORY_<block>_OPTION` [1:0] | 1 | 2 |
+| TCXO / EXT_REGULATOR(_MIF) DURATION3 [19:0] | 0xFFF.. | 0x658 / 0xbad / 0x80f |
+| LOGIC_RESET_*_DURATION0, CLKSTOP_*_DURATION2 | 0xFFFFFFFF | 0x33 / 1 in their fields |
+| PMU_DEBUG bit 0, RESET_CMU_MIF_OPTION bit 0, PS_HOLD_CONTROL bit 31 | 0 | 1 |
+| EMBEDDED_CMU_CPUCL1_SYS_PWR [3:0], CLKSTOP_OPEN_CPUCL1 [1:0] | 0xF, 3 | 0, 0 |
+
+(The other 42 table entries are outside the PMU, in blocks that may be
+powered off: not read.) Next for K3 (and K7): apply the whole PMU part of
+`pmucal_lpm_init` at boot, the way 0035 applies its CPU part, check that
+nothing else changes (one boot, the idle soak, the power numbers), then
+try CPD again in mode 0 for a few seconds.
+
+#### K4, K5, K9 on phone 1, panel (kernel #66, 2026-12-12)
+
+**K4, GPU domain off: worth ~0.02 W, low priority.** With the desktop
+stopped Panfrost is runtime-suspended (it already powers its shader cores
+and L2 down: 50 ms autosuspend, mainline). Switching pd_g3d off by hand
+with the vendor g3d_off steps (EMBEDDED_G3D_CONFIGURATION 0x164840e0 = 0,
+STATUS → 0x001C0000 at once; CMU_G3D +0x100 bit 4 = 0, +0x140 bit 4 = 0:
+PLL lock bit 29 clears) and back on (restoring the values read before:
++0x140 0xA0A00412, +0x100 0x10; +0x148 already reads the vendor "off"
+value 0x10000001 while on): 1.10 W → 1.08 W, within noise. The GPU
+rendered normally afterwards. Vendor notes for a driver later: the Mali
+driver refuses DVFS while the domain is off and sets no rate at power on;
+Panfrost suspends its devfreq on runtime suspend, so the same holds; the
+0053 MIF vote would have to drop while the GPU is off.
+
+**K5, GPU → MIF vote: no clear gain on the panel.** The `dash` page keeps
+the GPU at 546 MHz at 1440×2960/60 fps (67 of 70 s, also from a clean
+boot), so 0053 holds MIF at 1794:
+
+| dash page, MIF | Power | Page fps / longest gap | CPU busy |
+|---|---|---|---|
+| free (1794) | 2.50-2.52 W | 60 / 33-67 ms | 24 % |
+| max 1014 | 2.37 W, then 2.55 W (repeat) | 60 / 17 ms | 27-28 % |
+| max 676 | 2.70 W | 60 / 33 ms | 33 % |
+
+At 676 the memory starves the page and power rises. 1014 is enough for
+this page but saves nothing measurable. The ~0.4 W of §0.10 was with
+Firefox on the TV. A bandwidth-driven MIF governor (PPMU) is the proper
+fix if this comes back; not worth a table change now.
+
+**K9, direct scanout: not happening; sway composites every frame.**
+Panfrost fdinfo (`profiling` = 1): in 10 s sway used 3.2-3.8 s of GPU
+time, Chromium 15-21 s (engines summed). Why:
+
+1. At scale 3 the panel is 480×986.67 logical, so a fullscreen window
+   is 1440×2958 pixels: wlroots logs "Primary buffer size mismatch".
+   Scale 4 (360×740, Android's logical size on this phone) removes that
+   message but sway's GPU time stays the same.
+2. The software cursor ("Falling back to software cursor on output
+   DSI-1"): hiding it (`seat seat0 hide_cursor 100`) changed nothing.
+3. **Chromium's buffers are never the output size**: WAYLAND_DEBUG of a
+   fullscreen Chromium shows ARGB8888 (AR24) dmabufs of 2000×2960,
+   2080×3328, 2560×3040 … (no subsurfaces, opaque region set), cropped
+   by a viewport. The DECON driver (0040) scans out whole buffers only,
+   and the display debugfs shows only sway's three 1440×2960 XR24
+   swapchain buffers ever added: wlroots never tries a Chromium buffer.
+   The display driver also exposes an unused second plane (plane-1).
+
+Options, each its own project: source-crop (and stride) support for the
+DECON plane so cropped client buffers can be scanned out; or a Chromium
+setting that allocates exactly sized buffers. Panel scale 4 would also
+be needed (or a fullscreen window whose size divides evenly).
+Measure every step with the §0.10 method (battery `current_now`, charger
+held at 100 mA) in the "quiet" state: sway on the TV, browser stopped.
+
 
 ## 1. Where we are today
 

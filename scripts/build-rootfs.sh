@@ -28,7 +28,7 @@ DESKTOP="sway swaybg foot seatd wvkbd grim wlr-randr fonts-dejavu-core vulkan-to
 
 # Installed by hand on the phone during bring-up (2026-12-07): browser,
 # GPU tests (HANDOFF-GPU.md) and debugging tools.
-EXTRA="chromium wtype glmark2-es2-drm mesa-utils-bin vkmark evtest i2c-tools strace htop fastfetch"
+EXTRA="chromium wtype curl glmark2-es2-drm mesa-utils-bin vkmark evtest i2c-tools strace htop fastfetch"
 
 mmdebstrap --arch=arm64 --variant=minbase \
 	--include=systemd-sysv,udev,dbus,kmod,iproute2,iputils-ping,procps,openssh-server,nano,less,e2fsprogs,dosfstools,parted,ca-certificates,apt-utils,iw,wpasupplicant,pciutils,wireless-regdb,systemd-resolved,systemd-timesyncd \

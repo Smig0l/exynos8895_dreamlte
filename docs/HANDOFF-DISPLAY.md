@@ -283,6 +283,30 @@ top -b -n 1 | head -15                        # no kworker eating a core while s
 If it hangs or shows garbage: boot the old image, or add
 `exynos8895_decon.enable=0` to the cmdline (uniLoader/DT `bootargs`).
 
+## Direct scanout (2026-12-12): not happening
+
+Goal K9 of HANDOFF-CPU §0.11 (phone 1, kernel #66, Chromium kiosk
+fullscreen on DSI-1): sway renders every frame on the GPU (3.2-3.8 s of
+GPU time per 10 s), instead of handing Chromium's buffer to the plane.
+
+1. At scale 3 the panel is 480×986.67 logical, so the fullscreen window
+   is 1440×2958: wlroots logs "Primary buffer size mismatch". Scale 4
+   (360×740, Android's logical size) removes the message, but sway's GPU
+   time stays.
+2. The software cursor ("Falling back to software cursor on output
+   DSI-1"): hidden (`seat seat0 hide_cursor 100`), no change.
+3. **Chromium's buffers are larger than the output**: its ARGB8888
+   dmabufs are 2000×2960, 2080×3328, 2560×3040 … cropped by a viewport
+   (WAYLAND_DEBUG; opaque region set, no subsurfaces). The plane here
+   scans out a whole buffer only, and debugfs `framebuffer` lists only
+   sway's three 1440×2960 XR24 swapchain buffers: wlroots never tries a
+   Chromium buffer.
+
+To get it: source crop (and pitch) support in the plane of patch 0040
+(src-x/y/w/h into the DPP/IDMA), plus an output size the window matches
+(scale 4, or a mode/scale that divides evenly). The driver also exposes a
+second plane (`plane-1`), unused so far.
+
 ## Limits and next steps
 
 - **DECON/DSIM keep running** while the panel sleeps (60 Hz frames into a

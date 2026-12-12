@@ -374,12 +374,35 @@ HANDOFF-HDMI.md):
 - Connector type DisplayPort, so the name is `DP-1` and matches
   `s8-sway.conf`.
 
+### 0.2g Power findings (2026-12-12, phone 1, kernel #66, panel)
+
+Details in HANDOFF-CPU §0.11 (goals K4, K5, K9).
+
+- **pd_g3d off when idle is worth ~0.02 W** (1.10 → 1.08 W, desktop
+  stopped, by hand with the vendor g3d_off steps). Panfrost's runtime
+  suspend (mainline, 50 ms autosuspend) already powers the shader cores
+  and L2 down. The domain and PLL cycle by hand worked (EMBEDDED_G3D STATUS
+  0x001C0000 off, 0x0003000F on; CMU_G3D +0x140 PLL lock bit 29 clears and
+  comes back; +0x148 already reads 0x10000001 while on) and the GPU
+  rendered afterwards. G3c is low priority.
+- **GPU → MIF vote (0053): no clear gain from lowering it** on a 60 fps
+  fullscreen page at 1440×2960, where the GPU sits at 546 MHz: MIF capped
+  at 1014 MHz kept 60 fps at the same power within noise; at 676 MHz
+  power rose (memory-bound). A bandwidth-driven MIF governor would be the
+  real fix.
+- **sway composites every frame** (3.2-3.8 s of GPU time per 10 s against
+  15-21 s for Chromium, from Panfrost fdinfo with `profiling` = 1): no
+  direct scanout, see HANDOFF-DISPLAY "Direct scanout".
+- Recurring `js fault ... DATA_INVALID_FAULT` (once with a sched timeout)
+  when Chromium starts and now and then while it draws; the page keeps
+  running.
+
 ### 0.3 Next steps
 
 | Step | What |
 |---|---|
 | G3b | OPP table 260-546 MHz on ACPM g3d (tests G3D DVFS through the APM), `simple_ondemand` devfreq; check the PLL_G3D readback (+0x140) per OPP; add a CMU readback for g3d to clk-acpm like the CPU one |
-| G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle. Part of the power work list, HANDOFF-CPU §0.10 (P5); the other unused domains (MFC, G2D, cam/ISP, DSP, VPU) are off since patch 0048 (IVA not yet). Since patch 0053 the GPU devfreq raises the MIF minimum (vendor gpu_dvfs_table): vkmark 1040 with MIF scaling, 492 when MIF only followed the CPUs |
+| G3c | `pd_g3d` power domain (exynos5433-pd + the CMU pre/post writes of §3) and runtime PM, so the GPU is off when idle. Part of the power work list, HANDOFF-CPU §0.10 (P5) and goal K4 of §0.11: measured by hand at ~0.02 W, low priority (§0.2g); the other unused domains (MFC, G2D, cam/ISP, DSP, VPU) are off since patch 0048 (IVA not yet). Since patch 0053 the GPU devfreq raises the MIF minimum (vendor gpu_dvfs_table): vkmark 1040 with MIF scaling, 492 when MIF only followed the CPUs |
 | G5 | done: patch 0038, passed on hardware (§0.2d) |
 | G6 | done: PanVK runs (Vulkan 1.0, vkmark 523), job faults without `PANVK_DEBUG=sync` (§0.2e) |
 | G7 | done on the panel: sway on Panfrost + simpledrm, `s8-desktop` session (§0.2f). Monitor waits for the DP KMS driver |
