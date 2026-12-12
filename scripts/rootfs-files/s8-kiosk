@@ -13,7 +13,16 @@
 # draws the page right with the GPU at its lowest step. README "Kiosk".
 
 [ -f /etc/default/s8-kiosk ] && . /etc/default/s8-kiosk
-URL=${S8_KIOSK_URL:-https://dashboard.example/kiosk}
+# The page is not built in: S8_KIOSK_URL (environment or
+# /etc/default/s8-kiosk), else the URL= line of /etc/s8-kiosk/credentials
+# (mode 600, next to the auto-login's EMAIL= and PASSWORD=). Without one
+# Chromium shows a blank page.
+CRED=/etc/s8-kiosk/credentials
+URL=${S8_KIOSK_URL:-$(sed -n 's/^URL=//p' "$CRED" 2>/dev/null | head -n 1)}
+if [ -z "$URL" ]; then
+	echo "s8-kiosk: no page set (URL= in $CRED or S8_KIOSK_URL)" >&2
+	URL=about:blank
+fi
 PROFILE=/var/lib/s8-kiosk/chromium
 mkdir -p "$PROFILE"
 

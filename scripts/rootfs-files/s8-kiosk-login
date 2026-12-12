@@ -7,10 +7,12 @@
 # Not by typing: Chromium crashes on the keymap of a virtual keyboard
 # (wtype), and typing needs keyboard focus on the TV output.
 #
-# Credentials: /etc/s8-kiosk/credentials, mode 600, two lines, no quotes:
+# Credentials: /etc/s8-kiosk/credentials, mode 600, one KEY=value per
+# line, no quotes (URL= is the kiosk page, read by s8-kiosk):
+#   URL=https://dashboard.example/kiosk
 #   EMAIL=name@example.com
 #   PASSWORD=secret
-# Without both values the script exits and nothing is sent.
+# Without EMAIL and PASSWORD the script exits and nothing is sent.
 import base64, json, os, socket, sys, time, urllib.request
 from urllib.parse import urlsplit
 

@@ -782,8 +782,9 @@ as in `scripts/rootfs-files/` (`wpa_supplicant-wlp1s0.conf` mode 600 in
 ### Kiosk (Chromium)
 
 sway starts `s8-kiosk` at login (`/etc/s8/kiosk.conf`, included at the end
-of `/etc/s8/sway.conf`): Chromium with `--kiosk`, fullscreen, on
-https://dashboard.example/kiosk. It waits up to 60 s for DNS, then up to
+of `/etc/s8/sway.conf`): Chromium with `--kiosk`, fullscreen, on the page
+set by `URL=` in `/etc/s8-kiosk/credentials` (see "Auto-login" below; no
+page is built in, without one it shows a blank page). It waits up to 60 s for DNS, then up to
 30 s for the TV (`DP-1`) and opens there, else on the panel. Chromium is
 started again if it exits or crashes, and moved to the TV each time. Its
 profile is `/var/lib/s8-kiosk/chromium` (the login cookie is kept; no
@@ -844,11 +845,12 @@ every 5 minutes while the login page stays. It does not type with `wtype`
 (see the keyboard caveat). Credentials live only on the phone:
 
 ```sh
-printf 'EMAIL=name@example.com\nPASSWORD=secret\n' > /etc/s8-kiosk/credentials
+printf 'URL=https://dashboard.example/kiosk\nEMAIL=name@example.com\nPASSWORD=secret\n' > /etc/s8-kiosk/credentials
 chmod 600 /etc/s8-kiosk/credentials
 ```
 
-With an empty file nothing is sent. Any local process can drive the
+`URL=` is the kiosk page (`S8_KIOSK_URL` in `/etc/default/s8-kiosk`
+overrides it). Without `EMAIL=` and `PASSWORD=` nothing is sent. Any local process can drive the
 browser through the DevTools port; on this single-user, root-only device
 that adds no new access.
 
