@@ -1,0 +1,310 @@
+#!/usr/bin/python3
+# s8-crashlog: which memory survives a reset, and what the last boot left.
+# TESTPLAN-CRASHLOG.md has the order of the tests.
+#
+#   s8-crashlog status          S-Boot command line, reset reason, watchdog,
+#                               ramoops, pstore files, probe state
+#   s8-crashlog arm [tag]       write a pattern into every memory probe
+#                               (patch 0075) and a marker into ramoops
+#                               (/dev/pmsg0 and the console); then reset
+#                               the phone any way you like
+#   s8-crashlog check           after the reset: which probes kept the
+#                               pattern, did the ramoops marker survive
+#   s8-crashlog test warm       arm, then reboot (syscon SWRESET)
+#   s8-crashlog test panic      arm, then crash the kernel (sysrq c):
+#                               panic, reboot after 10 s (PANIC_TIMEOUT)
+#   s8-crashlog test wdt        arm, take /dev/watchdog0 from systemd and
+#                               stop feeding it: hardware reset after 10 s
+#   s8-crashlog sboot-dtb FILE  save S-Boot's dtb (dtc -I dtb -O dts FILE)
+#
+# Run as root. Results also go to /root/crashlog-<time>.txt.
+import mmap, os, re, struct, subprocess, sys, time, glob, fcntl
+
+STATE = "/var/lib/s8-crashlog/armed"
+DT = "/proc/device-tree"
+MAGIC = 0x53385052_4F424531  # "S8PROBE1"
+WORDS = 512                   # 4 KiB per probe
+out_lines = []
+
+
+def say(s=""):
+    print(s)
+    out_lines.append(s)
+
+
+def rd(path, binary=False):
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+        return d if binary else d.decode(errors="replace").strip("\0\n ")
+    except OSError:
+        return None
+
+
+def probes():
+    """(name, address) of every memprobe node in reserved-memory."""
+    res = []
+    for d in sorted(glob.glob(DT + "/reserved-memory/memprobe@*")):
+        reg = rd(d + "/reg", True)
+        if not reg or len(reg) < 12:
+            continue
+        hi, lo = struct.unpack(">II", reg[:8])
+        res.append((os.path.basename(d), (hi << 32) | lo))
+    return res
+
+
+def pattern(nonce, i):
+    x = (nonce ^ (i * 0x9E3779B97F4A7C15)) & (2**64 - 1)
+    x ^= (x << 13) & (2**64 - 1)
+    x ^= x >> 7
+    x ^= (x << 17) & (2**64 - 1)
+    return x
+
+
+def mapped(addr):
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    try:
+        m = mmap.mmap(fd, WORDS * 8, mmap.MAP_SHARED,
+                      mmap.PROT_READ | mmap.PROT_WRITE, offset=addr)
+    finally:
+        os.close(fd)
+    # one aligned 8-byte access per word: the mapping is device memory
+    return m, memoryview(m).cast("Q")
+
+
+def write_probe(addr, nonce):
+    m, w = mapped(addr)
+    w[0] = MAGIC
+    w[1] = nonce
+    for i in range(2, WORDS):
+        w[i] = pattern(nonce, i)
+    bad = sum(1 for i in range(2, WORDS) if w[i] != pattern(nonce, i))
+    w.release()
+    m.close()
+    return bad
+
+
+def read_probe(addr, nonce):
+    m, w = mapped(addr)
+    vals = [w[i] for i in range(WORDS)]
+    w.release()
+    m.close()
+    if all(v == 0 for v in vals):
+        return "zeroed"
+    if vals[0] == MAGIC and vals[1] == nonce:
+        bad = sum(1 for i in range(2, WORDS) if vals[i] != pattern(nonce, i))
+        return "KEPT" if bad == 0 else "kept, %d of %d words changed" % (bad, WORDS - 2)
+    if vals[0] == MAGIC:
+        return "pattern of another run (nonce %x)" % vals[1]
+    same = sum(1 for v in vals if v == vals[0])
+    return "overwritten (first word %016x, %d/%d words equal to it)" % (vals[0], same, WORDS)
+
+
+def sboot():
+    ch = DT + "/chosen/"
+    st = rd(ch + "uniloader,sboot-dtb")
+    regs = rd(ch + "uniloader,sboot-regs", True)
+    args = rd(ch + "uniloader,sboot-bootargs")
+    say("== S-Boot (uniLoader patch 0002)")
+    if st is None:
+        say("no uniloader,sboot-dtb in /chosen: uniLoader without patch 0002")
+        return
+    if regs and len(regs) == 32:
+        say("x0-x3 at entry: " + " ".join("%x" % v for v in struct.unpack(">4Q", regs)))
+    say("dtb: " + st)
+    if args:
+        say("bootargs: " + args)
+        for k in ("ess_setup", "sec_debug.base", "sec_debug.reset_reason",
+                  "androidboot.debug_level", "sec_log", "sec_avc_log",
+                  "sec_tsp_log", "bcm_setup", "reserve-fimc"):
+            m = re.search(r"(?:^|\s)" + re.escape(k) + r"=(\S+)", args)
+            if m:
+                say("  %s = %s" % (k, m.group(1)))
+        lvl = re.search(r"androidboot\.debug_level=(0x[0-9a-fA-F]+)", args)
+        if lvl:
+            names = {0x4f4c: "LOW", 0x494d: "MID", 0x4948: "HIGH"}
+            say("  debug level %s: %s" % (lvl.group(1), names.get(int(lvl.group(1), 16), "?")))
+
+
+def watchdog():
+    say("== watchdog")
+    d = "/sys/class/watchdog/watchdog0"
+    if not os.path.isdir(d):
+        say("no watchdog0 (patches 0073-0074 / CONFIG_S3C2410_WATCHDOG?)")
+        return
+    for k in ("identity", "state", "timeout", "bootstatus"):
+        say("%s: %s" % (k, rd(d + "/" + k)))
+    bs = rd(d + "/bootstatus")
+    if bs is not None:
+        say("last reset was %s" % ("the WATCHDOG (bootstatus 0x20)" if int(bs) & 0x20
+                                   else "not the watchdog"))
+    try:
+        fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+        m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ, offset=0x16480000)
+        os.close(fd)
+        r = memoryview(m).cast("I")
+        say("PMU RST_STAT %08x DISABLE_WDT %08x MASK_WDT_RESET_REQUEST %08x"
+            " (bit 24: WDT_CLUSTER1)" % (r[0x404 // 4], r[0x408 // 4], r[0x40c // 4]))
+        r.release()
+        m.close()
+    except OSError as e:
+        say("PMU registers not readable: %s" % e)
+    say("systemd: " + (subprocess.run(["systemctl", "show", "-p", "RuntimeWatchdogUSec",
+                                       "-p", "RebootWatchdogUSec"], capture_output=True,
+                                      text=True).stdout.replace("\n", " ")))
+
+
+def kernel_lines():
+    say("== kernel")
+    say("cmdline: " + (rd("/proc/cmdline") or ""))
+    d = subprocess.run(["dmesg"], capture_output=True, text=True).stdout
+    for l in d.splitlines():
+        if re.search(r"ramoops|pstore|persistent_ram|s3c2410-wdt|watchdog|reserved mem.*(ramoops|memprobe)", l, re.I):
+            say("  " + l)
+
+
+def pstore_files():
+    say("== pstore")
+    files = sorted(glob.glob("/sys/fs/pstore/*"))
+    files += sorted(glob.glob("/var/lib/systemd/pstore/**/*", recursive=True))
+    files = [f for f in files if os.path.isfile(f)]
+    if not files:
+        say("no pstore files (in /sys/fs/pstore or /var/lib/systemd/pstore)")
+    for f in files[-40:]:
+        say("  %s (%d bytes, %s)" % (f, os.path.getsize(f),
+                                     time.strftime("%F %T", time.localtime(os.path.getmtime(f)))))
+    return files
+
+
+def probe_state(nonce=None):
+    say("== memory probes")
+    ps = probes()
+    if not ps:
+        say("no memprobe nodes in reserved-memory (patch 0075)")
+    for name, addr in ps:
+        try:
+            say("  %-20s 0x%09x %s" % (name, addr, read_probe(addr, nonce or 0)))
+        except OSError as e:
+            say("  %-20s 0x%09x cannot map: %s" % (name, addr, e))
+
+
+def arm(tag):
+    nonce = int.from_bytes(os.urandom(8), "little") | 1
+    say("== arm: nonce %016x tag %s" % (nonce, tag))
+    for name, addr in probes():
+        try:
+            bad = write_probe(addr, nonce)
+            say("  %-20s 0x%09x written%s" % (name, addr, "" if not bad else ", %d words did not read back" % bad))
+        except OSError as e:
+            say("  %-20s 0x%09x cannot map: %s" % (name, addr, e))
+    marker = "s8-crashlog marker %016x %s" % (nonce, tag)
+    try:
+        with open("/dev/pmsg0", "w") as f:
+            f.write(marker + "\n")
+        say("pmsg0: " + marker)
+    except OSError as e:
+        say("no /dev/pmsg0: %s" % e)
+    with open("/dev/kmsg", "w") as f:
+        f.write("<4>" + marker + "\n")
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        f.write("%x %s %d\n" % (nonce, tag, time.time()))
+    os.sync()
+    return nonce
+
+
+def check():
+    st = rd(STATE)
+    if not st:
+        say("not armed: run s8-crashlog arm first")
+        return
+    nonce_s, tag, t = st.split()
+    nonce = int(nonce_s, 16)
+    say("== check: armed %s ago with tag %s, nonce %s" %
+        (time.strftime("%H:%M:%S", time.gmtime(time.time() - int(t))), tag, nonce_s))
+    sboot()
+    watchdog()
+    kernel_lines()
+    probe_state(nonce)
+    files = pstore_files()
+    say("== ramoops marker")
+    for kind in ("pmsg", "console", "dmesg"):
+        hit = [f for f in files if kind in os.path.basename(f)
+               and nonce_s.encode() in (rd(f, True) or b"")]
+        say("  %-8s %s" % (kind, ("FOUND in " + ", ".join(hit)) if hit else "not found"))
+    console = [f for f in files if "console" in os.path.basename(f)]
+    if console:
+        say("== last 30 lines of %s" % console[-1])
+        for l in (rd(console[-1]) or "").splitlines()[-30:]:
+            say("  " + l)
+    os.remove(STATE)
+
+
+def release_systemd_watchdog():
+    # systemd closes /dev/watchdog0 (magic close) when its runtime watchdog is 0
+    subprocess.run(["busctl", "set-property", "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                    "RuntimeWatchdogUSec", "t", "0"], check=True)
+    time.sleep(1)
+
+
+def test(kind):
+    arm(kind)
+    save()
+    os.sync()
+    say("== test %s" % kind)
+    if kind == "warm":
+        subprocess.run(["systemctl", "reboot"])
+    elif kind == "panic":
+        with open("/proc/sys/kernel/sysrq", "w") as f:
+            f.write("1")
+        os.sync()
+        time.sleep(1)
+        with open("/proc/sysrq-trigger", "w") as f:
+            f.write("c")
+    elif kind == "wdt":
+        release_systemd_watchdog()
+        fd = os.open("/dev/watchdog0", os.O_WRONLY)
+        WDIOC_SETTIMEOUT = 0xC0045706
+        fcntl.ioctl(fd, WDIOC_SETTIMEOUT, struct.pack("i", 10))
+        os.write(fd, b"1")
+        print("watchdog armed for 10 s and no longer fed; the phone should reset")
+        os.sync()
+        time.sleep(3600)  # keep it open: no close, no feeding
+    else:
+        sys.exit("unknown test %s (warm, panic, wdt)" % kind)
+
+
+def save():
+    p = "/root/crashlog-%s.txt" % time.strftime("%Y%m%d-%H%M%S")
+    with open(p, "w") as f:
+        f.write("\n".join(out_lines) + "\n")
+    print("(saved to %s)" % p)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("run as root")
+    a = sys.argv[1:] or ["status"]
+    if a[0] == "status":
+        sboot(); watchdog(); kernel_lines(); probe_state(); pstore_files()
+        save()
+    elif a[0] == "arm":
+        arm(a[1] if len(a) > 1 else "manual"); save()
+    elif a[0] == "check":
+        check(); save()
+    elif a[0] == "test" and len(a) > 1:
+        test(a[1])
+    elif a[0] == "sboot-dtb" and len(a) > 1:
+        blob = rd(DT + "/chosen/uniloader,sboot-dtb-blob", True)
+        if not blob:
+            sys.exit("no uniloader,sboot-dtb-blob in /chosen")
+        with open(a[1], "wb") as f:
+            f.write(blob)
+        print("%d bytes to %s: dtc -I dtb -O dts %s" % (len(blob), a[1], a[1]))
+    else:
+        with open(sys.argv[0]) as f:
+            sys.exit("".join(l[2:] for l in f.readlines()[1:21]))
+
+
+main()

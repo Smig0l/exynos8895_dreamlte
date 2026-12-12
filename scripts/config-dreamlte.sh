@@ -84,6 +84,15 @@ $C -e DRM_EXYNOS8895_DECON -e DMA_CMA --set-val CMA_SIZE_MBYTES 256
 # 8x16. -k: scripts/config upper-cases symbol names otherwise.
 $C -e FONTS -e FONT_8x8 -e FONT_8x16 -k -e FONT_TER16x32
 $C -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG
+# Hangs end in a reboot with a record (README "Next goals" 1, TESTPLAN-CRASHLOG.md):
+# the PERIS watchdog (patches 0073-0074), fed by systemd (RuntimeWatchdogSec in
+# /etc/systemd/system.conf.d/10-s8-watchdog.conf), resets a hard-frozen SoC;
+# soft and hard (buddy: no NMI on this GIC) lockups panic, and a panic reboots
+# after 10 s. ramoops keeps the console across the reboot.
+$C -e WATCHDOG -e WATCHDOG_CORE -e S3C2410_WATCHDOG
+$C -e DEBUG_KERNEL -e SOFTLOCKUP_DETECTOR --set-val BOOTPARAM_SOFTLOCKUP_PANIC 1
+$C -e HARDLOCKUP_DETECTOR -e HARDLOCKUP_DETECTOR_PREFER_BUDDY -e BOOTPARAM_HARDLOCKUP_PANIC
+$C --set-val PANIC_TIMEOUT 10
 # Board pieces present in mainline's dreamlte dts
 $C -e PINCTRL_EXYNOS -e PINCTRL_EXYNOS_ARM64 -e EXYNOS_USI -e EXYNOS_CHIPID
 $C -e COMMON_CLK_SAMSUNG -e EXYNOS_ARM64_COMMON_CLK

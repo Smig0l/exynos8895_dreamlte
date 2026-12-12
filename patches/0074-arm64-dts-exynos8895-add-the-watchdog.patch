@@ -1,0 +1,34 @@
+arm64: dts: exynos8895: add the watchdog
+
+PERIS WDT_CLUSTER1 at 0x10060000, the watchdog the vendor kernel runs:
+SPI 454, bus clock gout_peris_wdt_cluster1_pclk, counter clock OSCCLK
+(26 MHz: up to ~80 s), PMU syscon for the reset mask.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index fc85c03d5..93d6bad58 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -575,6 +575,21 @@ timer@10040000 {
+ 				     <GIC_SPI 466 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		/*
++		 * PERIS WDT_CLUSTER1, the one the vendor kernel uses: its reset
++		 * is unmasked in the PMU (MASK_WDT_RESET_REQUEST bit 24) only
++		 * while Linux runs it. Counter clock OSCCLK as in the vendor DT.
++		 */
++		watchdog_cl1: watchdog@10060000 {
++			compatible = "samsung,exynos8895-wdt";
++			reg = <0x10060000 0x100>;
++			interrupts = <GIC_SPI 454 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&cmu_peris CLK_GOUT_PERIS_WDT_CLUSTER1_PCLK>,
++				 <&oscclk>;
++			clock-names = "watchdog", "watchdog_src";
++			samsung,syscon-phandle = <&pmu_system_controller>;
++		};
++
+ 		tmu_top: thermal-sensor@10080000 {
+ 			compatible = "samsung,exynos8895-tmu";
+ 			reg = <0x10080000 0x400>;

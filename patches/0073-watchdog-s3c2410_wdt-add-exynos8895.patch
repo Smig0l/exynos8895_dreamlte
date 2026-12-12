@@ -1,0 +1,65 @@
+watchdog: s3c2410_wdt: add the Exynos 8895
+
+The Exynos 8895 watchdog is the Exynos7 one with its PMU bits at 24: reset
+mask in MASK_WDT_RESET_REQUEST (0x40c), watchdog reset in RST_STAT (0x404),
+as in the vendor kernel's exynos8 variant. Like the vendor kernel, leave
+DISABLE_WDT (0x408) alone. A separate counter clock (OSCCLK).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml b/Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml
+index a32c47831..31a5b3dee 100644
+--- a/Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml
+@@ -25,6 +25,7 @@ properties:
+           - samsung,exynos5515-wdt
+           - samsung,exynos7-wdt                   # for Exynos7
+           - samsung,exynos850-wdt                 # for Exynos850
++          - samsung,exynos8895-wdt                # for Exynos8895
+           - samsung,exynos990-wdt                 # for Exynos990
+           - samsung,exynosautov9-wdt              # for Exynosautov9
+           - samsung,exynosautov920-wdt            # for Exynosautov920
+@@ -100,6 +101,7 @@ allOf:
+           contains:
+             enum:
+               - samsung,exynos5515-wdt
++              - samsung,exynos8895-wdt
+     then:
+       properties:
+         clocks:
+diff --git a/drivers/watchdog/s3c2410_wdt.c b/drivers/watchdog/s3c2410_wdt.c
+index d11cf2382..7e4cfe399 100644
+--- a/drivers/watchdog/s3c2410_wdt.c
++++ b/drivers/watchdog/s3c2410_wdt.c
+@@ -257,6 +257,22 @@ static const struct s3c2410_wdt_variant drv_data_exynos7 = {
+ 		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_PMU_AUTO_DISABLE,
+ };
+ 
++/*
++ * Exynos 8895: the watchdog at 0x10060000 (PERIS WDT_CLUSTER1) uses the
++ * Exynos7 PMU registers with bit 24, as the vendor kernel's exynos8
++ * variant. The vendor kernel only writes MASK_WDT_RESET_REQUEST, never
++ * DISABLE_WDT, so neither does this one.
++ */
++static const struct s3c2410_wdt_variant drv_data_exynos8895 = {
++	.disable_reg = EXYNOS5_WDT_DISABLE_REG_OFFSET,
++	.mask_reset_reg = EXYNOS5_WDT_MASK_RESET_REG_OFFSET,
++	.mask_bit = 24,
++	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
++	.rst_stat_bit = 24,
++	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET | \
++		  QUIRK_HAS_PMU_RST_STAT,
++};
++
+ static const struct s3c2410_wdt_variant drv_data_exynos850_cl0 = {
+ 	.mask_reset_reg = EXYNOS850_CLUSTER0_NONCPU_INT_EN,
+ 	.mask_bit = 2,
+@@ -398,6 +414,8 @@ static const struct of_device_id s3c2410_wdt_match[] = {
+ 	  .data = &drv_data_exynos5515 },
+ 	{ .compatible = "samsung,exynos7-wdt",
+ 	  .data = &drv_data_exynos7 },
++	{ .compatible = "samsung,exynos8895-wdt",
++	  .data = &drv_data_exynos8895 },
+ 	{ .compatible = "samsung,exynos850-wdt",
+ 	  .data = &drv_data_exynos850_cl0 },
+ 	{ .compatible = "samsung,exynos990-wdt",

@@ -2,6 +2,7 @@
 # Pack busybox + initramfs/init into out/ramdisk.cpio.gz
 # Needs a built busybox/busybox and busybox/busybox.links (make busybox.links).
 set -e
+command -v cpio >/dev/null || { echo "cpio missing (apt install cpio)"; exit 1; }
 P=$(cd "$(dirname "$0")/.." && pwd)
 R=$(mktemp -d)
 mkdir -p $R/bin $R/sbin $R/proc $R/sys $R/dev $R/newroot $R/tmp
