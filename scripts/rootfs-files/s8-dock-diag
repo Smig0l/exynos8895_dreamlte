@@ -1,0 +1,240 @@
+#!/bin/sh
+# Galaxy S8: where does the power go while docked on the TV?
+#
+# Back-to-back A/B on one phone, in one run (~5 min), with the charger held
+# off so the battery carries the load and the fuel gauge measures it
+# (HANDOFF-CPU.md §8.1). Charging and the input limit are restored on exit,
+# also on Ctrl-C. Run as root from a shell (ssh or the sway terminal) while
+# sway runs with the TV connected:
+#
+#   s8-dock-diag                   # all steps
+#   SETTLE=20 MEAS=60 s8-dock-diag # longer steps (seconds)
+#   STEPS="kiosk quiet" s8-dock-diag
+#
+# Steps (each: SETTLE s to settle, then MEAS s of samples):
+#   kiosk         as it runs
+#   quiet         Chromium stopped (SIGSTOP): the static docked floor
+#   panel-frames  as quiet, but DECON0 sends frames to the sleeping panel
+#                 (exynos8895_decon.panel_off_stop=0, kernels before 0061)
+#   panel-stop    as quiet, panel frames stopped (panel_off_stop=1, 0061)
+#   dp-off        as quiet, TV output off (sway output DP-1 power off:
+#                 DECON2 and the DP stream stop, the link and USB stay)
+# Then everything is put back (DP-1 on, Chromium continued).
+#
+# Per step: battery-side power (V x I, mean and spread), CPU busy and mean
+# clock per cluster, idle residency, GPU and memory bus clocks, thermal
+# zones at the end (and the rise during the step), throttling state, the
+# busiest interrupts. Temperatures do not settle in a minute: compare the
+# power column first, the temperatures as a trend.
+#
+# A copy goes to /root/dock-diag-<date>.txt.
+
+SETTLE=${SETTLE:-15}
+MEAS=${MEAS:-45}
+STEPS=${STEPS:-"kiosk quiet panel-frames panel-stop dp-off"}
+PANEL=${S8_PANEL:-DSI-1}
+EXT=${S8_PANEL_EXT:-DP-1}
+
+B=/sys/class/power_supply/max77865-battery
+C=/sys/class/power_supply/max77865-charger
+PARAM=/sys/module/exynos8895_decon/parameters/panel_off_stop
+OUT=/root/dock-diag-$(date +%Y%m%d-%H%M%S).txt
+T=$(mktemp -d)
+
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -r $B/current_now ] || { echo "no $B" >&2; exit 1; }
+
+if [ -z "$SWAYSOCK" ]; then
+	SWAYSOCK=$(ls /run/user/0/sway-ipc.*.sock 2>/dev/null | head -n 1)
+	export SWAYSOCK
+fi
+have_sway() { [ -n "$SWAYSOCK" ] && swaymsg -t get_outputs >/dev/null 2>&1; }
+
+log() { echo "$*" | tee -a "$OUT"; }
+
+# --- restore on exit ---
+old_beh=$(sed -n 's/.*\[\([a-z-]*\)\].*/\1/p' $B/charge_behaviour 2>/dev/null)
+old_ilim=$(cat $C/input_current_limit 2>/dev/null)
+old_param=$(cat $PARAM 2>/dev/null)
+stopped=
+restore() {
+	trap - EXIT INT TERM
+	[ -n "$stopped" ] && pkill -CONT chromium
+	if have_sway; then
+		swaymsg output "$EXT" power on >/dev/null 2>&1
+	fi
+	if [ -n "$old_param" ] && [ -w $PARAM ]; then
+		echo "$old_param" > $PARAM
+		# re-apply the panel state the kernel had (mask or not)
+		have_sway && panel_cycle
+	fi
+	echo "${old_beh:-auto}" > $B/charge_behaviour 2>/dev/null
+	[ -n "$old_ilim" ] && echo "$old_ilim" > $C/input_current_limit 2>/dev/null
+	rm -rf "$T"
+	echo "restored: charging ${old_beh:-auto}, input ${old_ilim} uA, $EXT on, Chromium running" >&2
+}
+trap restore EXIT
+trap 'exit 130' INT TERM
+
+# panel output on and off again: the kernel reads panel_off_stop at the
+# CRTC disable. The backlight (bl_power) is left alone, the panel stays dark.
+panel_cycle() {
+	swaymsg output "$PANEL" power on >/dev/null 2>&1
+	sleep 1
+	swaymsg output "$PANEL" power off >/dev/null 2>&1
+	sleep 1
+}
+
+# --- snapshots ---
+# cpu: "user+nice+system+irq+softirq total" per /proc/stat line
+snap() {	# <dir>
+	mkdir -p "$1"
+	cat /proc/stat > "$1/stat"
+	cat /proc/interrupts > "$1/irq"
+	for p in /sys/devices/system/cpu/cpufreq/policy*; do
+		cat $p/stats/time_in_state > "$1/tis.${p##*policy}" 2>/dev/null
+	done
+	for c in /sys/devices/system/cpu/cpu[0-9]*; do
+		n=${c##*cpu}
+		: > "$1/idle.$n"
+		for s in $c/cpuidle/state*; do
+			[ -r $s/time ] && echo "$(cat $s/name) $(cat $s/time)" >> "$1/idle.$n"
+		done
+	done
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ -r $z/temp ] && echo "$(cat $z/type) $(cat $z/temp 2>/dev/null || echo 0)"
+	done > "$1/zones"
+	for d in /sys/class/thermal/cooling_device*; do
+		[ -r $d/cur_state ] && echo "$(cat $d/type) $(cat $d/cur_state)/$(cat $d/max_state)"
+	done > "$1/cool"
+	date +%s > "$1/time"
+}
+
+# per-second samples: power and bus clocks
+sample() {	# <file> <seconds>
+	i=0
+	while [ $i -lt "$2" ]; do
+		v=$(cat $B/voltage_now 2>/dev/null || echo 3850000)
+		a=$(cat $B/current_now)
+		line="$v $a"
+		for d in /sys/class/devfreq/*; do
+			[ -r $d/cur_freq ] || continue
+			line="$line $(basename $d)=$(cat $d/cur_freq 2>/dev/null)"
+		done
+		echo "$line" >> "$1"
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+report() {	# <label> <before dir> <after dir> <samples>
+	label=$1 a=$2 b=$3 s=$4
+	dt=$(( $(cat $b/time) - $(cat $a/time) ))
+	[ $dt -gt 0 ] || dt=1
+
+	# power: W = -V*I (negative current = draw)
+	pw=$(awk '{ w = -$1 * $2 / 1e12; n++; s += w; ss += w * w
+		    if (n == 1 || w < mn) mn = w; if (n == 1 || w > mx) mx = w }
+		  END { if (n) { m = s / n; sd = sqrt(ss / n - m * m)
+		        printf "%.2f W (sd %.2f, %.2f..%.2f, n %d)", m, sd, mn, mx, n } }' $s)
+	# devfreq means (MHz)
+	bus=$(awk '{ for (i = 3; i <= NF; i++) { split($i, kv, "="); s[kv[1]] += kv[2]; n[kv[1]]++ } }
+		   END { for (k in s) printf "%s %d MHz  ", k, s[k] / n[k] / 1e6 }' $s)
+
+	# CPU busy % of all CPUs
+	busy=$(awk 'FNR == 1 && NR != 1 { f = 2 }
+		    $1 == "cpu" { t = 0; for (i = 2; i <= NF; i++) t += $i
+		                  idle = $5 + $6; if (f == 2) { dt = t - t0; di = idle - i0 } else { t0 = t; i0 = idle } }
+		    END { if (dt) printf "%.0f", 100 * (dt - di) / dt }' $a/stat $b/stat)
+
+	# mean clock per cpufreq policy from time_in_state
+	clk=
+	for f in $a/tis.*; do
+		pol=${f##*.}
+		[ -s "$b/tis.$pol" ] || continue
+		m=$(awk 'NR == FNR { t0[$1] = $2; next }
+			 { d = $2 - t0[$1]; s += d * $1; n += d }
+			 END { if (n) printf "%d", s / n / 1000 }' $f $b/tis.$pol)
+		cpus=$(cat /sys/devices/system/cpu/cpufreq/policy$pol/related_cpus | tr ' ' ',')
+		clk="$clk cpu$cpus ${m}MHz"
+	done
+
+	# idle residency per CPU (% of wall time in any idle state)
+	idle=$(for f in $a/idle.*; do
+		n=${f##*.}
+		awk -v dt=$dt -v n=$n 'NR == FNR { t0[$1] = $2; next } { s += $2 - t0[$1] }
+			END { printf "%d:%d ", n, s / dt / 1e4 }' $f $b/idle.$n
+	done)
+
+	log ""
+	log "== $label: $pw"
+	log "   cpu busy ${busy}%  clocks$clk"
+	log "   idle% $idle"
+	log "   bus  $bus"
+	log "   temp $(awk 'NR == FNR { t0[$1] = $2; next }
+		       { printf "%s %d (%+d)  ", $1, $2 / 1000, ($2 - t0[$1]) / 1000 }' $a/zones $b/zones)"
+	log "   cool $(awk '$2 !~ /^0\// { printf "%s %s  ", $1, $2 } END { print "" }' $b/cool)"
+	log "   irq/s $(awk -v dt=$dt 'NR == FNR { if ($1 ~ /:$/) { k = $1; s = 0
+				for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i; a[k] = s }; next }
+			$1 ~ /:$/ { k = $1; s = 0; for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i
+				name = $NF; r = (s - a[k]) / dt; if (r >= 1) printf "%d %s%s\n", r, k, name }' \
+			$a/irq $b/irq | sort -rn | head -n 8 | awk '{ printf "%s %s  ", $2, $1 }')"
+}
+
+step() {	# <label>
+	label=$1
+	case $label in
+	kiosk)	;;
+	quiet|panel-frames|panel-stop|dp-off)
+		if [ -z "$stopped" ]; then
+			pkill -STOP chromium && stopped=1
+		fi ;;
+	esac
+	case $label in
+	panel-frames|panel-stop)
+		if [ ! -w $PARAM ]; then
+			log ""; log "== $label: skipped (kernel without panel_off_stop, patch 0061)"
+			return
+		fi
+		[ $label = panel-frames ] && echo 0 > $PARAM || echo 1 > $PARAM
+		panel_cycle ;;
+	dp-off)
+		swaymsg output "$EXT" power off >/dev/null ;;
+	esac
+
+	sleep "$SETTLE"
+	snap $T/$label.0
+	sample $T/$label.s "$MEAS"
+	snap $T/$label.1
+	report "$label" $T/$label.0 $T/$label.1 $T/$label.s
+}
+
+# --- setup ---
+have_sway || { echo "sway not reachable (SWAYSOCK)" >&2; exit 1; }
+swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$EXT\"" ||
+	echo "warning: $EXT not connected; the steps then measure the panel setup" >&2
+
+log "s8-dock-diag $(date -Is), kernel $(uname -r)"
+log "steps: $STEPS (settle ${SETTLE}s, measure ${MEAS}s)"
+log "outputs: $(swaymsg -t get_outputs -r 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin):
+    m = o.get("current_mode") or {}
+    print("%s %s %sx%s@%.0f" % (o["name"], "on" if o.get("power", o.get("dpms")) else "off",
+          m.get("width"), m.get("height"), (m.get("refresh") or 0) / 1000), end="  ")
+' 2>/dev/null)"
+log "charger: online $(cat $C/online 2>/dev/null), was ${old_beh:-?} at $old_ilim uA; battery $(cat $B/capacity)%"
+log "panel_off_stop: ${old_param:-not in this kernel}"
+dl=$(ls -d /sys/kernel/debug/dri/*/DP-1 2>/dev/null | head -n 1)
+[ -n "$dl" ] && log "dp link: $(grep -m 2 -iE 'link|lanes' $dl/exynos_dp_link 2>/dev/null | tr '\n' ' ')"
+
+# battery carries the load from here on
+echo inhibit-charge > $B/charge_behaviour
+echo 100000 > $C/input_current_limit
+
+for s in $STEPS; do
+	step $s
+done
+
+log ""
+log "saved to $OUT"

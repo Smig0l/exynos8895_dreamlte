@@ -384,9 +384,33 @@ big1-4.
   93-98 °C, peak 105 °C, no critical trip (docked, no case). 54 °C 15 s after
   the load stopped.
 
-Open: threshold interrupts, the hardware trip, IPA (K6: needs
-`sustainable-power` and a GPU power model; the DT already has
-`dynamic-power-coefficient`).
+Open: threshold interrupts, the hardware trip.
+
+### 5.4 Power allocator on big0 (K6, patch 0062, untested)
+
+The vendor runs IPA on the big zone (switch on 55 °C, control 83 °C,
+sustainable power 2000 mW, big cluster only) and on the GPU zone (78/88 °C).
+Here one zone, big0, gets it, with three power actors on its 83 °C trip:
+the big cluster, the little cluster and the GPU, so one budget covers the
+die. Switch-on trip 70 °C (passive, no cooling map). The other zones keep
+step_wise as a backstop (little 86, GPU 88, big1-4 103 °C).
+
+- GPU energy model: `dynamic-power-coefficient = <625>` (vendor
+  `gpu_power_coeff`); Panfrost registers it through
+  `devfreq_cooling_em_register()`. CPU models from §4.
+- Scale: these coefficients (fitted to the vendor's current tables) give
+  big 292 mW/core at 2314 MHz, little 46 mW at 1690 MHz, GPU 173 mW at
+  546 MHz: lower than the power measured at the battery, so
+  `sustainable-power` is in those units. 500 is a first guess; the PID
+  constants are estimated from it (k_po = sustainable / 13 °C per °C).
+- Governor: step_wise stays the kernel default, because a zone whose
+  passive trip has a non-power actor fails to bind under IPA (e.g. a future
+  charger map). udev (`90-s8-thermal.rules`) sets `policy` of
+  `big0-thermal` to `power_allocator`. With step_wise the 83 °C trip now
+  throttles all three actors.
+- Config: `THERMAL_GOV_POWER_ALLOCATOR DEVFREQ_THERMAL ENERGY_MODEL`.
+- Tuning in `/sys/class/thermal/thermal_zoneN/`: `sustainable_power`,
+  `k_po`, `k_pu`, `k_i`, `integral_cutoff`. Test: docs/TESTPLAN-DOCKED.md §3.
 
 ## 6. CPU idle (patches 0034, 0035)
 
@@ -710,14 +734,14 @@ P5 = K4.)
 |---|---|---|
 | K1 | Big cores at 1703 MHz while ~1 % busy | **not real**: 20 s of `time_in_state` with Chromium stopped: big 19.9 s at 741 MHz, little 19.1 s at 455 MHz, every CPU < 1 % busy, EAS on. The 1703 MHz was a `scaling_cur_freq` sample |
 | K2 | Idle stability | short runs pass on the panel (§6.4); long and docked runs open |
-| K3 | Big-cluster power down (CPD) | hangs; patches dropped; lead = missing PMU init (§9) |
+| K3 | Big-cluster power down (CPD) | second attempt written (0064/0065, off by default): vendor PMU init + CPD with the droop detector step and status waits (§9.4); untested |
 | K4 | GPU domain off when idle | ~0.02 W, low priority (§7.2) |
 | K5 | Lighter GPU → MIF vote | no clear gain on the panel (§7.5) |
-| K6 | Thermal IPA | open: `THERMAL_GOV_POWER_ALLOCATOR` off, step_wise jumps between trips; needs `sustainable-power` + GPU power model |
-| K7 | System idle (SICD) / s2idle | open, last (§10) |
+| K6 | Thermal IPA | written (0062 + udev rule): big0 zone, big + little + GPU as actors (§5.4); untested, `sustainable_power` to tune |
+| K7 | System idle (SICD) / s2idle | deferred: no gain docked (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
 | K9 | Direct scanout of a fullscreen client | not happening (§8.4) |
-| K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1): DECON2 + DP PHY/link + their MIF votes, or leakage at ~80 °C. Measure TV on/off back to back; all freezes so far were docked |
+| K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
 
 ### 8.4 K9: why sway composites every frame
 
@@ -785,6 +809,64 @@ Summary in README "Kiosk (Chromium)". Details that matter for power work:
   single 3.3-3.5 W readings for all cores at 30 Hz were not reproduced (charger
   cut in): ignore. Default now: all cores, TV at 1080p30.
 
+### 8.6 Docked heat and throttling (K10, 2026-12-12)
+
+User report: docked on the TV the phone runs hot and throttles, where
+Android DeX on the same phone did not; 1080p or 4K makes little
+difference. Scanout at 1080p30 reads ~0.25 GB/s, at 4K30 ~1 GB/s: if the
+mode barely matters, the cost is not in the pixels. It is static (on
+whenever docked) or CPU (Chromium).
+
+What is known: the kiosk's big cores sit at 80-87 °C (§8.5), right on the
+big0 passive trip (83 °C, step_wise, §5.2), so they throttle. The docked
+quiet floor (3.25 W, phone 2) against the panel floor (1.15 W, phone 1)
+came from two phones in different states (phone 2 was hot from the
+kiosk), so it does not say how much DP itself costs.
+
+Differences from Android found in the code:
+
+1. **The panel kept running while docked** (fixed by 0061, untested on
+   the phone). DECON0 never masked its TE trigger: with the panel output
+   off it still read S-Boot's black 1440×2960 buffer at 60 Hz (~1 GB/s,
+   as much as 4K30 on the TV) and sent it over DSI to a sleeping panel.
+   0061 masks the trigger while the panel CRTC is off, as the vendor does.
+2. **The vendor masks the panel trigger after every update even with the
+   panel on** (`decon_reg_wait_update_done_and_mask`): frames only when
+   something changed. Ours sends 60 frames/s always; fbcon's direct fbdev
+   writes rely on that. A panel-side power goal, not docked.
+3. **Charging heat is outside every measurement here**: the §8.1 method
+   holds the charger off. Docked, the phone also runs the charger (5 V,
+   up to 1.8 A in). The battery usually sits above 50 °C docked, so it
+   is not charging; the charger thermistor read ~70 °C from feeding the
+   system (HANDOFF-BATTERY.md). 0063 caps the charge current while the
+   charger is hot (vendor rule), which only matters when it charges.
+4. No cluster power down (K3: second attempt 0064/0065, off by default,
+   §9.4), step_wise instead of IPA (K6: 0062, §5.4), no system idle (K7:
+   deferred, §10), and Chromium's main thread on the big cores.
+
+**Measuring it:** `s8-dock-diag` (rootfs, `/usr/local/bin`) runs on one
+docked phone, back to back, with the charger held off: `kiosk`, `quiet`
+(Chromium SIGSTOPped), `panel-frames` / `panel-stop` (0061 off / on, read
+at each panel CRTC disable, so the script cycles the panel output with the
+backlight left off), `dp-off` (sway `output DP-1 power off`: DECON2 and
+the stream stop, link and USB stay). Per step: battery-side power (mean,
+sd), CPU busy and mean clock per cluster (`time_in_state`), idle residency
+per CPU, devfreq means, zone temperatures with their rise, cooling states,
+the busiest IRQs. Output in `/root/dock-diag-<date>.txt`. Reading it:
+
+- `quiet` − `dp-off` = what the running TV output costs (DECON2, DP
+  stream, its memory reads);
+- `panel-frames` − `panel-stop` = what 0061 saves;
+- `kiosk` − `quiet` = Chromium;
+- `quiet` itself, against the 1.15 W panel floor, = static docked cost
+  (USB 3 hub link, DP PHY, charger and rails, leakage at the current
+  temperature): if it is large, unplug the TV but keep the hub (and then
+  the hub too) and run `STEPS=quiet`;
+- a DECON or s2mm005 IRQ rate far above the refresh rate, or a USB
+  controller IRQ in the thousands, is a bug of its own.
+
+Not done yet: a run on the phone.
+
 ## 9. Big-cluster power down (K3): open
 
 ### 9.1 Vendor mechanism
@@ -807,7 +889,7 @@ handling:
 Mainline has no hook for "write PMU registers before a cluster PSCI suspend",
 and PSCI v0.1 means no OSI (so no `ARM_PSCI_CPUIDLE_DOMAIN` in OSI mode).
 
-### 9.2 Attempt in kernels #64-#66 (patches 0061/0062, deleted 2026-12-12)
+### 9.2 Attempt in kernels #64-#66 (former patches 0061/0062, deleted 2026-12-12; the numbers are reused)
 
 What they did, for the next attempt:
 
@@ -877,7 +959,39 @@ PSCI return codes and time per cluster suspend and reading
 CLUSTER0_CPUSEQUENCER_STATUS before the "on" sequence. Every test ≤ 60 s, with a
 forced restart expected.
 
-## 10. System idle and suspend (K7): open
+### 9.4 Second attempt (patches 0064, 0065, 2026-12-12, untested)
+
+- **0064** `psci_set_suspend_override()`: a hook in
+  `psci_cpu_suspend_enter()`, called on the idling CPU after the CPU PM
+  notifiers, for states that lose context; it may return another
+  power_state. Same idea as the deleted attempt's hook.
+- **0065, PMU init**: the 68 PMU values of `pmucal_lpm_init` that 0035 does
+  not write (PS_HOLD_CONTROL left out: power off) are compared at boot and
+  each difference is logged; `exynos8895_cpupm.lpm_init=1` (command line, or
+  written once at runtime) applies them. HCHGEN and DRCG (outside the PMU)
+  are not written.
+- **0065, CPD**, off unless `exynos8895_cpupm.cpd=1` is written: big-core
+  idle mask under a raw spinlock (CPU PM ENTER/EXIT); the override, on a
+  big core with ≥ `cpd_residency_us` (3000) to sleep and every online big
+  core in core power down, runs cluster0_off and returns `cpd_state`
+  (0x01000000). The first big core back (EXIT or ENTER_FAILED) runs
+  cluster0_on. A cpufreq transition of the big policy sets a block and,
+  if the cluster is off, IPIs a big core and waits.
+- Differences from §9.2: the PMU init; the vendor's droop detector step
+  (`DD4_DD_DA_INPUT_0`, 0x16841000 bit 0: cleared before off, restored to
+  the bootloader's value after on; the vendor sets it to 1); the QCH and
+  CLKSTOP **CONFIGURATION/STATUS waits** of cluster0_on (0x3C20/0x3C24,
+  0x45C0/0x45C4).
+- Counters: `cpd_entries`, `cpd_exits`, `cpd_wake_timeouts`,
+  `cpd_freq_wakes` in `/sys/module/exynos8895_cpupm/parameters/`.
+- Test: docs/TESTPLAN-DOCKED.md §5 and §6.
+
+## 10. System idle and suspend (K7): deferred
+
+Decision 2026-12-12: no gain for the docked kiosk. SICD needs every block
+of the vendor's idle-IP list idle, DECON included, and the TV is scanned
+out all the time; s2idle only helps with the screen off and the kiosk
+stopped. The notes below stay for later.
 
 Vendor suspend (`exynos-pm.c`): PSCI CPU_SUSPEND with **power_state
 0x03000000** (state id 0, affinity level 3; `PSCI_SYSTEM_SLEEP` = index 133),

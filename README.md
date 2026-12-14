@@ -16,8 +16,8 @@ top of clean upstream checkouts.
 | Boot via uniLoader | ✅ works | S-Boot → `boot.img` → uniLoader → mainline Image + dtb + initramfs |
 | CPUs / RAM | ✅ works | 8 cores (4× A53 = logical cpu0,5,6,7; 4× Mongoose M2 = cpu1-4), 4 GB |
 | **CPU frequency scaling** | ✅ works | cpufreq-dt + schedutil through the APM/ACPM firmware (patches 0027–0030; the kernel loads the DVFS plugin). Little 455–1690 MHz, big 741–2314 MHz. [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §2 |
-| CPU idle | ✅ on (short tests) | PSCI core power down for both clusters, MCT broadcast timer (patch 0034); the firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). Short soaks pass; **a long run (hours, overnight, docked) is still open**, and two hard freezes happened docked. If it freezes, drop the cmdline option. Cluster power down tried and dropped. HANDOFF-CPU.md §6, §9 |
-| Thermal (TMU) | ✅ works | Multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. HANDOFF-CPU.md §5 |
+| CPU idle | ✅ on (short tests) | PSCI core power down for both clusters, MCT broadcast timer (patch 0034); the firmware needs PMU writes around the call and the vendor's boot-time cluster/L2 settings (patch 0035). On from boot (`exynos8895_cpupm.idle=1` in the cmdline). Short soaks pass; **a long run (hours, overnight, docked) is still open**, and two hard freezes happened docked. If it freezes, drop the cmdline option. Cluster power down: first attempt dropped, second (0064/0065) written, off by default, untested. HANDOFF-CPU.md §6, §9 |
+| Thermal (TMU) | ✅ works | Multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. Power allocator (IPA) on big0 written (0062), untested. HANDOFF-CPU.md §5 |
 | Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 (patch 0032). HANDOFF-CPU.md §4 |
 | **Power domains, memory bus (MIF) scaling** | ✅ works (short tests) | The 12 power domains of unused blocks (camera/ISP chain, DSP, G2D, MFC, VPU, audio, IVA, VTS) are off at boot (patches 0048, 0054–0055). MIF devfreq through ACPM 421–1794 MHz, follows the CPUs and the GPU, rate limited (patches 0049–0053, 0056–0057). HANDOFF-CPU.md §7 |
 | **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on S-Boot's DECON0/DSIM pipeline: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). `exynos8895_decon.enable=0` brings simpledrm back. [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
@@ -60,6 +60,7 @@ facts, what failed and why, open items.
 | [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md) | DP alt mode, orientation and lane mux (0024–0026), DP hardware map and programming sequence, DP KMS output (0042–0047), dptool, tested docks and TVs |
 | [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | ACPM/APM DVFS (0027–0030), EAS, TMU thermal, core idle (0031–0035), power domains and MIF devfreq (0048–0057), power measurements and goals K1–K10, cluster power down and suspend plans |
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Mali-G71 with Panfrost (0036–0038), fused-off shader cores, Mesa GL/Vulkan, sway on the GPU, power; MFC v11 hardware video study |
+| [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md) | Ordered phone tests for the docked heat work (0061–0065, `s8-dock-diag`, IPA, charger cap, PMU init, CPD), each with how to undo it |
 
 ## Next goals
 
@@ -94,7 +95,11 @@ devfreq and unused power domains, GPU with sway. What is still open:
 2. **Lower the idle power floor (kernel).** Goals K1–K10 in
    [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §8.3. Docked on the TV the phone
    draws ~3.25 W quiet against 1.15 W on the panel alone (K10: what the DP
-   output costs). Open: idle long run, docked (K2), big-cluster power down
+   output costs; first fix 0061, measure with `s8-dock-diag`, §8.6).
+   Written, waiting for the phone: IPA (K6, 0062), charger cap (0063),
+   PMU init + cluster power down (K3, 0064/0065, off by default); test
+   order and undo steps in [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md).
+   K7 deferred (no gain docked). Open: idle long run, docked (K2), big-cluster power down
    (K3, §9), GPU domain off (K4), the power-allocator thermal governor
    (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
    (K8), direct scanout of fullscreen clients (K9: needs source crop in the
@@ -247,6 +252,11 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0058-iio-adc-exynos-add-the-exynos8895-adc.patch` | `samsung,exynos8895-adc` (v3 reset sequence, result at +0x08, 12 channels) |
 | `0059-arm64-dts-exynos8895-adc-battery-and-charger-thermistors.patch` | ADC node, battery and charger thermistors as thermal zones (hot 50 / 46 °C) |
 | `0060-power-supply-max77865-battery-temperature-and-charging-limits.patch` | Battery `temp`/`health`, charging paused outside 0–50 °C, temperature written to the fuel gauge |
+| `0061-drm-exynos8895-stop-panel-frames-while-the-panel-is-off.patch` | Panel output off (TV docked): DECON0's TE trigger masked, no more 60 Hz frames into the sleeping panel (~1 GB/s of reads). `exynos8895_decon.panel_off_stop=0` for the old behaviour. **Not yet tested on the phone** |
+| `0062-arm64-dts-exynos8895-power-allocator-on-the-big0-zone.patch` | big0 zone for IPA: switch on 70 °C, control 83 °C, big + little + GPU as power actors, GPU energy model (vendor coefficient 625), `sustainable-power` 500. Untested |
+| `0063-power-supply-max77865-cap-the-charge-current-while-the-charger-is-hot.patch` | Charger thermistor 46 °C → charge current capped at `hot_charge_ua` (500 mA) until 44 °C (vendor `chg_high_temp`; input limit left alone). Untested |
+| `0064-firmware-psci-let-platform-code-pick-the-suspend-power-state.patch` | `psci_set_suspend_override()`: platform code may replace the power_state of a context-losing suspend (cluster state from the last core) |
+| `0065-soc-samsung-exynos8895-cpupm-vendor-pmu-init-and-big-cluster-power-down.patch` | Vendor `pmucal_lpm_init` PMU values compared at boot, applied with `exynos8895_cpupm.lpm_init=1`; big-cluster power down, off unless `exynos8895_cpupm.cpd=1`. Untested |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 
@@ -275,6 +285,8 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-desktop`, `s8-desktop.service` | Starts the sway desktop on tty1 (seatd, GLES on Panfrost or pixman). Installed and enabled |
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
 | `scripts/rootfs-files/s8-kiosk`, `s8-kiosk.conf`, `s8-kiosk-login`, `s8-panel-auto` | Chromium kiosk started by sway, auto-login over DevTools, panel off while the TV is on (see [Kiosk](#kiosk-chromium)) |
+| `scripts/rootfs-files/90-s8-thermal.rules` | udev: the big0 thermal zone on the power allocator (IPA, patch 0062) |
+| `scripts/rootfs-files/s8-dock-diag` | Docked power/heat A/B in one run: kiosk, Chromium stopped, panel frames on/off, TV output off; power, clocks, idle, temperatures, IRQs per step (HANDOFF-CPU.md §8.6) |
 | `scripts/rootfs-files/70-usb-ethernet.network`, `60-wlan.network`, `wpa_supplicant-wlp1s0.conf` | DHCP on USB Ethernet (metric 100) and Wi-Fi; wpa_supplicant config with no networks |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
 | `scripts/rootfs-files/s8-ledd.c`, `.service`, `90-s8-charge-limit.rules` | Notification LED daemon; charge limit 80/75 % and 1.8 A input limit at boot |

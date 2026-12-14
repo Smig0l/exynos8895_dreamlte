@@ -1,0 +1,147 @@
+drm: exynos8895: stop panel frames while the panel output is off
+
+DECON0 runs the panel in MIPI command mode with the hardware trigger
+from the panel's TE line, and the driver never masks that trigger: when
+the panel CRTC is off it only points window 5 at S-Boot's buffer cleared
+to black. So with the TV connected (the kiosk turns the panel output off)
+DECON0 still reads a 1440x2960 XRGB8888 buffer 60 times a second, about
+1 GB/s of memory reads, and pushes it over DSI into a sleeping panel.
+
+The vendor driver masks the trigger after every update in command mode
+(decon_reg_wait_update_done_and_mask) and unmasks it for the next one.
+Do the same while the panel CRTC is off: scan out the black frame, wait
+until it is latched (so the panel's own frame memory holds black if the
+backlight is woken while the output stays off), then set
+HW_TRIG_MASK_DECON and clear HW_TRIG_EN. The CRTC enable unmasks it
+again. On remove the trigger is unmasked, as S-Boot left it.
+
+New parameter exynos8895_decon.panel_off_stop (default 1, writable) to
+compare both on the phone: it is read at each panel CRTC disable.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/gpu/drm/exynos8895/exynos8895_drv.h |  1 +
+ drivers/gpu/drm/exynos8895/exynos8895_kms.c | 55 +++++++++++++++++++++++++++--
+ 2 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_drv.h b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+index 829fd86f0..21228e24e 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_drv.h
++++ b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+@@ -44,6 +44,7 @@ struct e8895_pipe {
+ 	struct hrtimer flip_timer;
+ 
+ 	bool logged_flip;
++	bool stopped;		/* panel: TE trigger masked while off */
+ 	unsigned int underruns;
+ };
+ 
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_kms.c b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+index a99734839..3a9f82a18 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_kms.c
++++ b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+@@ -100,6 +100,7 @@
+ #define  DECON_SHADOW_UPDATE_WIN(w)	BIT(w)
+ #define  DECON_SHADOW_UPDATE_WINS	0x1f
+ #define DECON_HW_SW_TRIG_CONTROL	0x0070
++#define  DECON_HW_TRIG_MASK_DECON	BIT(4)
+ #define  DECON_HW_TRIG_EN		BIT(0)
+ #define DECON_CLOCK_CONTROL_0		0x00f0
+ #define  DECON_CLOCK_CONTROL_0_T_MASK	0x00511000
+@@ -219,6 +220,17 @@ static bool irqs = true;
+ module_param(irqs, bool, 0644);
+ MODULE_PARM_DESC(irqs, "Use the DECON frame IRQs; false = 50 ms timer only");
+ 
++/*
++ * While the panel CRTC is off (sway "output DSI-1 power off", e.g. with the
++ * TV connected), mask DECON0's TE trigger so it stops reading a black
++ * 1440x2960 buffer 60 times a second (~1 GB/s of memory reads) and sending
++ * it to a sleeping panel. The vendor driver masks the trigger after every
++ * update in command mode. Read at each panel CRTC disable.
++ */
++static bool panel_off_stop = true;
++module_param(panel_off_stop, bool, 0644);
++MODULE_PARM_DESC(panel_off_stop, "Stop panel frames while the panel output is off (default: true)");
++
+ static bool dp = true;
+ module_param(dp, bool, 0444);
+ MODULE_PARM_DESC(dp, "Add the DisplayPort (USB-C) output (default: true)");
+@@ -586,7 +598,8 @@ static void e8895_plane_atomic_disable(struct drm_plane *plane,
+ 		/* background colour (black) */
+ 		wrm(p->decon, DECON_WIN_EN, 0, DECON_WIN_EN_F(EXT_WIN));
+ 		e8895_shadow_update(p);
+-	} else {
++	} else if (!p->stopped) {
++		/* stopped: the CRTC disable already scanned out black */
+ 		e8895_scanout_black(p->e);
+ 	}
+ }
+@@ -608,6 +621,34 @@ static const struct drm_plane_funcs e8895_plane_funcs = {
+ 
+ /* --- CRTC --- */
+ 
++/*
++ * Panel trigger (DECON0, MIPI command mode, HW trigger from the panel's TE).
++ * Masked: no new frames; the panel keeps showing what its own frame memory
++ * holds. As vendor decon_reg_set_trigger().
++ */
++static void e8895_panel_trigger(struct e8895_pipe *p, bool on)
++{
++	wrm(p->decon, DECON_HW_SW_TRIG_CONTROL,
++	    on ? DECON_HW_TRIG_EN : DECON_HW_TRIG_MASK_DECON,
++	    DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK_DECON);
++}
++
++/*
++ * Black frame first, so the panel's frame memory holds black if it is woken
++ * (bl_power 0) while the output stays off; then mask the trigger.
++ */
++static void e8895_panel_stop(struct e8895_pipe *p)
++{
++	u32 v;
++
++	e8895_scanout_black(p->e);
++	if (readl_poll_timeout(p->decon + DECON_SHADOW_REG_UPDATE_REQ, v,
++			       !(v & p->shadow_mask), 1000, 3 * FLIP_TIMEOUT_MS * 1000))
++		drm_dbg(&p->e->drm, "panel: black frame not latched, stopping anyway\n");
++	e8895_panel_trigger(p, false);
++	p->stopped = true;
++}
++
+ static void e8895_send_event_locked(struct e8895_pipe *p)
+ {
+ 	lockdep_assert_held(&p->e->drm.event_lock);
+@@ -747,8 +788,13 @@ static void e8895_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	struct drm_plane_state *ps;
+ 	struct e8895_pll pll;
+ 
+-	if (!p->is_dp)
++	if (!p->is_dp) {
++		if (p->stopped) {
++			e8895_panel_trigger(p, true);
++			p->stopped = false;
++		}
+ 		goto out;
++	}
+ 
+ 	/* vendor order: link, pixel clock, DP video, DECON2 */
+ 	if (e8895_dp_link_on(e->dp, m))
+@@ -793,6 +839,8 @@ static void e8895_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	if (p->is_dp) {
+ 		e8895_decon2_stop(p);
+ 		e8895_dp_stream_off(p->e->dp);
++	} else if (panel_off_stop) {
++		e8895_panel_stop(p);
+ 	}
+ 	drm_crtc_vblank_off(crtc);
+ }
+@@ -1242,6 +1290,9 @@ static void e8895_remove(struct platform_device *pdev)
+ 
+ 	drm_dev_unplug(&e->drm);
+ 	drm_atomic_helper_shutdown(&e->drm);
++	/* frames again, as S-Boot left DECON0 (showing the black buffer) */
++	if (e->panel.stopped)
++		e8895_panel_trigger(&e->panel, true);
+ 	e8895_dp_remove(e);
+ 	hrtimer_cancel(&e->panel.flip_timer);
+ 	if (e->dp)

@@ -1,0 +1,75 @@
+firmware: psci: let platform code pick the suspend power state
+
+The Exynos8895 firmware implements PSCI 0.1 only, so there is no
+OS-initiated mode and no cluster idle state the generic code can choose.
+Samsung's kernel powers the big cluster down by having the last core of
+the cluster write platform (PMU) registers and then call CPU_SUSPEND with
+a cluster power_state (0x01000000) instead of the core state
+(psci_suspend_customized_finisher in the vendor arch/arm64/kernel/psci.c).
+
+Add psci_set_suspend_override(): a hook called on the idling CPU, after
+the CPU PM notifiers, for states that lose context, which may return a
+different power_state. The context save/restore decision stays on the
+state cpuidle chose. Without a hook nothing changes.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/firmware/psci/psci.c | 23 +++++++++++++++++++++++
+ include/linux/psci.h         |  1 +
+ 2 files changed, 24 insertions(+)
+
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index e73bae6cb..71059b178 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -498,8 +498,28 @@ static noinstr int psci_suspend_finisher(unsigned long state)
+ 	return psci_ops.cpu_suspend(power_state, pa_cpu_resume);
+ }
+ 
++static u32 (*psci_suspend_override)(u32 state);
++
++/**
++ * psci_set_suspend_override() - let platform code change a power_state
++ * @fn: called on the idling CPU, interrupts off, after the CPU PM notifiers
++ *      ran, for states that lose context; returns the power_state to pass
++ *      to CPU_SUSPEND (e.g. a cluster state when this is the last core).
++ *      NULL removes it.
++ *
++ * For PSCI 0.1 firmware without OS-initiated mode whose cluster states need
++ * platform registers set by the last core (Samsung Exynos8895). The context
++ * save/restore decision is made on the original state.
++ */
++void psci_set_suspend_override(u32 (*fn)(u32 state))
++{
++	WRITE_ONCE(psci_suspend_override, fn);
++}
++EXPORT_SYMBOL_GPL(psci_set_suspend_override);
++
+ int psci_cpu_suspend_enter(u32 state)
+ {
++	u32 (*override)(u32 state);
+ 	int ret;
+ 
+ 	if (!psci_power_state_loses_context(state)) {
+@@ -517,6 +537,9 @@ int psci_cpu_suspend_enter(u32 state)
+ 		if (!IS_ENABLED(CONFIG_ARM64))
+ 			ct_cpuidle_enter();
+ 
++		override = READ_ONCE(psci_suspend_override);
++		if (override)
++			state = override(state);
+ 		ret = cpu_suspend(state, psci_suspend_finisher);
+ 
+ 		if (!IS_ENABLED(CONFIG_ARM64))
+diff --git a/include/linux/psci.h b/include/linux/psci.h
+index 4ca0060a3..7d220910f 100644
+--- a/include/linux/psci.h
++++ b/include/linux/psci.h
+@@ -17,6 +17,7 @@
+ bool psci_tos_resident_on(int cpu);
+ 
+ int psci_cpu_suspend_enter(u32 state);
++void psci_set_suspend_override(u32 (*fn)(u32 state));
+ bool psci_power_state_is_valid(u32 state);
+ int psci_set_osi_mode(bool enable);
+ bool psci_has_osi_support(void);

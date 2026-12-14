@@ -1,0 +1,470 @@
+soc: samsung: exynos8895-cpupm: vendor PMU init and big-cluster power down
+
+Two steps toward big-cluster power down (CPD), both off by default.
+
+1. The vendor kernel programs ~70 PMU registers once at boot
+   (pmucal_lpm_init); 0035 applies only the CPU, non-CPU and L2 options.
+   A read-only check on the phone found 61 of the table's values
+   different (system power options, sequencer transitions, durations).
+   Compare them at boot and log each difference; with
+   exynos8895_cpupm.lpm_init=1 (command line, or written once at
+   runtime) apply them. PS_HOLD_CONTROL stays with
+   the bootloader and the power-off driver; the clock gating writes of
+   the table (HCHGEN, BUS_COMPONENT_DRCG_EN) are outside the PMU and are
+   not done.
+
+2. CPD as the vendor exynos-powermode.c does it, off unless
+   exynos8895_cpupm.cpd=1 is written at runtime: the last online big core
+   going into core power down with cpd_residency_us (3000) to sleep runs
+   cluster0_off (droop detector input off, CPUCL0 SYS_PWR / QCH /
+   CLKSTOP_OPEN / CLKSTOP, CPUSEQUENCER_OPTION bit 0) and suspends with
+   cpd_state (0x01000000) through psci_set_suspend_override(); the first
+   big core back runs cluster0_on (QCH and CLKSTOP configuration with
+   their status waits, the sequencer bit cleared, the droop detector
+   input back to what the bootloader left). A big-cluster frequency
+   change blocks CPD and wakes the cluster first.
+
+   Counters: cpd_entries, cpd_exits, cpd_wake_timeouts, cpd_freq_wakes.
+
+An earlier attempt without step 1 hung the phone (HANDOFF-CPU.md §9.2):
+the full sequence within seconds, the PSCI cluster state alone about 30 s
+later. This one adds the vendor PMU init, the droop detector step and the
+QCH/CLKSTOP status waits. Untested on the phone.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/soc/samsung/exynos8895-cpupm.c | 359 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 357 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/samsung/exynos8895-cpupm.c b/drivers/soc/samsung/exynos8895-cpupm.c
+index 0eb1243c5..a28719c1f 100644
+--- a/drivers/soc/samsung/exynos8895-cpupm.c
++++ b/drivers/soc/samsung/exynos8895-cpupm.c
+@@ -25,6 +25,20 @@
+  * around core power down; the bootloader leaves them off, so they are
+  * not touched here. Sequences: vendor cal-if pmucal_cpu_exynos8895.h.
+  *
++ * The rest of pmucal_lpm_init (system power options, sequencer
++ * transitions, durations) is compared at boot and applied only with
++ * exynos8895_cpupm.lpm_init=1 (HANDOFF-CPU.md §9.3). PS_HOLD_CONTROL is
++ * left to the bootloader and the power-off driver.
++ *
++ * Big-cluster power down (CPD, HANDOFF-CPU.md §9), off unless enabled at
++ * runtime (exynos8895_cpupm.cpd=1): when the last online big core goes
++ * into core power down with at least cpd_residency_us to sleep, it runs
++ * the vendor cluster0_off sequence and asks the firmware for the cluster
++ * state (cpd_state, vendor 0x01000000) instead of the core state, through
++ * psci_set_suspend_override(). The first big core to come back runs
++ * cluster0_on. A big-cluster frequency change blocks CPD and wakes the
++ * cluster first, as the vendor exynos-powermode.c does.
++ *
+  * Bring-up safety: unless exynos8895_cpupm.idle=1 is on the command line,
+  * the deeper idle states start disabled (as if by the user) on every CPU,
+  * and until that is done the notifier refuses the power down. Enable them
+@@ -33,10 +47,17 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/cpu_pm.h>
++#include <linux/cpufreq.h>
+ #include <linux/cpuidle.h>
++#include <linux/cpumask.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/moduleparam.h>
++#include <linux/psci.h>
++#include <linux/spinlock.h>
++#include <linux/tick.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/printk.h>
+@@ -69,8 +90,161 @@
+ #define PMU_CENTRAL_SEQ_CONFIGURATION	0x0200
+ #define PMU_CENTRAL_SEQ_MIF_CONFIGURATION 0x0240
+ 
++/* PMU: big cluster (cluster 0) power down, vendor cluster0_on/_off */
++#define PMU_CLUSTER_SEQ_STATUS(c)	(0x2484 + 0x20 * (c))
++#define PMU_CPUCL0_SYS_PWR		0x1438
++#define PMU_CPUCL0_QCH			0x1384
++#define PMU_CPUCL0_CLKSTOP_OPEN		0x13f8
++#define PMU_CPUCL0_CLKSTOP		0x14b8
++#define PMU_CPUCL0_QCH_CONFIG		0x3c20
++#define PMU_CPUCL0_QCH_STATUS		0x3c24
++#define PMU_CPUCL0_CLKSTOP_CONFIG	0x45c0
++#define PMU_CPUCL0_CLKSTOP_STATUS	0x45c4
++/* Big cluster droop detector input (DD4_DD_DA_INPUT_0) */
++#define CPUCL0_DD_BASE			0x16841000
++#define CPUCL0_DD_EN			BIT(0)
++#define BIG_CLUSTER			0
++
+ static void __iomem *pmu_base;
+ 
++struct pmu_init {
++	const char *name;
++	u16 off;
++	u32 mask;
++	u32 val;
++};
++
++/*
++ * The PMU part of the vendor pmucal_lpm_init (pmucal_system_exynos8895.h)
++ * that init does not already apply (CPU, non-CPU and L2 options), in the
++ * vendor order. Not here: PS_HOLD_CONTROL (power off), the HCHGEN clock
++ * muxes and BUS_COMPONENT_DRCG_EN (outside the PMU, in blocks that may be
++ * powered off).
++ */
++static const struct pmu_init lpm_init_regs[] = {
++	{ "EMBEDDED_CMU_CPUCL0_SYS_PWR_REG", 0x1438, 0xf, 0x0 },
++	{ "CPU_QCH_EMBEDDED_CMU_CPUCL0", 0x1384, 0x1, 0x1 },
++	{ "CLKSTOP_OPEN_CMU_EMBEDDED_CMU_CPUCL0", 0x13f8, 0x3, 0x3 },
++	{ "CLKSTOP_CMU_EMBEDDED_CMU_CPUCL0", 0x14b8, 0x1, 0x1 },
++	{ "EMBEDDED_CMU_CPUCL1_SYS_PWR_REG", 0x143c, 0xf, 0x0 },
++	{ "CLKSTOP_OPEN_CMU_EMBEDDED_CMU_CPUCL1", 0x13fc, 0x3, 0x0 },
++	{ "TOP_PWR_OPTION", 0x2c48, 0x3, 0x1 },
++	{ "TOP_PWR_MIF_OPTION", 0x2cc8, 0x3, 0x1 },
++	{ "TOP_PWR_APM_OPTION", 0x82c8, 0x3, 0x2 },
++	{ "ABOX_OPTION", 0x4008, 0x3, 0x2 },
++	{ "CAM_OPTION", 0x4028, 0x3, 0x2 },
++	{ "DBG_OPTION", 0x4048, 0x3, 0x2 },
++	{ "DPU0_OPTION", 0x4068, 0x3, 0x2 },
++	{ "DPU1_OPTION", 0x4088, 0x3, 0x2 },
++	{ "DSP_OPTION", 0x40a8, 0x3, 0x2 },
++	{ "G2D_OPTION", 0x40c8, 0x3, 0x2 },
++	{ "EMBEDDED_G3D_OPTION", 0x40e8, 0x1, 0x1 },
++	{ "ISPHQ_OPTION", 0x4108, 0x3, 0x2 },
++	{ "ISPLP_OPTION", 0x4128, 0x3, 0x2 },
++	{ "IVA_OPTION", 0x4148, 0x3, 0x2 },
++	{ "MFC_OPTION", 0x4168, 0x3, 0x2 },
++	{ "VPU_OPTION", 0x4188, 0x3, 0x2 },
++	{ "VTS_OPTION", 0x41a8, 0x3, 0x2 },
++	{ "DCAM_OPTION", 0x5228, 0x3, 0x2 },
++	{ "SRDZ_OPTION", 0x5428, 0x3, 0x2 },
++	{ "MEMORY_TOP_OPTION", 0x2e08, 0x3, 0x2 },
++	{ "MEMORY_ALIVEIRAM_OPTION", 0x2f08, 0x3, 0x2 },
++	{ "MEMORY_MIF_TOP_OPTION", 0x2f28, 0x3, 0x2 },
++	{ "MEMORY_APM_TOP_OPTION", 0x8228, 0x3, 0x2 },
++	{ "MEMORY_ABOX_OPTION", 0x4a08, 0x3, 0x2 },
++	{ "MEMORY_CAM_OPTION", 0x4a28, 0x3, 0x2 },
++	{ "MEMORY_DBG_OPTION", 0x4a48, 0x3, 0x2 },
++	{ "MEMORY_DPU0_OPTION", 0x4a68, 0x3, 0x2 },
++	{ "MEMORY_DPU1_OPTION", 0x4a88, 0x3, 0x2 },
++	{ "MEMORY_DSP_OPTION", 0x4aa8, 0x3, 0x2 },
++	{ "MEMORY_G2D_OPTION", 0x4ac8, 0x3, 0x2 },
++	{ "MEMORY_EMBEDDED_G3D_OPTION", 0x4ae8, 0x3, 0x2 },
++	{ "MEMORY_ISPHQ_OPTION", 0x4b08, 0x3, 0x2 },
++	{ "MEMORY_ISPLP_OPTION", 0x4b28, 0x3, 0x2 },
++	{ "MEMORY_IVA_OPTION", 0x4b48, 0x3, 0x2 },
++	{ "MEMORY_MFC_OPTION", 0x4b68, 0x3, 0x2 },
++	{ "MEMORY_VPU_OPTION", 0x4b88, 0x3, 0x2 },
++	{ "MEMORY_VTS_OPTION", 0x4ba8, 0x3, 0x2 },
++	{ "MEMORY_DCAM_OPTION", 0x52c8, 0x3, 0x2 },
++	{ "MEMORY_SRDZ_OPTION", 0x54c8, 0x3, 0x2 },
++	{ "TCXO_DURATION3", 0x82fc, 0xfffff, 0x658 },
++	{ "EXT_REGULATOR_MIF_DURATION3", 0x363c, 0xfffff, 0xbad },
++	{ "EXT_REGULATOR_DURATION3", 0x361c, 0xfffff, 0x80f },
++	{ "UP_SCHEDULER", 0x0120, 0x3, 0x3 },
++	{ "RESET_LPI_TIMEOUT_ENABLE", 0x0420, 0x1, 0x1 },
++	{ "RESET_LPI_TIMEOUT_DURATION", 0x0420, 0xffff0000, 0x20 << 16 },
++	{ "PAD_RETENTION_MIF_OPTION", 0x3028, BIT(29), 0 },
++	{ "TOP_PWR_OPTION", 0x2c48, 0x3u << 30, 0x3u << 30 },
++	{ "TOP_PWR_MIF_OPTION", 0x2cc8, 0x3u << 30, 0x3u << 30 },
++	{ "SEQ_TRANSITION0", 0x0220, ~0u, 0x80640066 },
++	{ "SEQ_TRANSITION1", 0x0224, ~0u, 0x80690065 },
++	{ "SEQ_TRANSITION2", 0x0228, ~0u, 0x80650080 },
++	{ "SEQ_MIF_TRANSITION0", 0x0260, ~0u, 0x80640066 },
++	{ "SEQ_MIF_TRANSITION1", 0x0264, ~0u, 0x80690065 },
++	{ "SEQ_MIF_TRANSITION2", 0x0268, ~0u, 0x80650080 },
++	{ "SEQ_MIF_TRANSITION3", 0x026c, ~0u, 0x80010003 },
++	{ "PMU_DEBUG", 0x0a00, 0x1, 0x1 },
++	{ "PMU_DEBUG1", 0x0a0c, 0x1, 0x1 },
++	{ "RESET_CMU_MIF_OPTION", 0x2968, 0x1, 0x1 },
++	{ "LOGIC_RESET_MIF_DURATION0", 0x2d90, 0xff << 16, 0x33 << 16 },
++	{ "LOGIC_RESET_APM_DURATION0", 0x8250, 0xff << 16, 0x33 << 16 },
++	{ "CLKSTOP_CMU_MIF_DURATION2", 0x2918, 0xf << 16, 0x1 << 16 },
++	{ "CLKSTOP_CMU_APM_DURATION2", 0x8178, 0xf << 16, 0x1 << 16 },
++};
++
++static void __iomem *dd_base;
++
++static bool lpm_init;
++static void exynos8895_lpm_init(bool apply);
++
++/* boot: exynos8895_cpupm.lpm_init=1; runtime: echo 1 > .../lpm_init (once) */
++static int lpm_init_set(const char *val, const struct kernel_param *kp)
++{
++	bool was = lpm_init;
++	int ret = param_set_bool(val, kp);
++
++	if (ret || !pmu_base)
++		return ret;	/* at boot: init applies it */
++	if (lpm_init && !was)
++		exynos8895_lpm_init(true);
++	lpm_init |= was;	/* cannot be undone */
++	return 0;
++}
++
++static const struct kernel_param_ops lpm_init_ops = {
++	.set = lpm_init_set,
++	.get = param_get_bool,
++};
++module_param_cb(lpm_init, &lpm_init_ops, &lpm_init, 0644);
++MODULE_PARM_DESC(lpm_init, "Apply the rest of the vendor PMU init (pmucal_lpm_init); at boot or by writing 1");
++
++/* CPD */
++static bool cpd;
++module_param(cpd, bool, 0644);
++MODULE_PARM_DESC(cpd, "Big-cluster power down when the last big core idles (default off)");
++
++static unsigned int cpd_residency_us = 3000;
++module_param(cpd_residency_us, uint, 0644);
++MODULE_PARM_DESC(cpd_residency_us, "Minimum expected sleep for CPD (us, vendor 3000)");
++
++static unsigned int cpd_state = 0x01000000;
++module_param(cpd_state, uint, 0644);
++MODULE_PARM_DESC(cpd_state, "PSCI power_state of the cluster (vendor 0x01000000)");
++
++/* counters, read-only */
++static unsigned int cpd_entries, cpd_exits, cpd_wake_timeouts, cpd_freq_wakes;
++module_param(cpd_entries, uint, 0444);
++module_param(cpd_exits, uint, 0444);
++module_param(cpd_wake_timeouts, uint, 0444);
++module_param(cpd_freq_wakes, uint, 0444);
++
++static DEFINE_RAW_SPINLOCK(cpd_lock);
++static struct cpumask big_cpus;		/* logical CPUs of the big cluster */
++static struct cpumask big_idle;		/* big CPUs in core power down */
++static bool cluster_off;		/* cluster0_off applied, not yet back on */
++static bool cpd_blocked;		/* big-cluster frequency change */
++static u32 dd_saved;			/* droop detector input as S-Boot left it */
++
+ static bool idle_at_boot;
+ module_param_named(idle, idle_at_boot, bool, 0444);
+ MODULE_PARM_DESC(idle, "Leave the core power-down idle states enabled at boot");
+@@ -113,6 +287,159 @@ static void exynos8895_init_reg(const char *name, unsigned int off,
+ 		old, readl(pmu_base + off));
+ }
+ 
++/* --- big-cluster power down --- */
++
++/* Vendor cluster0_off. cpd_lock held. */
++static void exynos8895_cluster_off(void)
++{
++	if (dd_base)
++		writel(readl(dd_base) & ~CPUCL0_DD_EN, dd_base);
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_SYS_PWR, 0xf, 0);
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_QCH, 0x1, 0x1);
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_CLKSTOP_OPEN, 0x3, 0x3);
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_CLKSTOP, 0x1, 0x1);
++	exynos8895_rmw(pmu_base + PMU_CLUSTER_SEQ_OPTION(BIG_CLUSTER),
++		       PMU_SEQ_CLUSTER_PWRDN_EN, PMU_SEQ_CLUSTER_PWRDN_EN);
++}
++
++/* Vendor cluster0_on. cpd_lock held, on a big CPU that runs. */
++static void exynos8895_cluster_on(void)
++{
++	u32 v;
++	int t;
++
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_QCH_CONFIG, 0x1, 0x1);
++	t = readl_poll_timeout_atomic(pmu_base + PMU_CPUCL0_QCH_STATUS, v,
++				      v & 0x1, 1, 1000);
++	exynos8895_rmw(pmu_base + PMU_CPUCL0_CLKSTOP_CONFIG, 0x1, 0x1);
++	t |= readl_poll_timeout_atomic(pmu_base + PMU_CPUCL0_CLKSTOP_STATUS, v,
++				       v & 0x1, 1, 1000);
++	if (t)
++		cpd_wake_timeouts++;
++	/* back to what S-Boot left (the vendor sets it to 1) */
++	if (dd_base)
++		writel((readl(dd_base) & ~CPUCL0_DD_EN) | dd_saved, dd_base);
++	exynos8895_rmw(pmu_base + PMU_CLUSTER_SEQ_OPTION(BIG_CLUSTER),
++		       PMU_SEQ_CLUSTER_PWRDN_EN, 0);
++	cpd_exits++;
++}
++
++static void exynos8895_cpd_enter(unsigned int cpu)
++{
++	if (!cpumask_test_cpu(cpu, &big_cpus))
++		return;
++	raw_spin_lock(&cpd_lock);
++	cpumask_set_cpu(cpu, &big_idle);
++	raw_spin_unlock(&cpd_lock);
++}
++
++static void exynos8895_cpd_exit(unsigned int cpu)
++{
++	if (!cpumask_test_cpu(cpu, &big_cpus))
++		return;
++	raw_spin_lock(&cpd_lock);
++	cpumask_clear_cpu(cpu, &big_idle);
++	if (cluster_off) {
++		exynos8895_cluster_on();
++		cluster_off = false;
++	}
++	raw_spin_unlock(&cpd_lock);
++}
++
++/*
++ * psci_cpu_suspend_enter() hook, on the idling CPU after CPU_PM_ENTER: the
++ * last online big core with enough expected sleep turns the cluster off.
++ */
++static u32 exynos8895_cpd_override(u32 state)
++{
++	unsigned int cpu = smp_processor_id();
++	struct cpumask online_big;
++	ktime_t next;
++
++	if (!READ_ONCE(cpd) || !cpumask_test_cpu(cpu, &big_cpus))
++		return state;
++	if (ktime_to_us(tick_nohz_get_sleep_length(&next)) <
++	    READ_ONCE(cpd_residency_us))
++		return state;
++
++	raw_spin_lock(&cpd_lock);
++	cpumask_and(&online_big, &big_cpus, cpu_online_mask);
++	if (!cpd_blocked && !cluster_off &&
++	    cpumask_subset(&online_big, &big_idle)) {
++		exynos8895_cluster_off();
++		cluster_off = true;
++		cpd_entries++;
++		state = READ_ONCE(cpd_state);
++	}
++	raw_spin_unlock(&cpd_lock);
++
++	return state;
++}
++
++static void exynos8895_nop(void *info)
++{
++}
++
++/* Frequency changes of the big cluster: no CPD, and the cluster on first */
++static int exynos8895_cpd_freq_notify(struct notifier_block *nb,
++				      unsigned long val, void *data)
++{
++	struct cpufreq_freqs *freq = data;
++	unsigned int cpu;
++	bool off;
++
++	if (!cpumask_intersects(freq->policy->related_cpus, &big_cpus))
++		return NOTIFY_OK;
++
++	switch (val) {
++	case CPUFREQ_PRECHANGE:
++		raw_spin_lock_irq(&cpd_lock);
++		cpd_blocked = true;
++		off = cluster_off;
++		raw_spin_unlock_irq(&cpd_lock);
++		if (off) {
++			cpd_freq_wakes++;
++			cpu = cpumask_any_and(&big_cpus, cpu_online_mask);
++			if (cpu < nr_cpu_ids)
++				smp_call_function_single(cpu, exynos8895_nop,
++							 NULL, 1);
++		}
++		break;
++	case CPUFREQ_POSTCHANGE:
++		raw_spin_lock_irq(&cpd_lock);
++		cpd_blocked = false;
++		raw_spin_unlock_irq(&cpd_lock);
++		break;
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block exynos8895_cpd_freq_nb = {
++	.notifier_call = exynos8895_cpd_freq_notify,
++};
++
++static void exynos8895_lpm_init(bool apply)
++{
++	unsigned int i, diff = 0;
++
++	for (i = 0; i < ARRAY_SIZE(lpm_init_regs); i++) {
++		const struct pmu_init *r = &lpm_init_regs[i];
++		u32 now = readl(pmu_base + r->off);
++
++		if ((now & r->mask) == (r->val & r->mask))
++			continue;
++		diff++;
++		if (apply)
++			exynos8895_init_reg(r->name, r->off, r->mask, r->val);
++		else
++			pr_info("exynos8895-cpupm: lpm %s (0x%04x) 0x%08x, vendor 0x%08x in 0x%08x\n",
++				r->name, r->off, now, r->val, r->mask);
++	}
++	pr_info("exynos8895-cpupm: %u of %zu vendor lpm_init PMU values differed%s\n",
++		diff, ARRAY_SIZE(lpm_init_regs),
++		apply ? ", applied" : " (write 1 to exynos8895_cpupm's lpm_init to apply)");
++}
++
+ static int exynos8895_cpu_pm_notify(struct notifier_block *nb,
+ 				    unsigned long action, void *data)
+ {
+@@ -123,10 +450,12 @@ static int exynos8895_cpu_pm_notify(struct notifier_block *nb,
+ 		if (!READ_ONCE(power_down_allowed))
+ 			return NOTIFY_BAD;
+ 		exynos8895_cpu_power_down(n);
++		exynos8895_cpd_enter(smp_processor_id());
+ 		break;
+ 	case CPU_PM_ENTER_FAILED:
+ 	case CPU_PM_EXIT:
+ 		exynos8895_cpu_power_up(n);
++		exynos8895_cpd_exit(smp_processor_id());
+ 		break;
+ 	}
+ 
+@@ -172,21 +501,37 @@ static int __init exynos8895_cpupm_init(void)
+ 		exynos8895_init_reg("cpu option", PMU_CPU_OPTION(c),
+ 				    PMU_CPU_OPTION_CLEAR, PMU_CPU_OPTION_SET);
+ 
++	exynos8895_lpm_init(lpm_init);
++
+ 	for_each_possible_cpu(cpu) {
+ 		unsigned int n = exynos8895_phycpu(cpu);
+ 
++		if (n >> 2 == BIG_CLUSTER)
++			cpumask_set_cpu(cpu, &big_cpus);
+ 		pr_info("exynos8895-cpupm: cpu%u = core %u, config 0x%x status 0x%x\n",
+ 			cpu, n, readl(pmu_base + PMU_CPU_CONFIGURATION(n)),
+ 			readl(pmu_base + PMU_CPU_STATUS(n)));
+ 	}
+ 
++	dd_base = ioremap(CPUCL0_DD_BASE, 4);
++	if (dd_base) {
++		dd_saved = readl(dd_base) & CPUCL0_DD_EN;
++		pr_info("exynos8895-cpupm: big droop detector input 0x%08x, CPD %s (exynos8895_cpupm.cpd)\n",
++			readl(dd_base), cpd ? "on" : "off");
++	}
++
+ 	WRITE_ONCE(power_down_allowed, idle_at_boot);
+ 
+ 	ret = cpu_pm_register_notifier(&exynos8895_cpu_pm_nb);
+-	if (ret)
++	if (ret) {
+ 		iounmap(pmu_base);
++		return ret;
++	}
++
++	if (IS_ENABLED(CONFIG_ARM_PSCI_CPUIDLE))
++		psci_set_suspend_override(exynos8895_cpd_override);
+ 
+-	return ret;
++	return 0;
+ }
+ /* Before cpuidle-psci registers its states (device_initcall) */
+ arch_initcall(exynos8895_cpupm_init);
+@@ -217,3 +562,13 @@ static int __init exynos8895_cpupm_idle_off(void)
+ 	return 0;
+ }
+ late_initcall(exynos8895_cpupm_idle_off);
++
++/* cpufreq notifiers need the cpufreq core (core_initcall) */
++static int __init exynos8895_cpupm_freq_init(void)
++{
++	if (!pmu_base)
++		return 0;
++	return cpufreq_register_notifier(&exynos8895_cpd_freq_nb,
++					 CPUFREQ_TRANSITION_NOTIFIER);
++}
++subsys_initcall(exynos8895_cpupm_freq_init);
