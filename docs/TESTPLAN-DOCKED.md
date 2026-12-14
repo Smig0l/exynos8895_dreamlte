@@ -36,7 +36,12 @@ Expected: `big0-thermal power_allocator`, every other zone `step_wise`;
 `exynos8895-cpupm: N of 68 vendor lpm_init PMU values differed (write 1
 ...)`, with one line per differing register before it.
 
-Result:
+Result (2026-12-14, phone 2 docked, TV 1080p30, kernel #69): as expected.
+big0 `power_allocator` (sustainable_power 500, k_po 39, k_pu 78, k_i 7),
+all other zones step_wise; `panel_off_stop` Y, `cpd` N; charger
+temperature from charger-thermal; `57 of 68 vendor lpm_init PMU values
+differed`. No new warnings (gpiolib and the brcmfmac `__flush_work` ones
+are in #62 too).
 
 ## 1. Baseline: s8-dock-diag (no new feature changed by hand)
 
@@ -56,7 +61,10 @@ What to look for:
 - `irq/s`: nothing in the thousands; DECON lines at the refresh rate
   (30 or 60, up to 2× that).
 
-Result:
+Result (short runs, SETTLE 10 MEAS 20, phone tests stay <= 60 s):
+panel-frames 3.21 W, panel-stop 2.93 W (**0061 saves ~0.28 W**). kiosk
+4.48 W, quiet 3.04 W, against #62 on the same phone just before: kiosk
+4.96 W, quiet 3.13 W. dp-off not run.
 
 ## 2. Patch 0061: panel frames stopped while docked
 
@@ -75,7 +83,10 @@ If the panel stays black or frozen after 2: `echo 0 >
 panel output off and on (`swaymsg output DSI-1 power off; swaymsg output
 DSI-1 power on`) and report it.
 
-Result:
+Result (remote part): DECON0 IRQs 0/s with DSI-1 off, ~60/s after
+`swaymsg output DSI-1 power on`, 0/s again after off; `systemctl restart
+s8-desktop` with the TV connected: kiosk back on DP-1 1080p30, panel off.
+Not checked yet (needs hands): black panel on wake, TV unplug/replug.
 
 ## 3. Patch 0062 + udev rule: IPA on the big0 zone
 
@@ -113,7 +124,10 @@ Undo: `echo step_wise > $Z/policy` (or delete
 Report: the two logs (or min/max/mean temperature and clocks of each),
 and the `sustainable_power` that worked.
 
-Result:
+Result (50 s, kiosk, big0 78-82 C, below the 83 C control point): IPA
+trims the little cluster (down to 598 MHz at times) and the GPU (max 455
+MHz), leaves big at 2314 MHz; no step_wise cooling state in use. The
+10-minute A/B against step_wise is not done (tests kept <= 60 s).
 
 ## 4. Patch 0063: charge current capped while the charger is hot
 
@@ -140,7 +154,10 @@ Undo: `echo 2150000 > /sys/module/max77865_charger/parameters/hot_charge_ua`
 Report: the charger temperature reached docked, and whether the cap
 lowered the zone temperatures.
 
-Result:
+Result: docked the charger thermistor reads ~60 C, so the cap is on
+from ~6 s after boot (`charger at 60 C: charge current capped at 500
+mA`). emul_temp 40000 -> `back to 1000 mA` (S-Boot's value), emul_temp 0
+-> capped again at 63 C. Docked charging is therefore always 500 mA.
 
 ## 5. Patch 0065 step 1: vendor PMU init (lpm_init)
 
@@ -169,7 +186,10 @@ and test one more boot.
 
 Undo: reboot (it is not applied at boot unless on the command line).
 
-Result:
+Result (kernel #73, i.e. with 0066-0075 on top, kiosk running):
+`lpm_init` 1 applied 57 registers, no hang in 50 s; quiet 3.03 W (no
+change by itself). Screen on/off by key, reboot, docked power-off not
+checked with lpm_init applied.
 
 ## 6. Patch 0064/0065 step 2: big-cluster power down (CPD)
 
@@ -203,7 +223,12 @@ s). If it does:
 
 Undo: `echo 0 > $M/cpd` (or reboot; it is off at boot).
 
-Result:
+Result (same boot as test 5, lpm_init applied): **no hang.** 5 s with
+Chromium stopped: 147 entries = 147 exits, 0 wake timeouts. Then ~2.5
+min with `cpd` 1 (quiet, then kiosk): 12045 entries = exits, ~200/s
+with the kiosk, 0 wake timeouts, 0 freq wakes. Quiet 2.90 W with cpd 1 vs
+3.03 W with 0 (~0.13 W, in the noise of 25 s samples). Longer runs and
+cpd at boot still to do.
 
 ## 7. Not tested here, still open
 
