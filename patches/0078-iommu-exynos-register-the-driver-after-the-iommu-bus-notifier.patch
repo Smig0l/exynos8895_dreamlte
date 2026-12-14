@@ -1,0 +1,46 @@
+iommu/exynos: register the driver after the IOMMU bus notifier
+
+exynos_iommu_init() runs at core_initcall, so the SysMMUs probe while the
+DT is being populated (arch_initcall_sync) and register before
+iommu_subsys_init() (subsys_initcall) has installed the bus notifier that
+probes devices as they are added. A master created after the SysMMUs but
+before the notifier existed is then probed by neither path: the
+registration's bus_iommu_probe() ran before the master existed, and its
+BUS_NOTIFY_ADD_DEVICE came before the notifier. Its IOMMU probe only
+happens from dma_configure() at driver bind, which warns:
+
+  exynos8895-decon 12860000.display-controller: late IOMMU probe at driver bind, something fishy here!
+  WARNING: drivers/iommu/iommu.c:654 at __iommu_probe_device+0x1c8/0x4c0
+
+Seen on Exynos 8895, whose display node is a root-level node populated
+right after the soc bus with its SysMMUs (logged: SysMMUs registered at
+0.062 s, the notifier at 0.076 s, no add-device probe for the display).
+
+Register the driver at subsys_initcall_sync instead. The SysMMU devices
+already exist then and probe at once, and their registration probes every
+master that has been added; masters added later go through the notifier.
+Masters' drivers bind at device_initcall or later, after the SysMMUs.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/iommu/exynos-iommu.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/exynos-iommu.c b/drivers/iommu/exynos-iommu.c
+index 7c337ba96a011..4c5979a3d7f70 100644
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -1557,4 +1557,12 @@ static int __init exynos_iommu_init(void)
+ 	kmem_cache_destroy(lv2table_kmem_cache);
+ 	return ret;
+ }
+-core_initcall(exynos_iommu_init);
++/*
++ * After iommu_subsys_init() (subsys_initcall) has installed the bus notifier
++ * that probes devices as they are added. At core_initcall the SysMMUs
++ * probed while the DT was populated, so a master created after them but
++ * before the notifier existed was probed by neither path and only at its
++ * driver bind ("late IOMMU probe at driver bind"). The SysMMU devices exist
++ * by now; their registration probes every master already added.
++ */
++subsys_initcall_sync(exynos_iommu_init);

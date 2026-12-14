@@ -12,6 +12,9 @@ mkdir -p $P/out
 aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-displayd $P/scripts/rootfs-files/s8-displayd.c
 # Notification LED daemon (battery state colours, like Android)
 aarch64-linux-gnu-gcc -O2 -Wall -static -o $P/out/s8-ledd $P/scripts/rootfs-files/s8-ledd.c
+# LD_PRELOAD for the kiosk's Chromium: LINEAR window buffers, so sway can
+# scan them out directly (TESTPLAN-SCANOUT.md). Needs glibc >= 2.38 (trixie 2.41)
+aarch64-linux-gnu-gcc -O2 -Wall -shared -fPIC -o $P/out/s8-gbm-linear.so $P/scripts/rootfs-files/s8-gbm-linear.c -ldl
 
 # GPU userspace (HANDOFF-GPU.md §5): the Exynos8895 G71 reports product
 # ID 0x60a0, which Mesa <= 25.2 (trixie has 25.0) does not match: take Mesa
@@ -51,7 +54,7 @@ mmdebstrap --arch=arm64 --variant=minbase \
 	--customize-hook="install -m755 $P/out/s8-ledd \"\$1/usr/local/sbin/\" && cp $P/scripts/rootfs-files/s8-ledd.service \"\$1/etc/systemd/system/\" && chroot \"\$1\" systemctl enable s8-ledd.service" \
 	--customize-hook="cp $P/scripts/rootfs-files/90-s8-charge-limit.rules $P/scripts/rootfs-files/90-s8-thermal.rules \"\$1/etc/udev/rules.d/\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/70-usb-ethernet.network \"\$1/etc/systemd/network/\"" \
-	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-kiosk $P/scripts/rootfs-files/s8-kiosk-login $P/scripts/rootfs-files/s8-panel-auto $P/scripts/rootfs-files/s8-dock-diag $P/scripts/rootfs-files/s8-sleep-test $P/scripts/rootfs-files/s8-crashlog \"\$1/usr/local/bin/\" && install -d -m700 \"\$1/etc/s8-kiosk\" && printf \"URL=\\\\nEMAIL=\\\\nPASSWORD=\\\\n\" > \"\$1/etc/s8-kiosk/credentials\" && chmod 600 \"\$1/etc/s8-kiosk/credentials\" && install -Dm644 $P/scripts/rootfs-files/s8-kiosk.conf \"\$1/etc/s8/kiosk.conf\"" \
+	--customize-hook="install -m755 $P/scripts/rootfs-files/s8-kiosk $P/scripts/rootfs-files/s8-kiosk-login $P/scripts/rootfs-files/s8-panel-auto $P/scripts/rootfs-files/s8-dock-diag $P/scripts/rootfs-files/s8-sleep-test $P/scripts/rootfs-files/s8-crashlog \"\$1/usr/local/bin/\" && install -Dm755 $P/out/s8-gbm-linear.so \"\$1/usr/local/lib/s8-gbm-linear.so\" && install -d -m700 \"\$1/etc/s8-kiosk\" && printf \"URL=\\\\nEMAIL=\\\\nPASSWORD=\\\\n\" > \"\$1/etc/s8-kiosk/credentials\" && chmod 600 \"\$1/etc/s8-kiosk/credentials\" && install -Dm644 $P/scripts/rootfs-files/s8-kiosk.conf \"\$1/etc/s8/kiosk.conf\"" \
 	--customize-hook="cp $P/scripts/rootfs-files/60-wlan.network \"\$1/etc/systemd/network/\" && install -m600 $P/scripts/rootfs-files/wpa_supplicant-wlp1s0.conf \"\$1/etc/wpa_supplicant/\" && chroot \"\$1\" systemctl enable wpa_supplicant@wlp1s0.service" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports $MESA" \
 	--customize-hook="chroot \"\$1\" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DESKTOP" \

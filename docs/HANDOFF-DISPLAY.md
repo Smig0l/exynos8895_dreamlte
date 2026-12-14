@@ -146,6 +146,35 @@ To get it: source crop (and pitch) support in the plane (src-x/y/w/h into
 the DPP/IDMA), plus an output size the window matches (scale 4, or a
 mode/scale that divides evenly).
 
+**Patches 0076-0077 (2026-12-14, tested on phone 2; TESTPLAN-SCANOUT.md).**
+Sysmmus translate, panel and DP (up to 4K30) run with 0 underruns, no
+faults. With `s8-gbm-linear.so` (Chromium's window buffers LINEAR, preloaded
+by s8-kiosk) sway scans Chromium out directly: 0 GPU time for sway, about
+0.1 W less docked. 0078 fixes the late-IOMMU-probe WARN
+(TESTPLAN-SCANOUT.md).
+A fourth blocker was the real one: the DPU read physical addresses (all
+three DPU sysmmus in bypass), and Chromium's buffers are Panfrost shmem
+pages scattered in RAM, so 0047 refused every import and wlroots fell
+back to composition before any size check. Now:
+
+- **SysMMU DPU1** (G0, panel) and **DPU2** (G1, DisplayPort) are
+  described (`iommus` on the display node, mainline `exynos-iommu`, v7.0
+  non-VM layout) and translate once the display device is runtime-active.
+  Every buffer maps contiguously into a 32-bit IOVA space. S-Boot's
+  framebuffer (0xcc000000, scanned out at boot and while the panel is off)
+  is mapped 1:1 via `iommu-addresses`. Undo: `iommu.passthrough=1`.
+- **Source crop in the IDMA** (vendor `dpp_reg_set_size`): `SRC_OFFSET`
+  x [12:0] / y [28:16], `SRC_SIZE` = whole buffer (stride in pixels ×
+  height), `IMG_SIZE` and `DPP_IMG_SIZE` = shown part, base = buffer start.
+  Limits: buffer ≤ 65534 × 8190, offset ≤ 8191, shown 16-4096. Only VGF0/1
+  scale, so the cropped size must still equal the output size.
+- Not done: the vendor's per-channel TLB prefetch (`sysmmu,tlb_property`,
+  PREFETCH_PREDICTION on G0/G1); add it if 4K30 underruns appear. A SysMMU
+  fault panics (mainline behaviour); the panic and fault address end up in
+  ramoops.
+- On the panel the scale-3 size mismatch (point 1) still applies; docked
+  (DP-1 at scale 1) it does not.
+
 ## Brightness and on/off over the S-Boot DSIM (patches 0011, 0012)
 
 DECON keeps sending frames, and the DSIM accepts SFR packets in between, so
@@ -307,7 +336,7 @@ USB link (usb0) is in HANDOFF-UFS.md.
   levels, which need the vendor gamma computation from MTP.
 - Brightness 0 is the dimmest level (AOR 0x0B80), not off; use `bl_power`.
 - No suspend: "display off" saves the panel's power only.
-- Direct scanout needs source crop in the plane (see above).
+- Direct scanout: patches 0076-0077 (see above), untested.
 - Power off without a charger: not tested yet.
 - The halted "off" state while charging busy-waits on one CPU (the others
   are stopped).

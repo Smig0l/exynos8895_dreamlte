@@ -1,0 +1,92 @@
+arm64: dts: exynos8895: DPU sysmmus in front of the display DMA
+
+SysMMU v7.0 DPU0/1/2 at 0x12900000/0x12910000/0x12920000 (SPI
+152/155/158), from the vendor DT: G0 (panel) and VG0 behind DPU1, G1
+(DisplayPort), VG1 and the writeback DMA behind DPU2, VGF0/VGF1 behind
+DPU0. S-Boot leaves them in bypass. There is no CMU_DPU0 clock driver:
+the gates GATE_SYSMMU_DPUD0-2 stay on as S-Boot left them, and oscclk
+stands in for the required clock.
+
+dreamlte: the display node uses DPU1 and DPU2. S-Boot's framebuffer,
+which DECON0 scans out from boot and whenever the panel output is off,
+is mapped 1:1 in the display's IOVA space (iommu-addresses), so the
+panel never reads an unmapped address once the sysmmus translate.
+
+iommu.passthrough=1 on the command line keeps them in bypass.
+
+Assisted-by: Claude (Anthropic)
+---
+ .../boot/dts/exynos/exynos8895-dreamlte.dts   |  7 ++++
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi    | 34 +++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 5ac090170405d..678bf2b783ae5 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -137,6 +137,11 @@ ramoops@92000000 {
+ 		cont_splash_mem: framebuffer@cc000000 {
+ 			reg = <0 0xcc000000 (1440 * 2960 * 4)>;
+ 			no-map;
++			/*
++			 * DECON0 scans this out from boot; keep it at the same
++			 * address once the DPU sysmmus translate.
++			 */
++			iommu-addresses = <&display 0x0 0xcc000000 (1440 * 2960 * 4)>;
+ 		};
+ 	};
+ 
+@@ -225,6 +230,8 @@ display: display-controller@12860000 {
+ 		samsung,pmu-syscon = <&pmu_system_controller>;
+ 		samsung,acpm-ipc = <&acpm_ipc>;
+ 		memory-region = <&cont_splash_mem>;
++		/* G0 (panel) behind DPU1, G1 (DisplayPort) behind DPU2 */
++		iommus = <&sysmmu_dpu1>, <&sysmmu_dpu2>;
+ 	};
+ 
+ 	/* TODO: Remove once PMIC is implemented  */
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 93d6bad58aeb9..ed88774e547be 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -2006,6 +2006,40 @@ mmc: mmc@11500000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * DPU sysmmus (v7.0). S-Boot leaves them in bypass; the vendor
++		 * DT puts DMA channels G0 and VG0 behind DPU1, G1, VG1 and the
++		 * writeback DMA behind DPU2, VGF0/VGF1 behind DPU0. There is no
++		 * CMU_DPU0 clock driver yet: the gates (GATE_SYSMMU_DPUD0-2)
++		 * stay as S-Boot set them, on, and oscclk stands in for them.
++		 */
++		sysmmu_dpu0: iommu@12900000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x12900000 0x3000>;
++			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&oscclk>;
++			clock-names = "sysmmu";
++			#iommu-cells = <0>;
++		};
++
++		sysmmu_dpu1: iommu@12910000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x12910000 0x3000>;
++			interrupts = <GIC_SPI 155 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&oscclk>;
++			clock-names = "sysmmu";
++			#iommu-cells = <0>;
++		};
++
++		sysmmu_dpu2: iommu@12920000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x12920000 0x3000>;
++			interrupts = <GIC_SPI 158 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&oscclk>;
++			clock-names = "sysmmu";
++			#iommu-cells = <0>;
++		};
++
+ 		gpu: gpu@13900000 {
+ 			compatible = "samsung,exynos8895-mali", "arm,mali-bifrost";
+ 			reg = <0x13900000 0x5000>;

@@ -668,6 +668,25 @@ hand: `echo 1794000000 > /sys/class/devfreq/bus-mif/min_freq`.
   `samsung,exynos-ppmu-v2`, addresses from the vendor `um_list`) is the proper
   fix if it comes back.
 - MIF sometimes sits at 676 rather than 421 while quiet (phone 1): not chased.
+- **Traffic-driven MIF (2026-12-14 study): no counters to read yet.** The
+  vendor dreamlte kernel does *not* scale MIF from memory traffic:
+  `CONFIG_EXYNOS_WD_DVFS` (the PPMU load path in `exynos8895_bus_mif.c` /
+  `governor_simpleinteractive.c`) and `CONFIG_EXYNOS_BCM` are off; MIF is
+  the max of PM QoS floors (CPU constraint table, GPU `gpu_dvfs_table`
+  column 5, DECON/BTS bandwidth, DP ≥ 148.5 MHz pixel clock → 1352 MHz,
+  ≥ 533 MHz → 1540 MHz, a 1794 MHz boot floor for 40 s), plus requests the
+  APM firmware sends on ACPM channel 5 (`acpm_noti_mif_callback`, trigger
+  unknown). The vendor tree has **no PPMU/BCM base addresses for 8895**
+  (no `um_list`, no nodes; `exynos-bcm.c` takes them from a firmware blob).
+  The counter IPs exist: BCMPPC_DVFS / BCMPPC_DEBUG gates in CMU_MIF0-3
+  (0x16000000 + 0x201c etc.), BCM_CPUCL0/1, BCM_G3D0-3 in CMU_CORE, BCM_DPUD0-2
+  in CMU_DPU0, all PPMU v2 register layout in the vendor driver (PMNC 0x04,
+  CNTENS 0x08, PMCNT0-3 0x34-0x44, CCNT 0x48, EV0-3 0x200-0x20c; events
+  0x0/0x1 read/write active, 0x4/0x5 read/write data). The DVFS plugin
+  firmware holds no CMU_MIF/BCM addresses either (no literals, no MOVT).
+  A PPMU-driven `exynos-bus` (mainline `samsung,exynos-ppmu-v2` +
+  simple_ondemand, CPU/GPU tables kept as floors) needs those addresses
+  found on the hardware first.
 - Not done: 208/286 MHz levels, INT/DISP scaling, a stability run of hours.
 
 ### 7.6 Clock gating (P3 / K8)
@@ -745,7 +764,7 @@ P5 = K4.)
 | K6 | Thermal IPA | written (0062 + udev rule): big0 zone, big + little + GPU as actors (§5.4); untested, `sustainable_power` to tune |
 | K7 | System idle (SICD) / s2idle | s2idle written (0069-0072), untested; SICD deferred, no gain docked (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
-| K9 | Direct scanout of a fullscreen client | not happening (§8.4) |
+| K9 | Direct scanout of a fullscreen client | **done docked** (0076-0078 + `s8-gbm-linear.so`): sway's GPU time 1.5 s/10 s → 0, kiosk 4.75 → 4.62-4.66 W (TESTPLAN-SCANOUT.md). Panel (scale 3) not checked |
 | K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
 
 ### 8.4 K9: why sway composites every frame

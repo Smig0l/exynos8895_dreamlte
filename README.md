@@ -20,7 +20,7 @@ top of clean upstream checkouts.
 | Thermal (TMU) | ✅ works | Multi-probe TMU driver (patch 0031): 13 probes, two-point trim, read-only. Zones big/little/GPU/ISP with step_wise throttling, critical power off at 110/115 °C (patch 0033). Four big cores under full load settle at 2002–2158 MHz, core probes ≤ 105 °C. Power allocator (IPA) on big0 written (0062), untested. HANDOFF-CPU.md §5 |
 | Scheduler (EAS) | ✅ works | `capacity-dmips-mhz` M2 1024 / A53 601 (CoreMark on the phone), `dynamic-power-coefficient` 131 / 24 (patch 0032). HANDOFF-CPU.md §4 |
 | **Power domains, memory bus (MIF) scaling** | ✅ works (short tests) | The 12 power domains of unused blocks (camera/ISP chain, DSP, G2D, MFC, VPU, audio, IVA, VTS) are off at boot (patches 0048, 0054–0055). MIF devfreq through ACPM 421–1794 MHz, follows the CPUs and the GPU, rate limited (patches 0049–0053, 0056–0057). HANDOFF-CPU.md §7 |
-| **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041) on S-Boot's DECON0/DSIM pipeline: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). `exynos8895_decon.enable=0` brings simpledrm back. [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
+| **Display** | ✅ works, zero copy | KMS driver `exynos8895` (patches 0040–0041; DPU sysmmus + source crop for direct scanout 0076–0077) on S-Boot's DECON0/DSIM pipeline: page flips repoint the DPU DMA at the GPU's buffer, vblank from the DECON frame IRQs (60 Hz). `exynos8895_decon.enable=0` brings simpledrm back. [HANDOFF-DISPLAY.md](docs/HANDOFF-DISPLAY.md) |
 | **Brightness + display on/off** | ✅ works | `/sys/class/backlight/panel` (patch 0011): DCS over the DSIM S-Boot left running. See [Screen and buttons](#screen-and-buttons) |
 | **HDMI / DisplayPort over USB-C** | ✅ works | DP alt mode (patches 0024–0026, 0043, 0046) and a DP KMS output `DP-1` on DECON2 (0042, 0044–0045, 0047): up to 4K30 or 1080p120 on 2 lanes next to USB 3. [HANDOFF-HDMI.md](docs/HANDOFF-HDMI.md) |
 | Touchscreen | ✅ works | s6sy761. After a warm reboot it sometimes missed its boot event; patch 0039 resets it then |
@@ -63,6 +63,7 @@ facts, what failed and why, open items.
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Mali-G71 with Panfrost (0036–0038), fused-off shader cores, Mesa GL/Vulkan, sway on the GPU, power; MFC v11 hardware video study |
 | [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md) | Ordered phone tests for the docked heat work (0061–0065, `s8-dock-diag`, IPA, charger cap, PMU init, CPD), each with how to undo it |
 | [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md) | Phone tests for the GPU power domain (0066–0068) and s2idle (0069–0072, `s8-sleep-test`), each with how to undo it |
+| [TESTPLAN-SCANOUT.md](docs/TESTPLAN-SCANOUT.md) | Phone tests for direct scanout through the DPU sysmmus with IDMA source crop (0076–0078) and the kiosk's `s8-gbm-linear.so`, with how to undo it |
 | [TESTPLAN-CRASHLOG.md](docs/TESTPLAN-CRASHLOG.md) | Phone tests and results for the watchdog, lockup panics, ramoops and which memory survives a reset (0073–0075, uniLoader 0002, `s8-crashlog`) |
 
 ## Next goals
@@ -96,8 +97,10 @@ devfreq and unused power domains, GPU with sway. What is still open:
    K7 deferred (no gain docked). Open: idle long run, docked (K2), big-cluster power down
    (K3, §9), GPU domain off (K4), the power-allocator thermal governor
    (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
-   (K8), direct scanout of fullscreen clients (K9: needs source crop in the
-   DECON plane).
+   (K8), direct scanout of fullscreen clients (K9: done docked, 0076–0078
+   + `s8-gbm-linear.so` in the kiosk, see
+   [TESTPLAN-SCANOUT.md](docs/TESTPLAN-SCANOUT.md)), MIF from measured
+   traffic (needs the BCM/PPMU addresses, HANDOFF-CPU.md §7.5).
 3. **Display, full path.** DECON/DSIM initialised by Linux plus an S6E3HA6
    panel driver (mainline has neither): the panel's full brightness range
    and stopping DECON while the panel sleeps. HANDOFF-DISPLAY.md.
@@ -817,6 +820,14 @@ mode` in `kiosk.conf`, overriding the settings applet). Chromium draws once
 per display refresh, so 30 Hz is its frame cap (it has no setting of its
 own). Chromium runs on **all cores** (`S8_KIOSK_CPUS` in
 `/etc/default/s8-kiosk`, e.g. `0,5-7` for the four little A53 cores only).
+
+**Direct scanout.** `s8-kiosk` preloads `/usr/local/lib/s8-gbm-linear.so`
+into Chromium: its window buffers are allocated LINEAR instead of
+Panfrost's AFBC/tiled layouts, so sway hands them straight to the TV plane
+instead of compositing every frame on the GPU (with the DPU sysmmus,
+patches 0076–0078). sway's GPU time drops to zero, about 0.1 W docked.
+`S8_KIOSK_LINEAR=0` in `/etc/default/s8-kiosk` turns it off.
+[TESTPLAN-SCANOUT.md](docs/TESTPLAN-SCANOUT.md).
 
 Measured 2026-12-09 on phone 2 (battery power with the charger held off,
 "page fps" = `requestAnimationFrame` rate of the page through DevTools,

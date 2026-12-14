@@ -1,0 +1,411 @@
+drm: exynos8895: scan out through the DPU sysmmus, with source crop
+
+Two things kept the compositor from scanning a fullscreen client out
+directly; sway composited it on the GPU every frame instead.
+
+The DPU DMA read physical addresses (sysmmus in bypass), so only
+physically contiguous buffers below 4 GiB could be scanned out, and
+imports of Panfrost's shmem buffers were refused (0047). With the DPU
+sysmmus described in DT (iommus), the IOMMU core attaches them to a DMA
+domain before probe, but they stay in bypass until runtime-resumed. Keep
+the display device runtime-active: its device links resume the sysmmus,
+which then translate, and every buffer, ours and imported, is contiguous
+in a 32-bit IOVA space. Imports then map for our device as they are; the
+faux import device of 0047 is kept for the case without translation (no
+iommus, or iommu.passthrough=1). S-Boot's framebuffer, scanned out from
+boot, stays at the same address through iommu-addresses in its
+memory-region (DT patch).
+
+Clients such as Chromium also render into buffers larger than their
+window and crop them with a viewport. Program the crop into the IDMA as
+the vendor dpp_reg_set_size does: SRC_OFFSET = source x/y, SRC_SIZE =
+the whole buffer (stride in pixels x height), IMG_SIZE = the shown
+part, base address = start of the buffer. Before, the offset went into
+the base address and SRC_SIZE described only the shown part. Check the
+vendor limits (buffer up to 65534 x 8190, offset up to 8191, shown size
+16-4096) and refuse sub-pixel source offsets. No scaling, as before.
+
+Add XBGR8888 and ABGR8888 (IDMA format 5; the vendor's DPP format names
+follow the DRM ones, XRGB8888 is 4): GLES renders RGBA, and Chromium's
+buffers are ABGR8888, so sway's scanout tries failed on the format.
+
+Log the first cropped scanout of each CRTC, to see on the phone when a
+client buffer is scanned out directly.
+
+Assisted-by: Claude (Anthropic)
+---
+ drivers/gpu/drm/exynos8895/exynos8895_drv.h |   5 +-
+ drivers/gpu/drm/exynos8895/exynos8895_kms.c | 212 +++++++++++++++-----
+ 2 files changed, 167 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_drv.h b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+index 21228e24ea486..6a1c151c6b512 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_drv.h
++++ b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+@@ -44,6 +44,7 @@ struct e8895_pipe {
+ 	struct hrtimer flip_timer;
+ 
+ 	bool logged_flip;
++	bool logged_crop;
+ 	bool stopped;		/* panel: TE trigger masked while off */
+ 	unsigned int underruns;
+ };
+@@ -96,7 +97,9 @@ struct e8895_drm {
+ 	void __iomem *cmu_dpu1;
+ 	struct e8895_dp *dp;
+ 
+-	/* maps imported (PRIME) buffers without the 4 GiB limit, see probe */
++	/* the planes read through the DPU sysmmus (IOVA), see probe */
++	bool iommu;
++	/* without them: maps imported (PRIME) buffers without the 4 GiB limit */
+ 	struct faux_device *import_dev;
+ };
+ 
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_kms.c b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+index 3a9f82a181bc4..1d3eca2829115 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_kms.c
++++ b/drivers/gpu/drm/exynos8895/exynos8895_kms.c
+@@ -32,12 +32,14 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
++#include <linux/iommu.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+@@ -152,12 +154,15 @@
+ #define  IDMA_IC_MAX_64			(0x40 << 19)
+ #define  IDMA_IMG_FORMAT_MASK		GENMASK(15, 11)
+ #define  IDMA_IMG_FORMAT_XRGB8888	4
++#define  IDMA_IMG_FORMAT_XBGR8888	5
+ #define IDMA_OUT_CON			0x000c
+ #define  IDMA_OUT_FRAME_ALPHA_FF	(0xffu << 24)
+ #define IDMA_SRC_SIZE			0x0010
+ #define  IDMA_SRC_HEIGHT(v)		((v) << 16)
+ #define  IDMA_SRC_WIDTH(v)		((v) << 0)
+ #define IDMA_SRC_OFFSET			0x0014
++#define  IDMA_SRC_OFFSET_Y(v)		((v) << 16)
++#define  IDMA_SRC_OFFSET_X(v)		((v) << 0)
+ #define IDMA_IMG_SIZE			0x0018
+ #define  IDMA_IMG_HEIGHT(v)		((v) << 16)
+ #define  IDMA_IMG_WIDTH(v)		((v) << 0)
+@@ -260,18 +265,57 @@ static void wrm(void __iomem *base, u32 reg, u32 val, u32 mask)
+ 	writel((readl(base + reg) & ~mask) | (val & mask), base + reg);
+ }
+ 
++/*
++ * What one IDMA channel reads: a buffer of fb_w (the stride, in pixels) x
++ * fb_h at addr, of which the w x h rectangle at x/y is shown. The IDMA
++ * applies the offset itself (vendor dpp_reg_set_size), so addr is the
++ * start of the buffer.
++ */
++struct e8895_scan {
++	u32 addr;
++	u32 format;	/* IDMA_IMG_FORMAT_* */
++	u32 fb_w, fb_h;
++	u32 x, y, w, h;
++};
++
++/* IDMA source limits (vendor dpp.h, regs-dpp.h field widths) */
++#define IDMA_SRC_W_MAX		65534
++#define IDMA_SRC_H_MAX		8190
++#define IDMA_OFFSET_MAX		8191
++#define IDMA_IMG_MIN		16
++#define IDMA_IMG_MAX		4096
++
++static void e8895_scan_from_state(const struct drm_plane_state *ps,
++				  struct e8895_scan *s)
++{
++	struct drm_framebuffer *fb = ps->fb;
++	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++
++	s->addr = lower_32_bits(obj->dma_addr + fb->offsets[0]);
++	/* the windows copy without blending: alpha is ignored */
++	s->format = fb->format->format == DRM_FORMAT_XBGR8888 ||
++		    fb->format->format == DRM_FORMAT_ABGR8888 ?
++		    IDMA_IMG_FORMAT_XBGR8888 : IDMA_IMG_FORMAT_XRGB8888;
++	s->fb_w = fb->pitches[0] / 4;
++	s->fb_h = fb->height;
++	s->x = ps->src.x1 >> 16;
++	s->y = ps->src.y1 >> 16;
++	s->w = drm_rect_width(&ps->dst);
++	s->h = drm_rect_height(&ps->dst);
++}
++
+ /* IDMA source and base: latched at the next frame start */
+-static void e8895_set_scanout(struct e8895_pipe *p, u32 addr, u32 src_w,
+-			      u32 w, u32 h)
++static void e8895_set_scanout(struct e8895_pipe *p, const struct e8895_scan *s)
+ {
+-	wrm(p->idma, IDMA_IN_CON,
+-	    FIELD_PREP(IDMA_IMG_FORMAT_MASK, IDMA_IMG_FORMAT_XRGB8888),
++	wrm(p->idma, IDMA_IN_CON, FIELD_PREP(IDMA_IMG_FORMAT_MASK, s->format),
+ 	    IDMA_IMG_FORMAT_MASK);
+-	writel(IDMA_SRC_HEIGHT(h) | IDMA_SRC_WIDTH(src_w),
++	writel(IDMA_SRC_OFFSET_Y(s->y) | IDMA_SRC_OFFSET_X(s->x),
++	       p->idma + IDMA_SRC_OFFSET);
++	writel(IDMA_SRC_HEIGHT(s->fb_h) | IDMA_SRC_WIDTH(s->fb_w),
+ 	       p->idma + IDMA_SRC_SIZE);
+-	writel(0, p->idma + IDMA_SRC_OFFSET);
+-	writel(IDMA_IMG_HEIGHT(h) | IDMA_IMG_WIDTH(w), p->idma + IDMA_IMG_SIZE);
+-	writel(addr, p->idma + IDMA_IN_BASE_ADDR_Y);
++	writel(IDMA_IMG_HEIGHT(s->h) | IDMA_IMG_WIDTH(s->w),
++	       p->idma + IDMA_IMG_SIZE);
++	writel(s->addr, p->idma + IDMA_IN_BASE_ADDR_Y);
+ }
+ 
+ static void e8895_shadow_update(struct e8895_pipe *p)
+@@ -438,9 +482,10 @@ static void e8895_decon2_init(struct e8895_pipe *p,
+  * G1 + DPP + window 0. @force while DECON2 is stopped (first frame);
+  * otherwise latched with the next DECON2 shadow update.
+  */
+-static void e8895_ext_plane_setup(struct e8895_pipe *p, u32 addr, u32 src_w,
+-				  u32 w, u32 h, bool force)
++static void e8895_ext_plane_setup(struct e8895_pipe *p,
++				  const struct e8895_scan *s, bool force)
+ {
++	u32 w = s->w, h = s->h;
+ 	void __iomem *win = p->e->win + EXT_WIN * WIN_STRIDE;
+ 	void __iomem *dpp = p->e->dpp_g1;
+ 
+@@ -449,7 +494,7 @@ static void e8895_ext_plane_setup(struct e8895_pipe *p, u32 addr, u32 src_w,
+ 	       FIELD_PREP(IDMA_IMG_FORMAT_MASK, IDMA_IMG_FORMAT_XRGB8888),
+ 	       p->idma + IDMA_IN_CON);
+ 	writel(IDMA_OUT_FRAME_ALPHA_FF, p->idma + IDMA_OUT_CON);
+-	e8895_set_scanout(p, addr, src_w, w, h);
++	e8895_set_scanout(p, s);
+ 	writel(0x44444444, p->idma + IDMA_QOS_LUT07_00);
+ 	writel(0x44444444, p->idma + IDMA_QOS_LUT15_08);
+ 	writel(0, p->idma + IDMA_IN_BASE_ADDR_C);
+@@ -503,6 +548,13 @@ static const u32 e8895_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	/* legacy AddFB depth 32 and GBM ARGB surfaces; alpha is ignored */
+ 	DRM_FORMAT_ARGB8888,
++	/*
++	 * GLES renders RGBA (Chromium's buffers are ABGR8888): the IDMA reads
++	 * that byte order natively (vendor IDMA format 5, XBGR8888; the
++	 * vendor's DPP names follow the DRM ones, XRGB8888 is 4).
++	 */
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
+ };
+ 
+ static const u64 e8895_modifiers[] = {
+@@ -531,12 +583,31 @@ static int e8895_plane_atomic_check(struct drm_plane *plane,
+ 	if (ret || !ps->visible)
+ 		return ret;
+ 
+-	/* the IDMA takes the stride as a width in pixels */
++	/*
++	 * The IDMA takes the stride as a width in pixels and crops the shown
++	 * rectangle out of the buffer itself (src x/y, no scaling), so a
++	 * client buffer larger than the output, cropped by a viewport, can be
++	 * scanned out directly.
++	 */
+ 	w = drm_rect_width(&ps->dst);
+-	if (fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff ||
+-	    fb->pitches[0] / 4 < w) {
+-		drm_dbg_kms(plane->dev, "unsupported pitch %u\n",
+-			    fb->pitches[0]);
++	if (fb->pitches[0] % 4 || fb->pitches[0] / 4 > IDMA_SRC_W_MAX ||
++	    fb->pitches[0] / 4 < w || fb->height > IDMA_SRC_H_MAX) {
++		drm_dbg_kms(plane->dev, "unsupported buffer: pitch %u height %u\n",
++			    fb->pitches[0], fb->height);
++		return -EINVAL;
++	}
++	if ((ps->src.x1 >> 16) > IDMA_OFFSET_MAX ||
++	    (ps->src.y1 >> 16) > IDMA_OFFSET_MAX ||
++	    (ps->src.x1 | ps->src.y1) & 0xffff) {
++		drm_dbg_kms(plane->dev, "unsupported source offset " DRM_RECT_FP_FMT "\n",
++			    DRM_RECT_FP_ARG(&ps->src));
++		return -EINVAL;
++	}
++	if (w < IDMA_IMG_MIN || w > IDMA_IMG_MAX ||
++	    drm_rect_height(&ps->dst) < IDMA_IMG_MIN ||
++	    drm_rect_height(&ps->dst) > IDMA_IMG_MAX) {
++		drm_dbg_kms(plane->dev, "unsupported size %ux%u\n", w,
++			    drm_rect_height(&ps->dst));
+ 		return -EINVAL;
+ 	}
+ 
+@@ -549,31 +620,30 @@ static void e8895_plane_atomic_update(struct drm_plane *plane,
+ 	struct e8895_pipe *p = plane_to_pipe(plane);
+ 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+ 	struct drm_framebuffer *fb = ps->fb;
+-	u32 w = drm_rect_width(&ps->dst), h = drm_rect_height(&ps->dst);
+-	dma_addr_t addr;
++	struct e8895_scan s;
+ 
+ 	if (!fb || !ps->visible)
+ 		return;
+ 
+-	/* includes the src x/y offset */
+-	addr = drm_fb_dma_get_gem_addr(fb, ps, 0);
+-	if (WARN_ON_ONCE(upper_32_bits(addr)))
++	if (WARN_ON_ONCE(upper_32_bits(drm_fb_dma_get_gem_obj(fb, 0)->dma_addr)))
+ 		return;
++	e8895_scan_from_state(ps, &s);
+ 
+ 	/* the windows copy without blending, so ARGB scans out as XRGB */
+ 	if (p->is_dp)
+-		e8895_ext_plane_setup(p, lower_32_bits(addr),
+-				      fb->pitches[0] / 4, w, h, false);
++		e8895_ext_plane_setup(p, &s, false);
+ 	else
+-		e8895_set_scanout(p, lower_32_bits(addr), fb->pitches[0] / 4,
+-				  w, h);
++		e8895_set_scanout(p, &s);
+ 	e8895_shadow_update(p);
+ 
+-	if (!p->logged_flip) {
++	/* log the first scanout, and the first cropped one (direct scanout) */
++	if (!p->logged_flip ||
++	    (!p->logged_crop && (s.x || s.y || s.fb_w != s.w || s.fb_h != s.h))) {
++		p->logged_crop = p->logged_flip;
+ 		p->logged_flip = true;
+-		drm_info(plane->dev, "%s: first scanout %pad pitch %u %ux%u, update_req %#x\n",
+-			 p->crtc.name, &addr, fb->pitches[0], w, h,
+-			 readl(p->decon + DECON_SHADOW_REG_UPDATE_REQ));
++		drm_info(plane->dev, "%s: scanout %#x buffer %ux%u, shown %ux%u at %u,%u, update_req %#x\n",
++			 p->crtc.name, s.addr, s.fb_w, s.fb_h, s.w, s.h, s.x,
++			 s.y, readl(p->decon + DECON_SHADOW_REG_UPDATE_REQ));
+ 	}
+ }
+ 
+@@ -583,9 +653,16 @@ static void e8895_plane_atomic_update(struct drm_plane *plane,
+  */
+ static void e8895_scanout_black(struct e8895_drm *e)
+ {
++	struct e8895_scan s = {
++		.addr = e->splash_base,
++		.format = IDMA_IMG_FORMAT_XRGB8888,
++		.fb_w = PANEL_W, .fb_h = PANEL_H,
++		.w = PANEL_W, .h = PANEL_H,
++	};
++
+ 	/* writel() orders the memset before the new base address */
+ 	memset(e->splash, 0, e->splash_size);
+-	e8895_set_scanout(&e->panel, e->splash_base, PANEL_W, PANEL_W, PANEL_H);
++	e8895_set_scanout(&e->panel, &s);
+ 	e8895_shadow_update(&e->panel);
+ }
+ 
+@@ -807,12 +884,12 @@ static void e8895_crtc_atomic_enable(struct drm_crtc *crtc,
+ 
+ 	/* the vendor starts DECON2 with its window set up */
+ 	ps = drm_atomic_get_new_plane_state(state, &p->plane);
+-	if (ps && ps->fb && ps->visible)
+-		e8895_ext_plane_setup(p,
+-				      lower_32_bits(drm_fb_dma_get_gem_addr(ps->fb, ps, 0)),
+-				      ps->fb->pitches[0] / 4,
+-				      drm_rect_width(&ps->dst),
+-				      drm_rect_height(&ps->dst), true);
++	if (ps && ps->fb && ps->visible) {
++		struct e8895_scan s;
++
++		e8895_scan_from_state(ps, &s);
++		e8895_ext_plane_setup(p, &s, true);
++	}
+ 	e8895_decon2_start(p);
+ 	drm_info(&e->drm, "DP-1: %s@%d, pixel clock %lu kHz (P %u M %u S %u div %u)\n",
+ 		 m->name, drm_mode_vrefresh(m), pll.khz, pll.p, pll.m, pll.s,
+@@ -925,13 +1002,18 @@ static const struct drm_mode_config_helper_funcs e8895_mode_config_helpers = {
+ };
+ 
+ /*
+- * PRIME import. The DPU DMA scans out one physically contiguous buffer
+- * below 4 GiB (32-bit IN_BASE_ADDR_Y, sysmmus in bypass), and our device
+- * has a 32-bit DMA mask for its own (CMA) buffers. Buffers from other
+- * drivers, e.g. Panfrost's shmem pages for a fullscreen client that the
+- * compositor tries to scan out directly, can sit anywhere in RAM: mapped
+- * for our device they went through swiotlb, which cannot bounce a
+- * framebuffer ("swiotlb buffer is full" on every try). Map them for a
++ * PRIME import. The DPU DMA scans out one buffer that is contiguous in its
++ * address space, below 4 GiB (32-bit IN_BASE_ADDR_Y).
++ *
++ * With the DPU sysmmus translating (iommus in DT, a DMA domain), that
++ * address space is the IOVA space: any buffer, e.g. Panfrost's shmem pages
++ * for a fullscreen client that the compositor scans out directly, maps
++ * contiguously for our device, so it is imported for our device as is.
++ *
++ * Without them (no iommus, or iommu.passthrough=1) the DMA reads physical
++ * addresses. Buffers from other drivers can sit anywhere in RAM: mapped for
++ * our device (32-bit mask) they went through swiotlb, which cannot bounce
++ * a framebuffer ("swiotlb buffer is full" on every try). Map them for a
+  * helper device without the limit and refuse what the DMA cannot read,
+  * so the compositor composites instead, without the bounce attempt.
+  */
+@@ -1177,9 +1259,15 @@ static void e8895_import_dev_destroy(struct drm_device *drm, void *data)
+ 	faux_device_destroy(data);
+ }
+ 
++static void e8895_pm_put(void *dev)
++{
++	pm_runtime_put_sync(dev);
++}
++
+ static int e8895_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct iommu_domain *dom;
+ 	struct e8895_drm *e;
+ 	struct resource res;
+ 	int ret;
+@@ -1228,18 +1316,44 @@ static int e8895_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	/* IN_BASE_ADDR_Y is 32 bits; the DPU sysmmus are in bypass */
++	/* IN_BASE_ADDR_Y is 32 bits: physical, or IOVA through the sysmmus */
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+ 
+ 	/*
+-	 * Import device: no 4 GiB limit (no swiotlb), not DMA-coherent like
+-	 * the DPU, so mapping an imported buffer cleans the CPU caches.
+-	 * Without it, imports map for our device as before.
++	 * DPU sysmmus (DPU1 in front of G0, DPU2 in front of G1): the IOMMU
++	 * core attached them to a DMA domain before probe, with S-Boot's
++	 * framebuffer mapped 1:1 (iommu-addresses in its memory-region), but
++	 * they stay in bypass until runtime-resumed. Our device link resumes
++	 * them when we are: stay active for good, so from here on the planes
++	 * read through them.
++	 */
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, e8895_pm_put, dev);
++	if (ret)
++		return ret;
++	dom = iommu_get_domain_for_dev(dev);
++	e->iommu = dom && (dom->type & __IOMMU_DOMAIN_DMA_API);
++	if (e->iommu)
++		dev_info(dev, "scanout through the DPU sysmmus\n");
++
++	/*
++	 * Import device, without the sysmmus: no 4 GiB limit (no swiotlb),
++	 * not DMA-coherent like the DPU, so mapping an imported buffer cleans
++	 * the CPU caches. Without it, imports map for our device as before.
+ 	 */
+-	e->import_dev = faux_device_create("exynos8895-drm-import", dev, NULL);
+-	if (e->import_dev) {
++	if (!e->iommu)
++		e->import_dev = faux_device_create("exynos8895-drm-import", dev,
++						   NULL);
++	if (e->iommu) {
++		/* imports map through the sysmmus, see e8895_gem_prime_import */
++	} else if (e->import_dev) {
+ 		/* kept until the last GEM object (import) is gone */
+ 		ret = drmm_add_action_or_reset(&e->drm, e8895_import_dev_destroy,
+ 					       e->import_dev);

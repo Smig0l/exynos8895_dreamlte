@@ -1,0 +1,25 @@
+diff --git a/drivers/iommu/exynos-iommu.c b/drivers/iommu/exynos-iommu.c
+index 7c337ba96a011..bd1104aacbb35 100644
+--- a/drivers/iommu/exynos-iommu.c
++++ b/drivers/iommu/exynos-iommu.c
+@@ -845,6 +845,7 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
+ 	ret = iommu_device_register(&data->iommu, &exynos_iommu_ops, dev);
+ 	if (ret)
+ 		goto err_dma_set_mask;
++	dev_info(dev, "DEBUG sysmmu registered, version %#x\n", data->version);
+ 
+ 	return 0;
+ 
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index b486b8bbd1fcd..7a34c1d134d32 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -1821,6 +1821,8 @@ static int iommu_bus_notifier(struct notifier_block *nb,
+ 		int ret;
+ 
+ 		ret = iommu_probe_device(dev);
++		if (dev->of_node && of_property_present(dev->of_node, "iommus"))
++			dev_info(dev, "DEBUG iommu add-device probe: %d\n", ret);
+ 		return (ret) ? NOTIFY_DONE : NOTIFY_OK;
+ 	} else if (action == BUS_NOTIFY_REMOVED_DEVICE) {
+ 		iommu_release_device(dev);

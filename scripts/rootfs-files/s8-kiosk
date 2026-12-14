@@ -83,6 +83,16 @@ OUTPUT=${S8_KIOSK_OUTPUT:-DP-1}
 CPUS=${S8_KIOSK_CPUS-}
 on_output() { swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$OUTPUT\""; }
 
+# Direct scanout (TESTPLAN-SCANOUT.md): Chromium's window buffers in LINEAR
+# layout, which the display DMA can read, instead of Panfrost's AFBC/tiled
+# ones, so sway hands them to the plane instead of compositing every frame.
+# Preloaded into Chromium only. S8_KIOSK_LINEAR=0 turns it off.
+GBM_LINEAR=/usr/local/lib/s8-gbm-linear.so
+PRELOAD=
+if [ "${S8_KIOSK_LINEAR-1}" = 1 ] && [ -f "$GBM_LINEAR" ]; then
+	PRELOAD="LD_PRELOAD=$GBM_LINEAR"
+fi
+
 # PanVK refuses this GPU unless this is set (s8-desktop sets it for
 # experiments); Chromium would then try Vulkan and fail. GLES only.
 unset PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
@@ -110,9 +120,9 @@ while sway_alive; do
 	swaymsg input type:keyboard xkb_layout us >/dev/null
 	prefs
 	if [ -n "$CPUS" ]; then
-		taskset -c "$CPUS" chromium $FLAGS "$URL" &
+		taskset -c "$CPUS" env $PRELOAD chromium $FLAGS "$URL" &
 	else
-		chromium $FLAGS "$URL" &
+		env $PRELOAD chromium $FLAGS "$URL" &
 	fi
 	pid=$!
 	# After a restart the window can map on the panel's workspace even
