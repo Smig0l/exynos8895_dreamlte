@@ -235,6 +235,17 @@ with the kiosk, 0 wake timeouts, 0 freq wakes. Quiet 2.90 W with cpd 1 vs
 3.03 W with 0 (~0.13 W, in the noise of 25 s samples). Longer runs and
 cpd at boot still to do.
 
+20-minute run (2026-12-14, kernel #82, phone 2, kiosk on the TV, charger
+held off, lpm_init applied at runtime): 5 min `cpd` 0, then 15 min `cpd`
+1. **No hang**: 177142 entries = exits, ~195/s, 0 wake timeouts, 0 freq
+wakes; the phone answered every 30 s. Power 4.52 W with `cpd` 0 against
+4.44 / 4.54 / 4.50 W in the three `cpd` 1 blocks, big0 77 °C in all:
+**no measurable gain with the kiosk** (the big cluster is woken ~200
+times/s, 3 ms residency). Panfrost faults (DATA_INVALID / TRANSLATION /
+TILE_RANGE, a few `gpu sched timeout`) ran at 17-31 per 5 min from
+13:33, before `cpd` was on; one burst of 287 in 5 min with `cpd` 1
+(14:18-14:23), 1/min after. Not attributed to CPD; see the Panfrost item.
+
 ## 7. Not tested here, still open
 
 - K7 (system idle / s2idle): not worth it docked. SICD needs every

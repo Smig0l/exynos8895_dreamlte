@@ -774,7 +774,7 @@ P5 = K4.)
 |---|---|---|
 | K1 | Big cores at 1703 MHz while ~1 % busy | **not real**: 20 s of `time_in_state` with Chromium stopped: big 19.9 s at 741 MHz, little 19.1 s at 455 MHz, every CPU < 1 % busy, EAS on. The 1703 MHz was a `scaling_cur_freq` sample |
 | K2 | Idle stability | short runs pass on the panel (§6.4); long and docked runs open |
-| K3 | Big-cluster power down (CPD) | second attempt written (0064/0065, off by default): vendor PMU init + CPD with the droop detector step and status waits (§9.4); untested |
+| K3 | Big-cluster power down (CPD) | 0064/0065, off by default: stable 15 min with the kiosk (177k entries, 0 timeouts) but no measurable gain under the kiosk (~4.5 W either way); ~0.13 W in quiet (TESTPLAN-DOCKED §6). On at boot: not worth it for the kiosk alone |
 | K4 | GPU domain off when idle | written (0066-0068), untested; ~0.02 W plus the MIF vote now dropping while the GPU sleeps (§7.2) |
 | K5 | Lighter GPU → MIF vote | no clear gain on the panel (§7.5) |
 | K6 | Thermal IPA | **done**: 0062 + udev rule, big0 zone, big + little + GPU as actors; sustainable_power 1200 from a 30-min A/B with the kiosk (§5.4) |
