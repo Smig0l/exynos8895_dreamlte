@@ -1,0 +1,244 @@
+pmdomain: samsung: exynos8895 g3d domain
+
+The Exynos8895 G3D domain needs CMU_G3D steps around power on/off
+(vendor pmucal_local_exynos8895.h g3d_on/g3d_off): after power-off the
+bus clock mux (MUX_CLKCMU_G3D_SWITCH_USER, 0x13800100 bit 4) and PLL_G3D
+(PLL_CON0 0x13800140 bit 4) go off and PLL_CON2 is set to 0x10000001;
+before power-on they come back.
+
+Add samsung,exynos8895-pd-g3d with that range as the second reg, and
+post-off/pre-on/post-on hooks next to pre-off. Power-on restores the
+three values read before power-off rather than the vendor constants
+(PLL_CON2 = 0x30000003; S-Boot leaves 0x10000001, which the GPU has
+always run with), so PLL_G3D comes back at the rate the APM last set.
+After power-on wait up to 1 ms for the PLL lock bit (warning only).
+
+exynos_pm_domains.g3d_off=0 keeps the domain always on.
+
+The off/on sequence was done by hand with /dev/mem on the phone (STATUS
+0x001C0000 off, 0x0003000F on, lock bit cleared and back, the GPU
+rendered afterwards). The driver path is untested.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/Documentation/devicetree/bindings/power/pd-samsung.yaml b/Documentation/devicetree/bindings/power/pd-samsung.yaml
+index e73134c59..196c1176c 100644
+--- a/Documentation/devicetree/bindings/power/pd-samsung.yaml
++++ b/Documentation/devicetree/bindings/power/pd-samsung.yaml
+@@ -22,6 +22,7 @@ properties:
+       - samsung,exynos4210-pd
+       - samsung,exynos5433-pd
+       - samsung,exynos8895-pd-abox
++      - samsung,exynos8895-pd-g3d
+       - samsung,exynos8895-pd-iva
+       - samsung,exynos8895-pd-vts
+ 
+@@ -30,8 +31,8 @@ properties:
+     items:
+       - description: CONFIGURATION/STATUS registers of the domain
+       - description:
+-          Register of the block the domain powers, set up before power-off
+-          (exynos8895-pd-abox, -iva, -vts only)
++          Registers of the block the domain powers, set up around power
++          on/off (exynos8895-pd-abox, -g3d, -iva, -vts only)
+ 
+   clocks:
+     deprecated: true
+@@ -63,6 +64,7 @@ if:
+       contains:
+         enum:
+           - samsung,exynos8895-pd-abox
++          - samsung,exynos8895-pd-g3d
+           - samsung,exynos8895-pd-iva
+           - samsung,exynos8895-pd-vts
+ then:
+diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
+index 4415e76fe..c8f4200b8 100644
+--- a/drivers/pmdomain/samsung/exynos-pm-domains.c
++++ b/drivers/pmdomain/samsung/exynos-pm-domains.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/moduleparam.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+@@ -25,8 +26,11 @@ struct exynos_pm_domain;
+ struct exynos_pm_domain_config {
+ 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
+ 	u32 local_pwr_cfg;
+-	/* Block-specific step before power-off, on the second reg range */
++	/* Block-specific steps around power on/off, on the second reg range */
+ 	int (*pre_off)(struct exynos_pm_domain *pd);
++	void (*post_off)(struct exynos_pm_domain *pd);
++	void (*pre_on)(struct exynos_pm_domain *pd);
++	void (*post_on)(struct exynos_pm_domain *pd);
+ };
+ 
+ /*
+@@ -38,6 +42,12 @@ struct exynos_pm_domain {
+ 	struct generic_pm_domain pd;
+ 	u32 local_pwr_cfg;
+ 	int (*pre_off)(struct exynos_pm_domain *pd);
++	void (*post_off)(struct exynos_pm_domain *pd);
++	void (*pre_on)(struct exynos_pm_domain *pd);
++	void (*post_on)(struct exynos_pm_domain *pd);
++	/* Block registers saved before power-off, restored before power-on */
++	u32 saved[3];
++	bool saved_valid;
+ };
+ 
+ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+@@ -60,6 +70,9 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ 		}
+ 	}
+ 
++	if (power_on && pd->pre_on)
++		pd->pre_on(pd);
++
+ 	pwr = power_on ? pd->local_pwr_cfg : 0;
+ 	writel_relaxed(pwr, base);
+ 
+@@ -77,6 +90,11 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ 		usleep_range(80, 100);
+ 	}
+ 
++	if (power_on && pd->post_on)
++		pd->post_on(pd);
++	if (!power_on && pd->post_off)
++		pd->post_off(pd);
++
+ 	return 0;
+ }
+ 
+@@ -129,6 +147,90 @@ static int exynos8895_vts_pre_off(struct exynos_pm_domain *pd)
+ 					  10, 1000);
+ }
+ 
++/*
++ * g3d: CMU_G3D (second reg range from MUX_CLKCMU_G3D_SWITCH_USER, 0x13800100)
++ * is set up around the domain as in the vendor g3d_on/g3d_off: the PLL and
++ * the bus clock mux are turned off after power-off and back on before
++ * power-on. These registers can be written with the domain off (checked on
++ * the phone); nothing else in CMU_G3D may be touched then.
++ *
++ * Power-on restores the values read before power-off instead of the
++ * vendor's constants (it writes PLL_CON2 = 0x30000003; S-Boot leaves
++ * 0x10000001, with which the GPU has always run), so PLL_G3D comes back at
++ * the rate the APM last set and the clock framework's cached rate stays
++ * true.
++ */
++#define EXYNOS8895_G3D_MUX_USER		0x00	/* 0x13800100 */
++#define EXYNOS8895_G3D_PLL_CON0		0x40	/* 0x13800140 */
++#define EXYNOS8895_G3D_PLL_CON2		0x48	/* 0x13800148 */
++#define EXYNOS8895_G3D_PLL_ENABLE	BIT(4)
++#define EXYNOS8895_G3D_PLL_LOCKED	BIT(29)
++#define EXYNOS8895_G3D_MUX_SEL		BIT(4)
++#define EXYNOS8895_G3D_PLL_CON2_OFF	0x10000001
++
++static int exynos8895_g3d_pre_off(struct exynos_pm_domain *pd)
++{
++	pd->saved[0] = readl_relaxed(pd->extra + EXYNOS8895_G3D_MUX_USER);
++	pd->saved[1] = readl_relaxed(pd->extra + EXYNOS8895_G3D_PLL_CON0);
++	pd->saved[2] = readl_relaxed(pd->extra + EXYNOS8895_G3D_PLL_CON2);
++	pd->saved_valid = true;
++	return 0;
++}
++
++static void exynos8895_g3d_post_off(struct exynos_pm_domain *pd)
++{
++	void __iomem *mux = pd->extra + EXYNOS8895_G3D_MUX_USER;
++	void __iomem *con0 = pd->extra + EXYNOS8895_G3D_PLL_CON0;
++
++	writel_relaxed(readl_relaxed(mux) & ~EXYNOS8895_G3D_MUX_SEL, mux);
++	writel_relaxed(readl_relaxed(con0) & ~EXYNOS8895_G3D_PLL_ENABLE, con0);
++	writel_relaxed(EXYNOS8895_G3D_PLL_CON2_OFF,
++		       pd->extra + EXYNOS8895_G3D_PLL_CON2);
++}
++
++static void exynos8895_g3d_pre_on(struct exynos_pm_domain *pd)
++{
++	void __iomem *mux = pd->extra + EXYNOS8895_G3D_MUX_USER;
++	void __iomem *con0 = pd->extra + EXYNOS8895_G3D_PLL_CON0;
++	void __iomem *con2 = pd->extra + EXYNOS8895_G3D_PLL_CON2;
++
++	if (pd->saved_valid) {
++		writel_relaxed(pd->saved[2], con2);
++		writel_relaxed(pd->saved[1] | EXYNOS8895_G3D_PLL_ENABLE, con0);
++		writel_relaxed(pd->saved[0] | EXYNOS8895_G3D_MUX_SEL, mux);
++		return;
++	}
++
++	/* Never powered off by us: only make sure PLL and mux are on */
++	writel_relaxed(readl_relaxed(con0) | EXYNOS8895_G3D_PLL_ENABLE, con0);
++	writel_relaxed(readl_relaxed(mux) | EXYNOS8895_G3D_MUX_SEL, mux);
++}
++
++static void exynos8895_g3d_post_on(struct exynos_pm_domain *pd)
++{
++	u32 val;
++
++	if (readl_relaxed_poll_timeout_atomic(pd->extra +
++					      EXYNOS8895_G3D_PLL_CON0, val,
++					      val & EXYNOS8895_G3D_PLL_LOCKED,
++					      1, 1000))
++		pr_warn("Power domain %s: PLL_G3D not locked (0x%08x)\n",
++			pd->pd.name, val);
++}
++
++/* exynos_pm_domains.g3d_off=0 on the command line keeps pd_g3d always on */
++static bool g3d_off = true;
++module_param(g3d_off, bool, 0444);
++MODULE_PARM_DESC(g3d_off, "Exynos8895: power G3D off while the GPU is idle (default on)");
++
++static const struct exynos_pm_domain_config exynos8895_g3d_cfg = {
++	.local_pwr_cfg		= 0xf,
++	.pre_off		= exynos8895_g3d_pre_off,
++	.post_off		= exynos8895_g3d_post_off,
++	.pre_on			= exynos8895_g3d_pre_on,
++	.post_on		= exynos8895_g3d_post_on,
++};
++
+ static const struct exynos_pm_domain_config exynos8895_abox_cfg = {
+ 	.local_pwr_cfg		= 0xf,
+ 	.pre_off		= exynos8895_abox_pre_off,
+@@ -151,6 +253,9 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos5433-pd",
+ 		.data = &exynos5433_cfg,
++	}, {
++		.compatible = "samsung,exynos8895-pd-g3d",
++		.data = &exynos8895_g3d_cfg,
+ 	}, {
+ 		.compatible = "samsung,exynos8895-pd-abox",
+ 		.data = &exynos8895_abox_cfg,
+@@ -196,11 +301,15 @@ static int exynos_pd_probe(struct platform_device *pdev)
+ 	if (!pd->base)
+ 		return -ENODEV;
+ 
+-	if (pm_domain_cfg->pre_off) {
++	if (pm_domain_cfg->pre_off || pm_domain_cfg->post_off ||
++	    pm_domain_cfg->pre_on || pm_domain_cfg->post_on) {
+ 		pd->extra = of_iomap(np, 1);
+ 		if (!pd->extra)
+ 			return -ENODEV;
+ 		pd->pre_off = pm_domain_cfg->pre_off;
++		pd->post_off = pm_domain_cfg->post_off;
++		pd->pre_on = pm_domain_cfg->pre_on;
++		pd->post_on = pm_domain_cfg->post_on;
+ 	}
+ 
+ 	pd->pd.power_off = exynos_pd_power_off;
+@@ -218,6 +327,11 @@ static int exynos_pd_probe(struct platform_device *pdev)
+ 
+ 	on = readl_relaxed(pd->base + 0x4) & pd->local_pwr_cfg;
+ 
++	if (pm_domain_cfg == &exynos8895_g3d_cfg && !g3d_off && on) {
++		pd->pd.flags |= GENPD_FLAG_ALWAYS_ON;
++		dev_info(dev, "%s kept on (g3d_off=0)\n", pd->pd.name);
++	}
++
+ 	pm_genpd_init(&pd->pd, NULL, !on);
+ 	ret = of_genpd_add_provider_simple(np, &pd->pd);
+ 

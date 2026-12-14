@@ -1,0 +1,49 @@
+PM / devfreq: hold target changes while the device is suspended
+
+A device whose driver suspended its devfreq may be powered off. A PM QoS
+change in that time (a thermal cooling device lowering the maximum, e.g.
+the power allocator, which updates its actors every polling period) still
+runs update_devfreq() and reaches the driver's target(): on Exynos8895
+that sends an ACPM DVFS request for the GPU with pd_g3d off, which the
+vendor driver never does.
+
+Skip devfreq_update_target() while suspend_count > 0, and clamp the
+resume frequency to the current range in devfreq_resume_device(), so a
+lower maximum set while suspended applies on resume.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/devfreq/devfreq.c b/drivers/devfreq/devfreq.c
+index 172336437..3c3de97ab 100644
+--- a/drivers/devfreq/devfreq.c
++++ b/drivers/devfreq/devfreq.c
+@@ -407,6 +407,14 @@ int devfreq_update_target(struct devfreq *devfreq, unsigned long freq)
+ 	if (!devfreq->governor)
+ 		return -EINVAL;
+ 
++	/*
++	 * A suspended device may be powered off: a PM QoS change (e.g. a
++	 * thermal cooling device lowering the maximum) must not reach the
++	 * hardware now. devfreq_resume_device() applies the range on resume.
++	 */
++	if (atomic_read(&devfreq->suspend_count) > 0)
++		return 0;
++
+ 	/* Reevaluate the proper frequency */
+ 	err = devfreq->governor->get_target_freq(devfreq, &freq);
+ 	if (err)
+@@ -1190,8 +1198,13 @@ int devfreq_resume_device(struct devfreq *devfreq)
+ 		return 0;
+ 
+ 	if (devfreq->resume_freq) {
++		unsigned long min_freq, max_freq, freq;
++
+ 		mutex_lock(&devfreq->lock);
+-		ret = devfreq_set_target(devfreq, devfreq->resume_freq, 0);
++		/* The range may have changed while suspended */
++		devfreq_get_freq_range(devfreq, &min_freq, &max_freq);
++		freq = clamp(devfreq->resume_freq, min_freq, max_freq);
++		ret = devfreq_set_target(devfreq, freq, 0);
+ 		mutex_unlock(&devfreq->lock);
+ 		if (ret)
+ 			return ret;

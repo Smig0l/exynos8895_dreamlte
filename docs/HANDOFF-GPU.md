@@ -29,7 +29,7 @@ Overclock: 572 MHz works (`patches/debug/0039`), not in the default build
 
 | Item | Priority |
 |---|---|
-| `pd_g3d` power domain + runtime PM (old step G3c) | low: measured ~0.02 W |
+| `pd_g3d` power domain + runtime PM (old step G3c) | written (0066–0068), untested: TESTPLAN-SLEEP.md part A |
 | PanVK `DATA_INVALID_FAULT` job faults | low: nothing in the desktop needs Vulkan |
 | Core-mask quirk for fused-off shader cores on other units | needed only if a unit has a non-zero fuse |
 | MFC v11 hardware video (s5p-mfc variant, CMU_MFC, SysMMU, firmware) | not started |
@@ -441,6 +441,23 @@ Details in HANDOFF-CPU.md §8.3 (goals K4, K5, K9).
 ## 9. Open work
 
 ### 9.1 `pd_g3d` power domain and runtime PM (old G3c)
+
+**Written 2026-12-12, untested (0066-0068, TESTPLAN-SLEEP.md part A).**
+`samsung,exynos8895-pd-g3d` in `exynos-pm-domains.c`: pre-off saves CMU_G3D
++0x100/+0x140/+0x148; post-off clears the mux and PLL enable bits and writes
+CON2 = 0x10000001 (vendor `g3d_off`); pre-on writes the saved values back with
+the enable bits set (not the vendor's CON2 0x30000003: S-Boot's 0x10000001 is
+what the GPU has always run with); post-on waits for the PLL lock bit
+(warning only). The GPU node gets `power-domains = <&pd_g3d>`; Panfrost's
+runtime PM (50 ms autosuspend) drives it. The 260 MHz OPP is `opp-suspend`,
+so devfreq drops there before power-off and the 0053 MIF vote falls to
+421 MHz (before, it stayed at the last burst's level while the GPU slept).
+0067 stops the devfreq core from changing a suspended device's rate (IPA
+lowering the GPU max would otherwise send ACPM g3d DVFS with the domain
+off). Escape: `exynos_pm_domains.g3d_off=0` (always on) or the GPU's
+`power/control` = `on`.
+
+Notes from before:
 
 Low priority (~0.02 W, §7). Part of the power list in HANDOFF-CPU.md §7.2
 (P5) and §8.3 (K4).

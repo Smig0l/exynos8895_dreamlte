@@ -1,0 +1,79 @@
+arm64: dts: exynos8895: GPU power domain
+
+Describe pd_g3d (exynos8895-pd-g3d, second reg CMU_G3D 0x13800100-0x1380014c)
+and make it the GPU's power domain: it goes off when Panfrost
+runtime-suspends (50 ms autosuspend) and BUCK6 follows it in hardware.
+
+Mark the 260 MHz GPU OPP opp-suspend: Panfrost's runtime suspend then
+drops the GPU to 260 MHz first, the devfreq transition notifier fires and
+the GPU's MIF vote (bus-mif, patch 0053) falls to 421 MHz instead of
+staying at whatever the last burst asked (up to 1794 MHz).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 53a6ea007..fc85c03d5 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -455,9 +455,15 @@ bus_mif: bus-mif {
+ 	gpu_opp_table: opp-table-2 {
+ 		compatible = "operating-points-v2";
+ 
++		/*
++		 * opp-suspend: Panfrost's runtime suspend drops to 260 MHz
++		 * before pd_g3d goes off, so the GPU's MIF vote (bus-mif)
++		 * falls to its lowest level while the GPU sleeps.
++		 */
+ 		opp-260000000 {
+ 			opp-hz = /bits/ 64 <260000000>;
+ 			opp-microvolt = <706250>;
++			opp-suspend;
+ 		};
+ 
+ 		opp-338000000 {
+@@ -1995,9 +2001,11 @@ gpu: gpu@13900000 {
+ 			/*
+ 			 * G3D is clocked by PLL_G3D, which the APM firmware owns
+ 			 * (ACPM DVFS domain g3d); it also sets the G3D voltage.
+-			 * S-Boot leaves pd_g3d on.
++			 * pd_g3d goes off when Panfrost runtime-suspends (50 ms
++			 * after the last job); BUCK6 follows it in hardware.
+ 			 */
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_G3D>;
++			power-domains = <&pd_g3d>;
+ 			operating-points-v2 = <&gpu_opp_table>;
+ 			/*
+ 			 * Energy model for the power allocator (big0 zone): the
+@@ -2067,9 +2075,10 @@ pmu_system_controller: system-controller@16480000 {
+ 		 * Power domains of blocks Linux does not drive (camera/ISP chain,
+ 		 * DSP, G2D, MFC, VPU). S-Boot leaves every domain on; without a
+ 		 * consumer genpd turns these off at late init. dpu0/1 (display)
+-		 * and g3d (GPU) are in use and stay undescribed; dbg (CoreSight)
+-		 * is left alone. abox, iva and vts need one vendor step before
+-		 * power-off, on the second reg range (exynos8895-pd-* variants).
++		 * are in use and stay undescribed; dbg (CoreSight) is left alone.
++		 * g3d has the GPU as its consumer and follows its runtime PM.
++		 * abox, iva and vts need one vendor step before power-off, on
++		 * the second reg range (exynos8895-pd-* variants).
+ 		 */
+ 		pd_abox: power-domain@16484000 {
+ 			/* second reg: PMU ABOX_CA7_OPTION */
+@@ -2100,6 +2109,18 @@ pd_g2d: power-domain@164840c0 {
+ 			label = "G2D";
+ 		};
+ 
++		pd_g3d: power-domain@164840e0 {
++			/*
++			 * Second reg: CMU_G3D from MUX_CLKCMU_G3D_SWITCH_USER to
++			 * PLL_CON2_PLL_G3D, off after power-off and on before
++			 * power-on (vendor g3d_on/g3d_off). Consumer: the GPU.
++			 */
++			compatible = "samsung,exynos8895-pd-g3d";
++			reg = <0x164840e0 0x20>, <0x13800100 0x50>;
++			#power-domain-cells = <0>;
++			label = "G3D";
++		};
++
+ 		pd_isphq: power-domain@16484100 {
+ 			compatible = "samsung,exynos5433-pd";
+ 			reg = <0x16484100 0x20>;

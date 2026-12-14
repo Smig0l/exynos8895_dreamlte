@@ -1,0 +1,70 @@
+power: supply: max77865: system sleep
+
+The charge limit, the battery temperature pause and the charger watchdog
+kick run from the 5 s poll, which would stop while the system sleeps.
+Refuse system sleep (-EBUSY) while a charger is online; the module
+parameter sleep_on_charger allows it. On battery cancel the poll on
+suspend (its ADC and I2C reads would fail once those are suspended) and
+run it at once on resume.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 011d2cd80..d239190a9 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -71,6 +71,11 @@ static unsigned int hot_charge_ua = 500000;
+ module_param(hot_charge_ua, uint, 0644);
+ MODULE_PARM_DESC(hot_charge_ua, "Charge current cap while the charger thermistor is hot (uA, default 500000)");
+ 
++static bool sleep_on_charger;
++module_param(sleep_on_charger, bool, 0644);
++MODULE_PARM_DESC(sleep_on_charger,
++		 "allow system sleep with a charger plugged in (limit, temperature pause and charger watchdog are not serviced while asleep)");
++
+ /* DETAILS_00 */
+ #define CHGIN_DTLS_MASK		GENMASK(6, 5)
+ #define CHGIN_DTLS_VALID	3
+@@ -936,9 +941,42 @@ static int max77865_charger_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++/*
++ * The charge limit, the temperature pause and the charger watchdog kick all
++ * run from the 5 s poll, which stops while the system sleeps. Refuse to
++ * sleep with a charger plugged in (sleep_on_charger overrides it); on
++ * battery stop the poll, whose ADC and I2C reads would fail once those
++ * devices are suspended, and run it at once on resume.
++ */
++static int max77865_charger_suspend(struct device *dev)
++{
++	struct max77865_charger *c = dev_get_drvdata(dev);
++
++	if (!sleep_on_charger && max77865_online(c) > 0) {
++		dev_info(dev, "charger plugged in: not sleeping (sleep_on_charger=1 overrides)\n");
++		return -EBUSY;
++	}
++
++	cancel_delayed_work_sync(&c->work);
++	return 0;
++}
++
++static int max77865_charger_resume(struct device *dev)
++{
++	struct max77865_charger *c = dev_get_drvdata(dev);
++
++	mod_delayed_work(system_power_efficient_wq, &c->work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(max77865_charger_pm_ops,
++				max77865_charger_suspend,
++				max77865_charger_resume);
++
+ static struct platform_driver max77865_charger_driver = {
+ 	.driver = {
+ 		.name = "max77865-charger",
++		.pm = pm_sleep_ptr(&max77865_charger_pm_ops),
+ 	},
+ 	.probe = max77865_charger_probe,
+ };

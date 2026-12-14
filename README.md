@@ -33,7 +33,7 @@ top of clean upstream checkouts.
 | Debian on SD | ✅ boots (fallback) | SD partition 2; used when the UFS root is missing/broken, or with `s8.root=sd` |
 | Wi-Fi (BCM4361, PCIe) | ✅ works, with vendor quirks | Scans and joins WPA2, DHCP, DNS, NTP, apt. See [Wi-Fi quirks](#wi-fi-quirks) |
 | **Internal UFS** | ✅ works, HS-G3 x2 | Patches 0007–0010, probed at boot, all LUNs/partitions visible. Everything except USERDATA kept read-only by a udev rule |
-| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM (0037); throttled at 88 °C (0038). Needs Mesa ≥ 25.3 (this G71 reports ID 0x60a0): Mesa 26.1.6 from trixie-backports gives GLES 3.1 / GL 3.1. Vulkan (PanVK 1.0) needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and `PANVK_DEBUG=sync` (`/etc/profile.d/s8-panvk.sh`). No GPU power domain / runtime PM yet. [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
+| GPU (Mali-G71 MP20) | ✅ renders, scales | Panfrost on all 20 cores (patch 0036); devfreq 260–546 MHz through ACPM (0037); throttled at 88 °C (0038). Needs Mesa ≥ 25.3 (this G71 reports ID 0x60a0): Mesa 26.1.6 from trixie-backports gives GLES 3.1 / GL 3.1. Vulkan (PanVK 1.0) needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and `PANVK_DEBUG=sync` (`/etc/profile.d/s8-panvk.sh`). GPU power domain off while idle written (0066–0068), untested. [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) |
 | **Desktop (sway)** | ✅ works | sway on the panel (`DSI-1`) and the TV (`DP-1`), rendered by Panfrost, touch bar, wvkbd on-screen keyboard, settings applet. Starts at boot (`s8-desktop.service`). See [Desktop](#desktop) |
 | **Kiosk (Chromium)** | ✅ works | Fullscreen on the TV at 1080p30, auto-login, panel off while the TV is on. See [Kiosk](#kiosk-chromium) |
 | **Battery, charger, charge limit, temperature** | ✅ works | MAX77865 charger + fuel gauge (patches 0016–0017): capacity/voltage/current, limit 80 % → 75 % by default; battery temperature from the AP ADC, charging paused outside 0–50 °C (0058–0060). [HANDOFF-BATTERY.md](docs/HANDOFF-BATTERY.md) |
@@ -43,7 +43,7 @@ top of clean upstream checkouts.
 | Bluetooth, audio, modem, camera | ❌ not started | |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
-| Suspend / runtime PM | ❌ none | s2idle first; suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §10) |
+| Suspend | 🟡 s2idle written, untested | `CONFIG_SUSPEND` on: s2idle only (0069–0072). UFS stays active, the charger refuses to sleep while plugged in, wake by power key or USB-C plug. [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md). Suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §10) |
 
 Detailed engineering notes per subsystem: status, how it works, hardware
 facts, what failed and why, open items.
@@ -61,6 +61,7 @@ facts, what failed and why, open items.
 | [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) | ACPM/APM DVFS (0027–0030), EAS, TMU thermal, core idle (0031–0035), power domains and MIF devfreq (0048–0057), power measurements and goals K1–K10, cluster power down and suspend plans |
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Mali-G71 with Panfrost (0036–0038), fused-off shader cores, Mesa GL/Vulkan, sway on the GPU, power; MFC v11 hardware video study |
 | [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md) | Ordered phone tests for the docked heat work (0061–0065, `s8-dock-diag`, IPA, charger cap, PMU init, CPD), each with how to undo it |
+| [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md) | Phone tests for the GPU power domain (0066–0068) and s2idle (0069–0072, `s8-sleep-test`), each with how to undo it |
 
 ## Next goals
 
@@ -99,6 +100,8 @@ devfreq and unused power domains, GPU with sway. What is still open:
    Written, waiting for the phone: IPA (K6, 0062), charger cap (0063),
    PMU init + cluster power down (K3, 0064/0065, off by default); test
    order and undo steps in [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md).
+   Also written: GPU domain off when idle (K4, 0066–0068) and s2idle (K7,
+   0069–0072), tests in [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md).
    K7 deferred (no gain docked). Open: idle long run, docked (K2), big-cluster power down
    (K3, §9), GPU domain off (K4), the power-allocator thermal governor
    (K6), system idle / s2idle (K7, §10), INT/DISP DVFS and clock gating
@@ -257,6 +260,13 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0063-power-supply-max77865-cap-the-charge-current-while-the-charger-is-hot.patch` | Charger thermistor 46 °C → charge current capped at `hot_charge_ua` (500 mA) until 44 °C (vendor `chg_high_temp`; input limit left alone). Untested |
 | `0064-firmware-psci-let-platform-code-pick-the-suspend-power-state.patch` | `psci_set_suspend_override()`: platform code may replace the power_state of a context-losing suspend (cluster state from the last core) |
 | `0065-soc-samsung-exynos8895-cpupm-vendor-pmu-init-and-big-cluster-power-down.patch` | Vendor `pmucal_lpm_init` PMU values compared at boot, applied with `exynos8895_cpupm.lpm_init=1`; big-cluster power down, off unless `exynos8895_cpupm.cpd=1`. Untested |
+| `0066-pmdomain-samsung-exynos8895-g3d-domain.patch` | `samsung,exynos8895-pd-g3d`: the vendor CMU_G3D steps around power on/off (PLL_G3D, bus mux), values restored from before power-off; `exynos_pm_domains.g3d_off=0` keeps it on. Untested |
+| `0067-pm-devfreq-hold-target-changes-while-the-device-is-suspended.patch` | devfreq: no target change while the device is suspended (thermal QoS would send ACPM g3d requests with pd_g3d off); resume rate clamped to the range |
+| `0068-arm64-dts-exynos8895-gpu-power-domain.patch` | `pd_g3d` as the GPU's domain; `opp-suspend` on 260 MHz so the GPU's MIF vote drops while it sleeps |
+| `0069-scsi-ufs-exynos8895-keep-the-link-active-in-system-sleep.patch` | UFS: system sleep keeps the link, device and clocks up (spm_lvl 0, no ufshcd_system_suspend): hibern8 is untested |
+| `0070-power-supply-max77865-system-sleep.patch` | Charger refuses system sleep while plugged in (`sleep_on_charger=1` overrides); poll stopped across sleep on battery |
+| `0071-usb-typec-s2mm005-system-sleep.patch` | Type-C: poll work stopped across sleep, one read on resume |
+| `0072-arm64-dts-exynos8895-dreamlte-usb-c-wakes-the-system.patch` | `wakeup-source` on the S2MM005: plugging a cable or dock wakes the phone |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
 

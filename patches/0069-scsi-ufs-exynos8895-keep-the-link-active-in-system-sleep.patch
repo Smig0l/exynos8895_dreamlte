@@ -1,0 +1,87 @@
+scsi: ufs: exynos: keep the Exynos8895 link active in system sleep
+
+Hibern8, device sleep and clock gating have never been tested with the
+Exynos8895 UFS host, and the root filesystem lives on it. For s2idle,
+where nothing loses power, keep it all up: new option
+EXYNOS_UFS_OPT_KEEP_ACTIVE_IN_SLEEP sets spm_lvl 0 (device and link
+active) and skips ufshcd_system_suspend()/resume() (which would gate the
+UniPro and bus clocks with the link active). Runtime PM is unchanged.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index dc7205280..9f24ed902 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -1318,6 +1318,9 @@ static inline void exynos_ufs_priv_init(struct ufs_hba *hba,
+ {
+ 	ufs->hba = hba;
+ 	ufs->opts = ufs->drv_data->opts;
++
++	if (ufs->opts & EXYNOS_UFS_OPT_KEEP_ACTIVE_IN_SLEEP)
++		hba->spm_lvl = UFS_PM_LVL_0;
+ 	ufs->rx_sel_idx = PA_MAXDATALANES;
+ 	if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_RX_SEL_IDX)
+ 		ufs->rx_sel_idx = 0;
+@@ -2260,7 +2263,8 @@ static const struct exynos_ufs_drv_data exynos8895_ufs_drvs = {
+ 				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT |
+ 				  EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO |
+ 				  EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK |
+-				  EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK,
++				  EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK |
++				  EXYNOS_UFS_OPT_KEEP_ACTIVE_IN_SLEEP,
+ 	.iocc_mask		= EXYNOS8895_UFS_SHARABLE,
+ 	.drv_init		= exynos8895_ufs_drv_init,
+ 	.pre_link		= exynos8895_ufs_pre_link,
+@@ -2616,8 +2620,33 @@ static const struct of_device_id exynos_ufs_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, exynos_ufs_of_match);
+ 
++#ifdef CONFIG_PM_SLEEP
++static bool exynos_ufs_keep_active(struct device *dev)
++{
++	struct ufs_hba *hba = dev_get_drvdata(dev);
++	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
++
++	return ufs->opts & EXYNOS_UFS_OPT_KEEP_ACTIVE_IN_SLEEP;
++}
++
++static int exynos_ufs_system_suspend(struct device *dev)
++{
++	if (exynos_ufs_keep_active(dev))
++		return 0;
++	return ufshcd_system_suspend(dev);
++}
++
++static int exynos_ufs_system_resume(struct device *dev)
++{
++	if (exynos_ufs_keep_active(dev))
++		return 0;
++	return ufshcd_system_resume(dev);
++}
++#endif
++
+ static const struct dev_pm_ops exynos_ufs_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(ufshcd_system_suspend, ufshcd_system_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(exynos_ufs_system_suspend,
++				exynos_ufs_system_resume)
+ 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
+ 	.prepare	 = ufshcd_suspend_prepare,
+ 	.complete	 = ufshcd_resume_complete,
+diff --git a/drivers/ufs/host/ufs-exynos.h b/drivers/ufs/host/ufs-exynos.h
+index 633a8597a..a7aa34f84 100644
+--- a/drivers/ufs/host/ufs-exynos.h
++++ b/drivers/ufs/host/ufs-exynos.h
+@@ -248,6 +248,12 @@ struct exynos_ufs {
+ #define EXYNOS_UFS_OPT_UPMCRS_FROM_UNIPRO	BIT(8)
+ #define EXYNOS_UFS_OPT_SKIP_SYNC_PATTERN_MASK	BIT(9)
+ #define EXYNOS_UFS_OPT_HCI_NEEDS_CORE_CLK	BIT(10)
++/*
++ * Hibern8, device sleep and clock gating are untested: system sleep keeps
++ * the link and the device active and the clocks on (spm_lvl 0, no
++ * ufshcd_system_suspend()). Enough for s2idle, where nothing loses power.
++ */
++#define EXYNOS_UFS_OPT_KEEP_ACTIVE_IN_SLEEP	BIT(11)
+ };
+ 
+ #define for_each_ufs_rx_lane(ufs, i) \
