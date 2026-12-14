@@ -13,7 +13,7 @@
 #   EMAIL=name@example.com
 #   PASSWORD=secret
 # Without EMAIL and PASSWORD the script exits and nothing is sent.
-import base64, json, os, socket, sys, time, urllib.request
+import base64, json, os, re, socket, sys, time, urllib.request
 from urllib.parse import urlsplit
 
 CRED = "/etc/s8-kiosk/credentials"
@@ -97,9 +97,26 @@ FILL = """(function(e, p) {
  return 'submitted';
 })(%s, %s)""" % (json.dumps(cred["EMAIL"]), json.dumps(cred["PASSWORD"]))
 
+# Run as long as the sway that started us (its PID is in SWAYSOCK,
+# sway-ipc.<uid>.<pid>.sock): a new sway creates wayland-1 again, so the
+# Wayland socket alone kept an old instance running next to the new one.
+m = re.search(r"sway-ipc\.\d+\.(\d+)\.sock$", os.environ.get("SWAYSOCK", ""))
+SWAY_PID = m.group(1) if m else None
+
+
+def sway_alive():
+    if SWAY_PID:
+        try:
+            with open(f"/proc/{SWAY_PID}/comm") as f:
+                return f.read().strip() == "sway"
+        except OSError:
+            return False
+    return os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/0"),
+                                       os.environ.get("WAYLAND_DISPLAY", "wayland-1")))
+
+
 last = -RETRY      # first try at once, even right after boot
-while os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/0"),
-                                  os.environ.get("WAYLAND_DISPLAY", "wayland-1"))):
+while sway_alive():
     time.sleep(3)
     try:
         tabs = json.load(urllib.request.urlopen(DEVTOOLS, timeout=5))
