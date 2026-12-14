@@ -3,13 +3,15 @@
 # TESTPLAN-CRASHLOG.md has the order of the tests.
 #
 #   s8-crashlog status          S-Boot command line, reset reason, watchdog,
-#                               ramoops, pstore files, probe state
-#   s8-crashlog arm [tag]       write a pattern into every memory probe
-#                               (patch 0075) and a marker into ramoops
-#                               (/dev/pmsg0 and the console); then reset
-#                               the phone any way you like
-#   s8-crashlog check           after the reset: which probes kept the
-#                               pattern, did the ramoops marker survive
+#                               ramoops, pstore files
+#   s8-crashlog arm [tag]       write a marker into ramoops (/dev/pmsg0
+#                               and the console); then reset the phone
+#                               any way you like
+#   s8-crashlog check           after the reset: did the marker survive
+#
+# Memory probes: a DT with reserved-memory "memprobe@..." no-map nodes
+# (as the first version of patch 0075 had) also gets a pattern written
+# into each and checked after the reset; without them that part is quiet.
 #   s8-crashlog test warm       arm, then reboot (syscon SWRESET)
 #   s8-crashlog test panic      arm, then crash the kernel (sysrq c):
 #                               panic, reboot after 10 s (PANIC_TIMEOUT)
@@ -177,10 +179,9 @@ def pstore_files():
 
 
 def probe_state(nonce=None):
-    say("== memory probes")
     ps = probes()
-    if not ps:
-        say("no memprobe nodes in reserved-memory (patch 0075)")
+    if ps:
+        say("== memory probes")
     for name, addr in ps:
         try:
             say("  %-20s 0x%09x %s" % (name, addr, read_probe(addr, nonce or 0)))

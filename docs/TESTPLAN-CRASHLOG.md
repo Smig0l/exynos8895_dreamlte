@@ -183,9 +183,12 @@ Result: not run (needs hands on the phone).
 
 ## 6. Then
 
-- Pick the ramoops address from the probes that were `KEPT` after 2-4 (and
-  from S-Boot's `ess_setup=` / `sec_debug.base=`), move the ramoops node
-  there in 0075 and drop the probes.
+- Done (2026-12-14): ramoops stays at 0x92000000, which S-Boot keeps over
+  every kind of reset tested; its own logs start right after it
+  (`sec_avc_log` 0x92202000, `sec_debug.base` 0x92286000). The probes are
+  dropped from 0075 again (six KEPT every time, `b0000000` zeroed);
+  `s8-crashlog` still handles them if a DT has `memprobe@` nodes. Tests
+  2-4 without probes: run them as above and read only the marker lines.
 - Run the docked overnight idle test (K2, HANDOFF-CPU.md §1 item 1). A
   freeze should now end in a reset within ~30 s, with the last console
   lines in `/var/lib/systemd/pstore/`.

@@ -1,0 +1,48 @@
+arm64: dts: exynos8895-dreamlte: larger ramoops
+
+ramoops grows from 32 KiB to 1 MiB at the same address: 6 dump records
+of 64 KiB, 512 KiB console, 128 KiB pmsg for userspace markers. It keeps
+ramoops' default mapping, write-combine (Normal non-cacheable), so a hard
+freeze leaves the last console lines in DRAM. Not "unbuffered": that maps
+it as Device memory, and the unaligned copy_from_user of a /dev/pmsg0
+write takes an alignment fault there (oops in persistent_ram_update_user,
+kernel #71).
+
+Tested on phone 2 (kernels #72-#75): S-Boot keeps 0x92000000-0x920fffff
+over a warm reboot, a panic and a watchdog reset; console, dump and pmsg
+records all come back. Its own logs start right after it
+(sec_avc_log=0x40000@0x92202000, sec_debug.base=0x100000@0x92286000).
+Seven 4 KiB probe regions used to check this are dropped again: six were
+kept over every reset, 0xb0000000 was zeroed each time.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index da02b557a8f27..94078e970c75f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -48,11 +48,21 @@ reserved-memory {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
++		/*
++		 * 1 MiB: 6 dump records of 64 KiB, 512 KiB console, 128 KiB
++		 * for /dev/pmsg0, write-combined so the last lines are in DRAM
++		 * when the SoC freezes. S-Boot leaves it alone over warm
++		 * reboots, panics and watchdog resets (TESTPLAN-CRASHLOG.md).
++		 * uniLoader puts the kernel at 0x90000000; its image
++		 * (image_size in the Image header) must end below this.
++		 */
+ 		ramoops@92000000 {
+ 			compatible = "ramoops";
+-			reg = <0 0x92000000 0x8000>;
+-			record-size = <0x4000>;
+-			console-size = <0x4000>;
++			reg = <0 0x92000000 0x100000>;
++			record-size = <0x10000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x20000>;
++			/* not "unbuffered": Device memory, pmsg's unaligned writes fault */
+ 		};
+ 
+ 		cont_splash_mem: framebuffer@cc000000 {
