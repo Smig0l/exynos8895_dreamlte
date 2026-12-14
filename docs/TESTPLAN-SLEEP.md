@@ -30,7 +30,9 @@ cat /sys/module/exynos_pm_domains/parameters/g3d_off   # Y
 Expected: no `Power domain G3D ... failed`, no `PLL_G3D not locked`; G3D
 listed in `pm_genpd_summary` with `13900000.gpu` under it.
 
-Result:
+Result (2026-12-14, phone 2 docked, kernel #71-#73 = this series with
+0073-0075 on top): boots, no G3D or PLL errors; G3D in pm_genpd_summary
+with `13900000.gpu`; `[s2idle]`, `freeze mem`; `g3d_off` Y.
 
 ---
 
@@ -63,7 +65,11 @@ Expected: G3D `off` while idle, `on` during the run; glmark2 renders and
 scores as before (compare with HANDOFF-GPU §6); no new panfrost faults, no
 `PLL_G3D not locked`.
 
-Result:
+Result (kiosk instead of glmark2): with Chromium stopped, G3D `off-0`,
+GPU `suspended` at 260 MHz; back `on`/`active` within 3 s of resuming
+it. G3D total idle time 160 s in a 5-minute boot with the kiosk. One
+`js fault ... DATA_INVALID_FAULT` (a known Chromium one, HANDOFF-GPU §7;
+the boot before had one too). glmark2 not run.
 
 ### A2. Desktop and kiosk
 
