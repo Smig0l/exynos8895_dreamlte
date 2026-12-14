@@ -110,7 +110,10 @@ usb_report() {
 
 usb_gadget
 mount -t debugfs none /sys/kernel/debug 2>/dev/null
-# Quiet the console so the report stays readable in a photo.
+# Quiet the console so the report stays readable in a photo; the level is
+# restored before switch_root, or the ramoops console only gets
+# emergencies and a hang leaves no last lines (TESTPLAN-CRASHLOG.md).
+CONSOLE_LEVEL=$(cut -f1 /proc/sys/kernel/printk)
 dmesg -n 1
 usb_report
 # Only touch PHY registers if the driver bound (its clocks are then on),
@@ -165,6 +168,7 @@ switch_to() { # <device> <description>; returns only on failure
 	done
 	killall udhcpd telnetd 2>/dev/null
 	umount /sys/kernel/debug /sys/fs/pstore 2>/dev/null
+	[ -n "$CONSOLE_LEVEL" ] && echo "$CONSOLE_LEVEL" > /proc/sys/kernel/printk
 	mount --move /dev /newroot/dev
 	mount --move /sys /newroot/sys
 	mount --move /proc /newroot/proc

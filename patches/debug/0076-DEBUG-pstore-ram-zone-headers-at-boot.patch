@@ -1,0 +1,35 @@
+DEBUG: pstore/ram: print each zone header found at boot
+
+Test-only (patches/debug/): logs the raw sig/start/size of every ramoops
+zone and the bytes at the start and around the write pointer, to see
+what S-Boot leaves of the console zone after a watchdog reset
+(TESTPLAN-CRASHLOG.md test 4).
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
+index ae941777037b8..8d87b84028a2e 100644
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -543,6 +543,21 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
+ 
+ 	sig ^= PERSISTENT_RAM_SIG;
+ 
++	{
++		/* 8895dbg: raw zone header as found at boot (TESTPLAN-CRASHLOG) */
++		u32 st = atomic_read(&prz->buffer->start);
++		u32 sz = atomic_read(&prz->buffer->size);
++		size_t at = st >= 32 && st <= prz->buffer_size ? st - 32 : 0;
++
++		pr_info("8895dbg: %s @%pa len %zu: sig %08x (want %08x) start %u size %u\n",
++			prz->label ?: "?", &prz->paddr, prz->buffer_size,
++			prz->buffer->sig, sig, st, sz);
++		pr_info("8895dbg: %s data[0..31] %32ph\n", prz->label ?: "?",
++			prz->buffer->data);
++		pr_info("8895dbg: %s data[%zu..+31] %32ph\n", prz->label ?: "?",
++			at, prz->buffer->data + at);
++	}
++
+ 	if (prz->buffer->sig == sig) {
+ 		if (buffer_size(prz) == 0 && buffer_start(prz) == 0) {
+ 			pr_debug("found existing empty buffer\n");

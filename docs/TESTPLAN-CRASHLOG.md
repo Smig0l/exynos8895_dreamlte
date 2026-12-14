@@ -112,9 +112,8 @@ that is `overwritten` with a pattern is memory S-Boot uses itself.
 Result: probes KEPT except `b0000000` (zeroed by S-Boot on every reset);
 pmsg marker FOUND. The old 32 KiB ramoops also survived the #62 -> #69
 warm reboot (console-ramoops-0 recovered).
-Note: systemd-pstore deleting `console-ramoops-0` at boot makes ramoops
-zap the live console zone, so a console record only has what was logged
-after systemd-pstore ran (~15 s into the boot).
+Note: the short console records here (only the shutdown lines) were not
+the zap: the initramfs left the console loglevel at 1 (see test 4).
 
 ## 3. Panic
 
@@ -156,10 +155,17 @@ driver does clear it (`s3c2410wdt_automatic_disable_wdt(wdt, false)` at
 probe), so 0073 now sets `QUIRK_HAS_PMU_AUTO_DISABLE`. #73: DISABLE_WDT and
 MASK both 0xfeffffff while running; `test wdt` resets after ~10 s,
 `last reset was the WATCHDOG`, RST_STAT 0x01000000, S-Boot
-`reset_reason=3`, probes KEPT, pmsg marker FOUND. **Open: no console
-record after a watchdog reset** (it survives warm reboots and panics):
-S-Boot's watchdog path may touch the console zone, or the zone header is
-lost; next try: a memprobe inside 0x92040000-0x920bffff.
+`reset_reason=3`, probes KEPT, pmsg marker FOUND. At first no console
+record survived a watchdog reset. A debug print of the zone headers at
+boot (patches/debug/0076) showed the console zone intact (valid sig, old
+text) but empty: nothing had been written to it. Cause: `initramfs/init`
+ran `dmesg -n 1` for its bring-up report and never restored it, so in
+Debian every console, ramoops included, only got emergency messages
+(`reboot: Restarting system`, panics). The init now restores the level
+before switch_root. #75: `/proc/sys/kernel/printk` 7, `test wdt` →
+console and pmsg markers both FOUND, the console ending with the marker
+written just before the reset. Layout for reference: dmesg 6 × 64 KiB at
+0x92000000, console 0x92060000-0x920dffff, pmsg 0x920e0000-0x920fffff.
 
 ## 5. Forced restart (Vol Down + Power)
 
