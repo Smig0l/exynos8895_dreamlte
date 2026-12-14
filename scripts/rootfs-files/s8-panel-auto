@@ -5,8 +5,11 @@
 # "Off" is both: sway stops driving the panel (output power off: no
 # compositing for it, DECON0 shows S-Boot's black buffer) and the
 # backlight class device sleeps (bl_power 4, as s8-displayd does).
-# s8-displayd may still wake the backlight on touch or a key press; the
-# panel then shows black until the TV goes.
+# s8-displayd may still wake the backlight on a key press; the panel then
+# shows black until the TV goes. The touchscreen is inhibited while the TV
+# has the picture (input close: the controller stops sensing): with the
+# panel off it keeps interrupting (~10/s, ~200 i2c transfers/s on phone 2),
+# and a touch could only light a black panel.
 #
 # When the TV comes, the kiosk browser (Chromium) moves to it: s8-kiosk waits only
 # 30 s for DP-1 before starting on the panel, and a hub can take longer
@@ -18,13 +21,22 @@ PANEL=${S8_PANEL:-DSI-1}
 EXT=${S8_PANEL_EXT:-DP-1}
 BL=/sys/class/backlight/panel/bl_power
 
+touchscreen() {	# 1 = inhibit, 0 = back
+	for n in /sys/class/input/input*/name; do
+		[ "$(cat "$n")" = s6sy761 ] || continue
+		echo "$1" > "${n%/name}/inhibited" 2>/dev/null
+	done
+}
+
 ext_connected() { swaymsg -t get_outputs 2>/dev/null | grep -q "\"name\": \"$EXT\""; }
 
 panel() {	# on|off
 	if [ "$1" = off ]; then
 		swaymsg output "$PANEL" power off >/dev/null
 		[ -w $BL ] && echo 4 > $BL
+		touchscreen 1
 	else
+		touchscreen 0
 		[ -w $BL ] && echo 0 > $BL
 		swaymsg output "$PANEL" power on >/dev/null
 	fi
@@ -45,5 +57,6 @@ apply
 # ends when sway exits.
 swaymsg -t subscribe -m '["output"]' 2>/dev/null | while read -r _; do apply; done
 
-# sway is gone: leave the panel on for the text console.
+# sway is gone: leave the panel and touch on for the text console.
+touchscreen 0
 [ -w $BL ] && echo 0 > $BL

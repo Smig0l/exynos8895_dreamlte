@@ -765,7 +765,7 @@ P5 = K4.)
 | K7 | System idle (SICD) / s2idle | s2idle written (0069-0072), untested; SICD deferred, no gain docked (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
 | K9 | Direct scanout of a fullscreen client | **done docked** (0076-0078 + `s8-gbm-linear.so`): sway's GPU time 1.5 s/10 s → 0, kiosk 4.75 → 4.62-4.66 W (TESTPLAN-SCANOUT.md). Panel (scale 3) not checked |
-| K10 | What the DP output costs | open: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
+| K10 | What the DP output costs | **link parked while the output is off (0079, ~0.93 W saved, #82)**; live TV output ~1.15 W, hub ≈ 0 (§8.6); plugged-in readings low by ~0.4 W. Earlier: docked quiet 3.25 W (phone 2) vs panel 1.15 W (phone 1), not a fair A/B. First fix: 0061 (panel frames stopped while docked). Measure with `s8-dock-diag` (§8.6); all freezes so far were docked |
 
 ### 8.4 K9: why sway composites every frame
 
@@ -889,7 +889,49 @@ the busiest IRQs. Output in `/root/dock-diag-<date>.txt`. Reading it:
 - a DECON or s2mm005 IRQ rate far above the refresh rate, or a USB
   controller IRQ in the thousands, is a bug of its own.
 
-Not done yet: a run on the phone.
+First run (phone 2, kernel #80, 2026-12-14, TV 1080p30 over a 2-lane
+RBR link, zones 64-68 °C, 40 s per step, separate runs): `quiet` 3.01 W,
+`dp-off` 2.78 W, `quiet` again 2.96 W (sd 0.22 each). **The running TV
+output costs ~0.2 W**; ~2.8 W stays with DECON2 and the stream stopped.
+Cable split, same session, panel output off, Chromium paused:
+HDMI cable out with the hub kept 1.71 W (56 °C); hub out too, charger
+offline 2.11 W (53 °C). The rise unplugged is a measurement artefact
+(probable, not yet checked): with `input_current_limit` 100 mA the
+charger still feeds the system ~0.4-0.5 W, so every plugged-in reading
+here is battery-side only and low by that much (differences between
+plugged-in steps stay valid). Corrected: hub alone ≈ 0 W; **a connected
+TV costs ~1.1 W even with sway's output off** (link trained, PHY / alt
+mode up), the stream itself ~0.2 W. Phone 2 unplugged (2.1 W, panel
+off, 53 °C) is still well above phone 1's 1.15 W panel floor (36 °C):
+leakage, touch IRQs and phone differences not separated. Hot case not run.
+
+Why a connected TV costs ~1.1 W with sway's output off (read-only, same
+day): `clk_summary`, genpd, regulators, runtime PM and devfreq show no
+display/DP change between output on and off (only G3D off, GPU/MIF/core
+bus lower). In the driver, CRTC disable → `e8895_dp_stream_off()` only
+clears `VIDEO_EN`: the link stays trained (idle pattern), the sink stays
+in D0, the PHY, `PMU_DP_PHY_ENABLE`, AUX and LDO37 (VDD_DP_3P3) stay on.
+Only HPD low (`e8895_dp_hpd_work`) calls `e8895_dp_power_off()`. DECON2 /
+DP clocks are enabled once at probe (`devm_clk_bulk_get_all_enabled`)
+and stay on in every state, unplugged included. Fix to try: on stream off
+with HPD still high, sink to D3 and the same power-off but keep
+`connected` (caps already read); `e8895_dp_link_on()` powers on again
+when `!powered` (it does not today). Part of the 1.1 W is leakage (8 °C
+cooler unplugged), so the gain is ≤ 1.1 W.
+
+**Fixed by 0079** (kernel #82, phone 2, 2026-12-14): the link is parked
+(PHY, PMU DP PHY, AUX, LDO37 off, connector kept connected, EDID cached)
+whenever nothing streams. `dp-off` A/B by `exynos8895_decon.park_link`:
+on 1.67 / 1.69 W, off 2.61 W: **~0.93 W saved**, the same as unplugged.
+Off/on cycles retrain fine (1080p30), IRQ_HPD while parked powers up,
+answers and parks again. With the picture on, `quiet` is 2.83 W: a live
+TV output costs ~1.15 W over a parked one (link at RBR x2, vs 2), so the
+gain is real only while sway's DP output is off (e.g. an idle blank).
+Touch: `s8-panel-auto` inhibits the s6sy761 input while the TV has the
+picture (`/sys/class/input/inputN/inhibited`, 7 → 0 IRQ/s); s8-displayd's
+touch-wake still applies when the panel is the only display. Side find: the s6sy761 touchscreen keeps interrupting with the panel
+off (12 IRQ/s, ~200 i2c transfers/s on 108e0000, phone 2's broken
+screen); the vendor turns touch off with the display. Small, but wakes cpu0.
 
 ## 9. Big-cluster power down (K3): open
 

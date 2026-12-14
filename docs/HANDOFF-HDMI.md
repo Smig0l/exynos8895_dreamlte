@@ -502,3 +502,14 @@ happened docked. To measure when a TV is available: the HANDOFF-CPU.md §8.1 met
 the TV connected and disconnected back to back, then with the DP output
 off (`swaymsg output DP-1 power off`). `s8-dock-diag` does this in one
 run, and 0061 stops the panel's frames while docked: HANDOFF-CPU.md §8.6.
+
+Measured 2026-12-14 (phone 2, §8.6 there): a live 1080p30 output costs
+~1.15 W over an idle one, almost all of it the trained link and powered
+PHY, not the pixels. **0079** parks the link whenever nothing streams
+(output off in sway, or an adapter without a monitor): PHY, PMU DP PHY
+enable, AUX switch and LDO37 off, the connector stays connected with its
+DPCD caps and EDID cached (get_modes no longer reads AUX each time), and
+`e8895_dp_link_on()` powers up again before training. ~0.93 W saved with
+the output off; `exynos8895_decon.park_link=0` restores the old
+behaviour. DECON2 / DP clocks are still enabled once at probe and never
+gated (small, open).

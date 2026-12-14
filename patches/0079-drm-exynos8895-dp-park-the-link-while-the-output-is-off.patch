@@ -1,0 +1,187 @@
+drm: exynos8895: dp: park the link while the output is off
+
+With the monitor plugged in and its CRTC disabled (sway "output DP-1
+power off"), the TX only stopped the video: the link stayed trained and
+sent idle patterns, and the PHY, its PLL, the PMU DP PHY enable, the AUX
+switch and VDD_DP_3P3 (LDO37) stayed on. Only an unplug powered them
+down. Docked, a connected TV cost ~1.1 W more than an unplugged one with
+the output off in both cases, against ~0.2 W for the stream itself.
+
+Park the link instead: when the stream stops, and after every HPD event
+that leaves nothing to send, power everything down as on unplug but keep
+the connector connected. The DPCD caps stay cached; link_on powers the
+TX up again before training. An adapter without a monitor (sink count
+0) is powered off as if unplugged; its IRQ_HPD powers the TX up to read
+the caps again.
+
+get_modes read the EDID over AUX each time, which needs the PHY: read it
+once per monitor (powering up a parked link for the read) and serve the
+cached copy.
+
+park_link=0 (module parameter, runtime) keeps the old behaviour for A/B
+measurements.
+
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_dp.c b/drivers/gpu/drm/exynos8895/exynos8895_dp.c
+index 4244481bd1554..1abc48a85f67a 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_dp.c
++++ b/drivers/gpu/drm/exynos8895/exynos8895_dp.c
+@@ -145,6 +145,16 @@ static unsigned int min_link_rate;
+ module_param(min_link_rate, uint, 0644);
+ MODULE_PARM_DESC(min_link_rate, "Lowest link rate in kHz to train (test HBR2 with small modes; default 0: the lowest that fits)");
+ 
++/*
++ * With the CRTC off and the monitor still plugged in, the link would stay
++ * trained and the PHY, its PLL and VDD_DP_3P3 powered (~1 W docked). Park
++ * it instead: everything off as on unplug, the connector stays connected
++ * (DPCD and EDID cached), link_on powers it up again.
++ */
++static bool park_link = true;
++module_param(park_link, bool, 0644);
++MODULE_PARM_DESC(park_link, "Power the DP PHY down while the output is off but the monitor is plugged in (default on)");
++
+ #define to_dp(c) container_of(c, struct e8895_dp, connector)
+ 
+ static u32 dp_rd(struct e8895_dp *dp, u32 reg)
+@@ -286,7 +296,7 @@ static int e8895_dp_tx_init(struct e8895_dp *dp)
+ 	return 0;
+ }
+ 
+-static void e8895_dp_power_off(struct e8895_dp *dp)
++static void e8895_dp_phy_off(struct e8895_dp *dp)
+ {
+ 	lockdep_assert_held(&dp->lock);
+ 
+@@ -297,10 +307,36 @@ static void e8895_dp_power_off(struct e8895_dp *dp)
+ 	gpiod_set_value_cansleep(dp->aux_oe, 0);
+ 	e8895_dp_ldo(dp, false);
+ 	dp->powered = false;
++}
++
++static void e8895_dp_power_off(struct e8895_dp *dp)
++{
++	e8895_dp_phy_off(dp);
+ 	dp->connected = false;
++	drm_edid_free(dp->edid);
++	dp->edid = NULL;
+ 	dev_dbg(dp->dev, "powered off\n");
+ }
+ 
++/*
++ * HPD high, nothing to send: power down. A monitor stays connected (caps
++ * and EDID cached); an adapter without one is powered off as if unplugged,
++ * its IRQ_HPD powers us up again to read the caps.
++ */
++static void e8895_dp_park(struct e8895_dp *dp)
++{
++	lockdep_assert_held(&dp->lock);
++
++	if (!park_link || !dp->powered || dp->streaming)
++		return;
++	if (dp->connected) {
++		e8895_dp_phy_off(dp);
++		dev_dbg(dp->dev, "link parked\n");
++	} else {
++		e8895_dp_power_off(dp);
++	}
++}
++
+ static int e8895_dp_power_on(struct e8895_dp *dp)
+ {
+ 	int ret;
+@@ -692,6 +728,11 @@ int e8895_dp_link_on(struct e8895_dp *dp, const struct drm_display_mode *mode)
+ 		ret = -ENODEV;
+ 		goto out;
+ 	}
++	if (!dp->powered) {	/* parked */
++		ret = e8895_dp_power_on(dp);
++		if (ret)
++			goto out;
++	}
+ 
+ 	drm_dp_dpcd_write_byte(&dp->aux, DP_SET_POWER, DP_SET_POWER_D0);
+ 	usleep_range(1000, 2000);
+@@ -700,6 +741,7 @@ int e8895_dp_link_on(struct e8895_dp *dp, const struct drm_display_mode *mode)
+ 	if (ret) {
+ 		dev_err(dp->dev, "no link for %s (%d kHz): %d\n", mode->name,
+ 			mode->clock, ret);
++		e8895_dp_park(dp);
+ 	} else {
+ 		dp->streaming = true;
+ 		dp->clock = mode->clock;
+@@ -742,6 +784,8 @@ void e8895_dp_stream_off(struct e8895_dp *dp)
+ 	/* unplugged while the CRTC was on: power off now */
+ 	if (dp->powered && !READ_ONCE(dp->hpd))
+ 		e8895_dp_power_off(dp);
++	else
++		e8895_dp_park(dp);
+ 	mutex_unlock(&dp->lock);
+ }
+ 
+@@ -804,9 +848,12 @@ static void e8895_dp_hpd_work(struct work_struct *work)
+ 	if (hpd) {
+ 		if (!dp->powered)
+ 			e8895_dp_power_on(dp);
+-		if (dp->powered && !dp->connected)
++		if (dp->powered && !dp->connected) {
+ 			dp->connected = !e8895_dp_read_caps(dp);
+-		else if (dp->connected && drm_dp_is_branch(dp->dpcd) &&
++			/* a new monitor: get_modes reads its EDID */
++			drm_edid_free(dp->edid);
++			dp->edid = NULL;
++		} else if (dp->connected && drm_dp_is_branch(dp->dpcd) &&
+ 			 drm_dp_read_sink_count(&dp->aux) == 0)
+ 			dp->connected = false;	/* monitor left the adapter */
+ 		/* IRQ_HPD: ack the sink's service IRQs, retrain if needed */
+@@ -820,6 +867,7 @@ static void e8895_dp_hpd_work(struct work_struct *work)
+ 		}
+ 		if (dp->connected && dp->streaming && e8895_dp_link_bad(dp))
+ 			failed = e8895_dp_retrain(dp, "link lost") != 0;
++		e8895_dp_park(dp);
+ 	} else {
+ 		dp->connected = false;
+ 		if (dp->powered && !dp->streaming)
+@@ -863,8 +911,19 @@ static int e8895_dp_get_modes(struct drm_connector *connector)
+ 	const struct drm_edid *drm_edid = NULL;
+ 	int count;
+ 
+-	if (READ_ONCE(dp->connected))
+-		drm_edid = drm_edid_read_ddc(connector, &dp->aux.ddc);
++	/*
++	 * Read once per monitor and cached: the PHY may be parked, then it
++	 * is powered up for the read and parked again.
++	 */
++	mutex_lock(&dp->lock);
++	if (dp->connected && !dp->edid &&
++	    (dp->powered || !e8895_dp_power_on(dp))) {
++		dp->edid = drm_edid_read_ddc(connector, &dp->aux.ddc);
++		e8895_dp_park(dp);
++	}
++	if (dp->connected)
++		drm_edid = drm_edid_dup(dp->edid);
++	mutex_unlock(&dp->lock);
+ 	drm_edid_connector_update(connector, drm_edid);
+ 	count = drm_edid_connector_add_modes(connector);
+ 	drm_edid_free(drm_edid);
+diff --git a/drivers/gpu/drm/exynos8895/exynos8895_drv.h b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+index 6a1c151c6b512..3993e0eb20cc6 100644
+--- a/drivers/gpu/drm/exynos8895/exynos8895_drv.h
++++ b/drivers/gpu/drm/exynos8895/exynos8895_drv.h
+@@ -17,6 +17,8 @@
+ #include <drm/drm_encoder.h>
+ #include <drm/drm_plane.h>
+ 
++struct drm_edid;
++
+ struct acpm_handle;
+ struct clk_bulk_data;
+ struct faux_device;
+@@ -69,7 +71,8 @@ struct e8895_dp {
+ 
+ 	struct mutex lock;	/* everything below, and the TX registers */
+ 	bool powered;
+-	bool connected;		/* powered and the sink answers on AUX */
++	bool connected;		/* the sink answered on AUX (PHY may be parked) */
++	const struct drm_edid *edid;	/* read at connect, for get_modes */
+ 	bool streaming;
+ 	bool plug_a;		/* orientation at power-on (gpi1-7) */
+ 	int max_lanes;
