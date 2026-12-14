@@ -9,8 +9,10 @@ Set the zone up for IPA: a switch-on trip at 70 C, the existing 83 C trip
 as the control temperature, and the big cluster, the little cluster and
 the GPU as power actors on it, so one budget is shared by all three.
 Give the GPU an energy model: the vendor's gpu_power_coeff (625), on the
-same scale as the CPU coefficients of patch 0032. sustainable-power 500
-mW in those units is a first guess, to be tuned on the phone in sysfs.
+same scale as the CPU coefficients of patch 0032. sustainable-power 1200
+mW in those units, tuned on phone 2 with the kiosk: at 500 IPA trimmed
+the little cluster and the GPU from 70 C on with no change in temperature
+or power; at 1200 it leaves them alone below the 83 C control point.
 
 The governor stays step_wise by default; userspace switches big0 to
 power_allocator (90-s8-thermal.rules). With step_wise, the 83 C trip now
@@ -52,14 +54,14 @@ index d47032a8c..53a6ea007 100644
 +		 * (udev 90-s8-thermal.rules); with step_wise the 83 C trip
 +		 * throttles all three step by step. sustainable-power is in the
 +		 * energy model's units (CPU and GPU coefficients from the vendor
-+		 * tables, which read low against measured power) and is a
-+		 * first guess: tune it in sysfs (HANDOFF-CPU.md §5.4).
++		 * tables, which read low against measured power), tuned with
++		 * the kiosk (HANDOFF-CPU.md §5.4).
 +		 */
  		big0-thermal {
  			polling-delay-passive = <100>;
  			polling-delay = <1000>;
  			thermal-sensors = <&tmu_top 0>;
-+			sustainable-power = <500>;
++			sustainable-power = <1200>;
  
  			trips {
 +				big0_switch_on: big0-switch-on {

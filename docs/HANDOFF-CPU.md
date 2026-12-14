@@ -387,7 +387,7 @@ big1-4.
 
 Open: threshold interrupts, the hardware trip.
 
-### 5.4 Power allocator on big0 (K6, patch 0062, untested)
+### 5.4 Power allocator on big0 (K6, patch 0062)
 
 The vendor runs IPA on the big zone (switch on 55 °C, control 83 °C,
 sustainable power 2000 mW, big cluster only) and on the GPU zone (78/88 °C).
@@ -412,6 +412,22 @@ step_wise as a backstop (little 86, GPU 88, big1-4 103 °C).
 - Config: `THERMAL_GOV_POWER_ALLOCATOR DEVFREQ_THERMAL ENERGY_MODEL`.
 - Tuning in `/sys/class/thermal/thermal_zoneN/`: `sustainable_power`,
   `k_po`, `k_pu`, `k_i`, `integral_cutoff`. Test: docs/TESTPLAN-DOCKED.md §3.
+  Writing `sustainable_power` re-estimates the PID constants (1200: k_po
+  94, k_pu 189, k_i 18; 500: 39, 78, 7).
+
+**Tuned (phone 2, kernel #82, kiosk on the TV, 2026-12-14)**: 5-minute
+blocks alternating IPA and step_wise, charger held off, logged every 2 s.
+With 0079 and K9 the kiosk sits at big0 ~74 °C (peaks 80-85), below the
+83 °C control point. sustainable_power 500: IPA trims from the 70 °C
+switch-on, little capped ~1.5 GHz, GPU cooled half the time, mean little
+clock 1087 vs 1178-1193 MHz with step_wise, and nothing back: big0 mean
+73.5-74.1 vs 73.5-73.6 °C, power 4.27-4.46 vs 4.20-4.24 W (noise).
+sustainable_power 1200: little cap 1668 MHz, GPU cooled 9 % of the time,
+big0 mean 75.5 °C, max 85, 4.35 W; step_wise right after 76.6 °C, max 84,
+4.50 W (its 83 °C trip throttled all three 28 % of the time). **1200 is
+now the DT default (0062)**: IPA stays out of the way at the kiosk load
+and still shares one budget above 83 °C. The heavy-load case (4 busy
+loops, §5.3) has not been rerun under IPA.
 
 ## 6. CPU idle (patches 0034, 0035)
 
@@ -761,7 +777,7 @@ P5 = K4.)
 | K3 | Big-cluster power down (CPD) | second attempt written (0064/0065, off by default): vendor PMU init + CPD with the droop detector step and status waits (§9.4); untested |
 | K4 | GPU domain off when idle | written (0066-0068), untested; ~0.02 W plus the MIF vote now dropping while the GPU sleeps (§7.2) |
 | K5 | Lighter GPU → MIF vote | no clear gain on the panel (§7.5) |
-| K6 | Thermal IPA | written (0062 + udev rule): big0 zone, big + little + GPU as actors (§5.4); untested, `sustainable_power` to tune |
+| K6 | Thermal IPA | **done**: 0062 + udev rule, big0 zone, big + little + GPU as actors; sustainable_power 1200 from a 30-min A/B with the kiosk (§5.4) |
 | K7 | System idle (SICD) / s2idle | s2idle written (0069-0072), untested; SICD deferred, no gain docked (§10) |
 | K8 | INT / DISP bus DVFS, clock gating | open; INT follows MIF in the APM, DISP not scaled, gating gain low (§7.6) |
 | K9 | Direct scanout of a fullscreen client | **done docked** (0076-0078 + `s8-gbm-linear.so`): sway's GPU time 1.5 s/10 s → 0, kiosk 4.75 → 4.62-4.66 W (TESTPLAN-SCANOUT.md). Panel (scale 3) not checked |

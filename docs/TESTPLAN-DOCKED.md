@@ -129,6 +129,11 @@ trims the little cluster (down to 598 MHz at times) and the GPU (max 455
 MHz), leaves big at 2314 MHz; no step_wise cooling state in use. The
 10-minute A/B against step_wise is not done (tests kept <= 60 s).
 
+A/B done 2026-12-14 (kernel #82, 30 min in 5-minute blocks, logger in
+the background): sustainable_power 500 only trimmed the little cluster and
+GPU at no thermal or power gain; 1200 adopted as the DT default (results
+in HANDOFF-CPU.md §5.4).
+
 ## 4. Patch 0063: charge current capped while the charger is hot
 
 ```sh
