@@ -1,0 +1,91 @@
+arm64: dts: exynos8895-dreamlte: larger ramoops, memory probes
+
+ramoops grows from 32 KiB to 1 MiB (512 KiB console, 4 x 64 KiB dump
+records, 128 KiB pmsg for userspace markers). It keeps ramoops' default
+mapping, write-combine (Normal non-cacheable), so a hard freeze leaves
+the last console lines in DRAM. Not "unbuffered": that maps it as Device
+memory, and the unaligned copy_from_user of a /dev/pmsg0 write takes an
+alignment fault there (oops in persistent_ram_update_user, kernel #71).
+
+Seven 4 KiB no-map regions spread over the three DRAM banks let a test
+write a pattern before a reset and see which memory S-Boot leaves alone
+(s8-crashlog). The old 32 KiB ramoops at 0x92000000 did survive a warm
+reboot on 2026-12-14 (console-ramoops-0 recovered after the #62 -> #69
+reboot); panics and watchdog resets are still to be checked.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index bdc12dd23..8be9abb92 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -117,11 +117,66 @@ reserved-memory {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
++		/*
++		 * 1 MiB: 4 dump records of 64 KiB, 512 KiB console, 128 KiB
++		 * for /dev/pmsg0, write-combined so the last lines are in DRAM when
++		 * the SoC freezes. uniLoader puts the kernel at 0x90000000; its
++		 * image (image_size in the Image header) must end below this.
++		 * Whether S-Boot keeps this memory over a reset is tested with
++		 * s8-crashlog (TESTPLAN-CRASHLOG.md).
++		 */
+ 		ramoops@92000000 {
+ 			compatible = "ramoops";
+-			reg = <0 0x92000000 0x8000>;
+-			record-size = <0x4000>;
+-			console-size = <0x4000>;
++			reg = <0 0x92000000 0x100000>;
++			record-size = <0x10000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x20000>;
++			/* not "unbuffered": Device memory, pmsg's unaligned writes fault */
++		};
++
++		/*
++		 * Memory probes: 4 KiB each, no-map so /dev/mem may reach them.
++		 * s8-crashlog writes a pattern into each before a reset and
++		 * checks after it which ones S-Boot left alone, to pick where
++		 * ramoops goes. 0x86100000 is inside the vendor exynos-snapshot
++		 * region (ess_setup=0x86000000 in the vendor DT), past the bytes
++		 * its header uses. Avoided: uniLoader (0x87000000, ~27 MiB),
++		 * the initramfs (0x84000000), the kernel (0x90000000), Samsung's
++		 * param block (0xa0000000), the framebuffer (0xcc000000).
++		 */
++		memprobe@86100000 {
++			reg = <0 0x86100000 0x1000>;
++			no-map;
++		};
++
++		memprobe@8f000000 {
++			reg = <0 0x8f000000 0x1000>;
++			no-map;
++		};
++
++		memprobe@9f000000 {
++			reg = <0 0x9f000000 0x1000>;
++			no-map;
++		};
++
++		memprobe@b0000000 {
++			reg = <0 0xb0000000 0x1000>;
++			no-map;
++		};
++
++		memprobe@bc700000 {
++			reg = <0 0xbc700000 0x1000>;
++			no-map;
++		};
++
++		memprobe@f0000000 {
++			reg = <0 0xf0000000 0x1000>;
++			no-map;
++		};
++
++		memprobe@8f0000000 {
++			reg = <0x8 0xf0000000 0x1000>;
++			no-map;
+ 		};
+ 
+ 		cont_splash_mem: framebuffer@cc000000 {

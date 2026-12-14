@@ -1,0 +1,153 @@
+dreamlte: pass S-Boot's dtb and command line on to Linux
+
+S-Boot starts the boot.img kernel like a Linux kernel, with its own dtb in
+x0. uniLoader replaced x0 with the embedded dtb without looking at it, so
+S-Boot's command line was lost, and with it ess_setup=, sec_debug.base= and
+the other addresses of memory S-Boot keeps over a reset (where Samsung's
+kernel keeps the logs it shows after a crash).
+
+start.S keeps x0-x3 at entry in prev_boot_regs (.data: the BSS is cleared
+right after). The relocation in reloc.S does not touch x0. The dreamlte
+board then adds to /chosen:
+
+  uniloader,sboot-regs      x0-x3 at entry
+  uniloader,sboot-dtb       "ok", or why the dtb could not be read
+  uniloader,sboot-bootargs  S-Boot's /chosen/bootargs
+  uniloader,sboot-dtb-blob  the whole S-Boot dtb, if it fits the buffer
+
+x0 is only read if it is 8-byte aligned and in the first two DRAM banks,
+and not inside uniLoader's own (relocated) image.
+
+Assisted-by: Claude (Anthropic)
+---
+diff --git a/arch/aarch64/start.S b/arch/aarch64/start.S
+index cc990c8..6fd133b 100644
+--- a/arch/aarch64/start.S
++++ b/arch/aarch64/start.S
+@@ -23,6 +23,16 @@ _stack_size:
+ .align 4
+ #endif
+ ENTRY(_start)
++	/*
++	 * Keep the registers the previous bootloader passed (x0 is the dtb
++	 * pointer in the arm64 Linux boot protocol) for boards that want to
++	 * read its dtb. In .data: the BSS is cleared below.
++	 */
++	adrp	x9, prev_boot_regs
++	add	x9, x9, #:lo12:prev_boot_regs
++	stp	x0, x1, [x9]
++	stp	x2, x3, [x9, #16]
++
+ 	/* Set up the base address for the stack */
+ 	adrp    x0, _stack_end      /* Load page of the _stack_end symbol */
+ 	add     x0, x0, #:lo12:_stack_end  /* Add the offset within the page */
+@@ -61,6 +71,13 @@ ENTRY(_start)
+ 	bl main
+ END(_start)
+ 
++	.section .data
++	.align 3
++	.global prev_boot_regs
++prev_boot_regs:
++	.quad 0, 0, 0, 0
++
++.section .text
+ ENTRY(load_kernel_and_jump)
+ 	br	x4
+ END(load_kernel_and_jump)
+diff --git a/board/samsung/board-dreamlte.c b/board/samsung/board-dreamlte.c
+index 2cb6425..776354d 100644
+--- a/board/samsung/board-dreamlte.c
++++ b/board/samsung/board-dreamlte.c
+@@ -169,9 +169,91 @@ err:
+ 	}
+ }
+ 
++/*
++ * S-Boot's own dtb. S-Boot passes it in x0 (start.S keeps it in
++ * prev_boot_regs) with its command line in /chosen bootargs, among it
++ * ess_setup=<addr>: the base of Samsung's exynos-snapshot log region, which
++ * S-Boot keeps over a reset. Linux sees:
++ *   /chosen/uniloader,sboot-regs      x0-x3 at entry (4 x u64)
++ *   /chosen/uniloader,sboot-dtb       "ok" or why the dtb could not be read
++ *   /chosen/uniloader,sboot-bootargs  S-Boot's command line
++ *   /chosen/uniloader,sboot-dtb-blob  the whole S-Boot dtb, if it fits
++ *                                     (dtc -I dtb on the file in /proc)
++ */
++extern uint64_t prev_boot_regs[4];
++extern char _reloc_start[], _stack_end[];
++
++#define SBOOT_DTB_MAX		0x100000
++
++/* the first two DRAM banks of the dreamlte memory node */
++static int in_dram(uint64_t addr, uint64_t len)
++{
++	if (addr >= 0x80000000ULL && addr + len <= 0x80000000ULL + 0x3c800000ULL)
++		return 1;
++	if (addr >= 0xc0000000ULL && addr + len <= 0x100000000ULL)
++		return 1;
++	return 0;
++}
++
++static void sboot_dtb_to_chosen(void *fdt, int chosen)
++{
++	uint64_t x0 = prev_boot_regs[0];
++	const void *sb = (const void *)x0;
++	uint64_t regs[4];
++	const char *status = "ok";
++	const char *args;
++	uint32_t size;
++	int off, len, ret;
++
++	for (unsigned int i = 0; i < 4; i++)
++		regs[i] = cpu_to_fdt64(prev_boot_regs[i]);
++	fdt_setprop(fdt, chosen, "uniloader,sboot-regs", regs, sizeof(regs));
++
++	if (!x0 || (x0 & 7) || !in_dram(x0, 64)) {
++		status = "x0 is not a RAM address";
++		goto out;
++	}
++	if (x0 < (uint64_t)_stack_end && x0 + 64 > (uint64_t)_reloc_start) {
++		status = "x0 points into uniLoader (overwritten by the relocation)";
++		goto out;
++	}
++	if (fdt_check_header(sb)) {
++		status = "no dtb header at x0";
++		goto out;
++	}
++	size = fdt_totalsize(sb);
++	if (size > SBOOT_DTB_MAX || !in_dram(x0, size)) {
++		status = "dtb size out of range";
++		goto out;
++	}
++	if (x0 < (uint64_t)_stack_end && x0 + size > (uint64_t)_reloc_start) {
++		status = "dtb overlaps uniLoader (overwritten by the relocation)";
++		goto out;
++	}
++
++	off = fdt_path_offset(sb, "/chosen");
++	args = off < 0 ? NULL : fdt_getprop(sb, off, "bootargs", &len);
++	if (!args || len <= 0) {
++		status = "no /chosen/bootargs in the S-Boot dtb";
++	} else {
++		fdt_setprop(fdt, chosen, "uniloader,sboot-bootargs", args, len);
++		printk(KERN_INFO, "S-Boot bootargs: %s\n", args);
++	}
++
++	ret = fdt_setprop(fdt, chosen, "uniloader,sboot-dtb-blob", sb, size);
++	if (ret)
++		printk(KERN_ERR, "S-Boot dtb (%u bytes) not passed on: %s\n",
++		       size, fdt_strerror(ret));
++out:
++	printk(KERN_INFO, "S-Boot dtb at 0x%lx: %s\n", (unsigned long)x0, status);
++	fdt_setprop_string(fdt, chosen, "uniloader,sboot-dtb", status);
++}
++
+ /* Called by ramdisk_handler_patch_dtb() with the /chosen node offset */
+ void board_patch_dtb(void *fdt, int chosen)
+ {
++	sboot_dtb_to_chosen(fdt, chosen);
++
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(usb_ldos); i++) {
+ 		struct usb_ldo *l = &usb_ldos[i];
+ 		uint32_t cells[2] = { l->before, l->after };

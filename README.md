@@ -43,6 +43,7 @@ top of clean upstream checkouts.
 | Bluetooth, audio, modem, camera | ❌ not started | |
 | PMIC (S2MPS17) driver | ❌ none | uniLoader sets the few LDOs we need before Linux starts |
 | RTC | ❌ none | Clock comes from NTP once networked |
+| **Watchdog, crash logs** | 🟡 written, untested | Watchdog driver for the 8895 (patches 0073–0074) fed by systemd: a frozen SoC resets after 30 s; soft/hard lockups panic, a panic reboots after 10 s. ramoops 1 MiB uncached, seven memory probes to find RAM that survives a reset (0075); uniLoader passes S-Boot's command line on (uniLoader 0002). `s8-crashlog`, [TESTPLAN-CRASHLOG.md](docs/TESTPLAN-CRASHLOG.md) |
 | Suspend | 🟡 s2idle written, untested | `CONFIG_SUSPEND` on: s2idle only (0069–0072). UFS stays active, the charger refuses to sleep while plugged in, wake by power key or USB-C plug. [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md). Suspend-to-RAM needs vendor-like PMU wakeup masks + PSCI power_state 0x03000000 (HANDOFF-CPU.md §10) |
 
 Detailed engineering notes per subsystem: status, how it works, hardware
@@ -62,6 +63,7 @@ facts, what failed and why, open items.
 | [HANDOFF-GPU.md](docs/HANDOFF-GPU.md) | Mali-G71 with Panfrost (0036–0038), fused-off shader cores, Mesa GL/Vulkan, sway on the GPU, power; MFC v11 hardware video study |
 | [TESTPLAN-DOCKED.md](docs/TESTPLAN-DOCKED.md) | Ordered phone tests for the docked heat work (0061–0065, `s8-dock-diag`, IPA, charger cap, PMU init, CPD), each with how to undo it |
 | [TESTPLAN-SLEEP.md](docs/TESTPLAN-SLEEP.md) | Phone tests for the GPU power domain (0066–0068) and s2idle (0069–0072, `s8-sleep-test`), each with how to undo it |
+| [TESTPLAN-CRASHLOG.md](docs/TESTPLAN-CRASHLOG.md) | Phone tests for the watchdog, lockup panics, ramoops and which memory survives a reset (0073–0075, uniLoader 0002, `s8-crashlog`) |
 
 ## Next goals
 
@@ -74,25 +76,24 @@ devfreq and unused power domains, GPU with sway. What is still open:
 
 1. **Crash logs that survive a reboot (ramoops).** Hard freezes (the
    docked idle hangs, K2/K3) leave nothing: the journal misses the last
-   seconds, there is no panic, and ramoops at 0x92000000 (32 KiB: 16 KiB
-   dump + 16 KiB console, from the mainline dreamlte DT) kept nothing, not
-   even a `/dev/kmsg` marker across a warm reboot (HANDOFF-CPU.md §9.2).
-   Likely cause (not tested): S-Boot clears or reuses that memory. Samsung's
-   kernel keeps its log and a 32 KiB pstore in the "exynos-snapshot" region
-   that S-Boot passes as `ess_setup=size@addr` on its command line, which
-   uniLoader drops (vendor `drivers/trace/exynos-ss.c`,
-   `CONFIG_EXYNOS_SNAPSHOT_PSTORE`). Steps:
-   - find the `ess_setup=` value: `strings` on the S-Boot image (`/dev/sdb`
-     from the phone), or have uniLoader keep S-Boot's command line;
-   - test what survives: write a pattern with `devmem` at 0x92000000 and in
-     S-Boot's region, warm reboot, read back; then the same with a forced
-     restart (Vol Down + Power);
-   - move ramoops to a surviving address, larger console buffer, add
-     `pmsg-size` (`PSTORE_PMSG` is on but has no buffer);
-   - make hangs end in a record: a watchdog driver for the 8895 and
-     panic on soft/hard lockup, so the phone reboots by itself with a dump;
-   - read it back in Debian: `/sys/fs/pstore`, `systemd-pstore` archiving
-     to `/var/lib/systemd/pstore`.
+   seconds, there is no panic, and the old ramoops (32 KiB at 0x92000000)
+   kept nothing, not even a `/dev/kmsg` marker across a warm reboot
+   (HANDOFF-CPU.md §9.2). The kernel image (uniLoader puts it at
+   0x90000000) ends at 0x91a70000, so the kernel itself does not overwrite
+   it: S-Boot probably clears or reuses that memory. Written, waiting for
+   the phone ([TESTPLAN-CRASHLOG.md](docs/TESTPLAN-CRASHLOG.md)):
+   - uniLoader 0002 passes S-Boot's command line on (`ess_setup=`,
+     `sec_debug.base=`: the memory Samsung's kernel keeps its logs in
+     across a reset) and its whole dtb;
+   - a watchdog driver for the 8895 (0073–0074) that systemd feeds, panic
+     on soft/hard lockups, reboot 10 s after a panic: a hang now ends in a
+     reset;
+   - ramoops 1 MiB uncached with a pmsg buffer, plus seven 4 KiB memory
+     probes (0075); `s8-crashlog test warm|panic|wdt` then `check` shows
+     what survived each kind of reset;
+   - `systemd-pstore` archives the records to `/var/lib/systemd/pstore`.
+   Then: move ramoops to memory that survives and drop the probes; run the
+   docked overnight idle test (K2).
 2. **Lower the idle power floor (kernel).** Goals K1–K10 in
    [HANDOFF-CPU.md](docs/HANDOFF-CPU.md) §8.3. Docked on the TV the phone
    draws ~3.25 W quiet against 1.15 W on the panel alone (K10: what the DP
@@ -267,8 +268,12 @@ out/            build output: uniLoader, ramdisk.cpio.gz, new-boot.img,
 | `0070-power-supply-max77865-system-sleep.patch` | Charger refuses system sleep while plugged in (`sleep_on_charger=1` overrides); poll stopped across sleep on battery |
 | `0071-usb-typec-s2mm005-system-sleep.patch` | Type-C: poll work stopped across sleep, one read on resume |
 | `0072-arm64-dts-exynos8895-dreamlte-usb-c-wakes-the-system.patch` | `wakeup-source` on the S2MM005: plugging a cable or dock wakes the phone |
+| `0073-watchdog-s3c2410_wdt-add-exynos8895.patch` | Watchdog variant `samsung,exynos8895-wdt`: Exynos7 PMU registers with bit 24, as the vendor kernel |
+| `0074-arm64-dts-exynos8895-add-the-watchdog.patch` | PERIS WDT_CLUSTER1 at 0x10060000 (SPI 454, OSCCLK counter clock) |
+| `0075-arm64-dts-exynos8895-dreamlte-larger-ramoops-and-memory-probes.patch` | ramoops 1 MiB uncached (console 512 KiB, pmsg 128 KiB); seven 4 KiB no-map memory probes for `s8-crashlog` |
 | `debug/0011-…-bringup-debug.patch` | Not applied by the build. UFS bring-up knobs (`probe_enable`, `skip_smc`) and `8895dbg:` markers |
 | `uniloader/0001-dreamlte-enable-usb-phy-ldos.patch` | Enables S2MPS17 LDO6/LDO10 (USB PHY supplies), passes values to Linux via `/chosen` |
+| `uniloader/0002-dreamlte-pass-the-sboot-dtb-and-bootargs-to-linux.patch` | Keeps x0-x3 at entry; S-Boot's command line and dtb in `/chosen/uniloader,sboot-*` (TESTPLAN-CRASHLOG.md) |
 
 Patches carry `Assisted-by:` tags and no AI `Signed-off-by:` (per
 `Documentation/process/coding-assistants.rst`). Only the human submitter
@@ -296,6 +301,7 @@ adds a Signed-off-by.
 | `scripts/rootfs-files/s8-panvk.sh` | `/etc/profile.d`: Vulkan on PanVK (`VK_ICD_FILENAMES`, `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, `PANVK_DEBUG=sync`) |
 | `scripts/rootfs-files/s8-kiosk`, `s8-kiosk.conf`, `s8-kiosk-login`, `s8-panel-auto` | Chromium kiosk started by sway, auto-login over DevTools, panel off while the TV is on (see [Kiosk](#kiosk-chromium)) |
 | `scripts/rootfs-files/90-s8-thermal.rules` | udev: the big0 thermal zone on the power allocator (IPA, patch 0062) |
+| `scripts/rootfs-files/s8-crashlog`, `10-s8-watchdog.conf` | Crash logs: S-Boot command line, reset reason, pstore files; arms the memory probes and a ramoops marker, triggers a warm/panic/watchdog reset and checks what survived (TESTPLAN-CRASHLOG.md). systemd drop-in that feeds the watchdog (30 s) |
 | `scripts/rootfs-files/s8-dock-diag` | Docked power/heat A/B in one run: kiosk, Chromium stopped, panel frames on/off, TV output off; power, clocks, idle, temperatures, IRQs per step (HANDOFF-CPU.md §8.6) |
 | `scripts/rootfs-files/70-usb-ethernet.network`, `60-wlan.network`, `wpa_supplicant-wlp1s0.conf` | DHCP on USB Ethernet (metric 100) and Wi-Fi; wpa_supplicant config with no networks |
 | `scripts/rootfs-files/s8-sway.conf`, `s8-bar`, `s8-settings` | sway config (`/etc/s8/sway.conf`: panel scale 3, `DP-1` to its right, touch on the panel), the bar status with tap buttons, and the display/Wi-Fi/network settings applet |
