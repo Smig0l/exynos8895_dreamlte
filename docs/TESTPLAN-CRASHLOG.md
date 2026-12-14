@@ -81,7 +81,21 @@ Expected:
 - memory probes: each `zeroed` or `overwritten` (nothing armed yet), none
   `cannot map`.
 
-Result:
+Result (2026-12-14, phone 2 docked, kernels #71-#73): `dtb: ok`, x0 =
+0x8a000000; bootargs carry `ess_setup=0x91200000`,
+`sec_debug.base=0x100000@0x92286000`, `sec_avc_log=0x40000@0x92202000`,
+`auto_summary_log=0x10000@0x92388000`; debug level 0x4f4c LOW (no Upload
+mode seen in any test). ramoops `0x100000@0x92000000`, seven memprobes
+reserved. Two bugs found and fixed:
+- **#71: any `/dev/pmsg0` write oopsed** (alignment fault in
+  `persistent_ram_update_user`): `unbuffered` maps ramoops as Device
+  memory, and copy_from_user writes unaligned. 0075 now keeps the default
+  write-combine mapping. The oopsed writers stayed in D state and held up
+  the next shutdown for ~12 min.
+- watchdog sysfs (`identity`, `timeout`, `bootstatus`) was missing:
+  `WATCHDOG_SYSFS` added to the config.
+- `RebootWatchdogSec=2min` is refused (EINVAL, max_timeout is 82 s):
+  set to 80 s.
 
 ## 2. Warm reboot
 
@@ -95,7 +109,12 @@ What to look for: which probes say `KEPT`; whether the `pmsg` and
 `console` markers are `FOUND` (ramoops at 0x92000000 survived). A probe
 that is `overwritten` with a pattern is memory S-Boot uses itself.
 
-Result:
+Result: probes KEPT except `b0000000` (zeroed by S-Boot on every reset);
+pmsg marker FOUND. The old 32 KiB ramoops also survived the #62 -> #69
+warm reboot (console-ramoops-0 recovered).
+Note: systemd-pstore deleting `console-ramoops-0` at boot makes ramoops
+zap the live console zone, so a console record only has what was logged
+after systemd-pstore ran (~15 s into the boot).
 
 ## 3. Panic
 
@@ -108,7 +127,8 @@ s8-crashlog check
 Expected if ramoops survives: a `dmesg-ramoops-0` with the panic trace
 (`sysrq: Trigger a crash`) in `/var/lib/systemd/pstore/`.
 
-Result:
+Result: OK. `dmesg-ramoops-0` (panic trace) and the console record both
+FOUND, reboot 10 s after the panic, no Upload mode, probes KEPT as above.
 
 ## 4. Watchdog reset (what a frozen SoC does)
 
@@ -129,7 +149,17 @@ registers RST_STAT 0x404, DISABLE_WDT 0x408 and MASK_WDT_RESET_REQUEST
 0x40c; while Linux runs the watchdog, bit 24 of 0x40c should be 0). Then
 the next try is WDT_CLUSTER0 at 0x10050000.
 
-Result:
+Result: **#72 did not reset**: the counter ran out (wdctl `Timeleft 0`)
+but DISABLE_WDT stayed 0xffffffff. Clearing bit 24 by hand (`busybox
+devmem 0x16480408 32 0xfeffffff`) reset the phone at once. The vendor
+driver does clear it (`s3c2410wdt_automatic_disable_wdt(wdt, false)` at
+probe), so 0073 now sets `QUIRK_HAS_PMU_AUTO_DISABLE`. #73: DISABLE_WDT and
+MASK both 0xfeffffff while running; `test wdt` resets after ~10 s,
+`last reset was the WATCHDOG`, RST_STAT 0x01000000, S-Boot
+`reset_reason=3`, probes KEPT, pmsg marker FOUND. **Open: no console
+record after a watchdog reset** (it survives warm reboots and panics):
+S-Boot's watchdog path may touch the console zone, or the zone header is
+lost; next try: a memprobe inside 0x92040000-0x920bffff.
 
 ## 5. Forced restart (Vol Down + Power)
 
@@ -143,7 +173,7 @@ This is a PMIC reset; DRAM may well lose its content here. Good to know
 for hangs where the user forces a restart before the watchdog fires (wait
 at least 40 s before forcing one from now on).
 
-Result:
+Result: not run (needs hands on the phone).
 
 ## 6. Then
 

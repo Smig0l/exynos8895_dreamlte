@@ -2,8 +2,10 @@ watchdog: s3c2410_wdt: add the Exynos 8895
 
 The Exynos 8895 watchdog is the Exynos7 one with its PMU bits at 24: reset
 mask in MASK_WDT_RESET_REQUEST (0x40c), watchdog reset in RST_STAT (0x404),
-as in the vendor kernel's exynos8 variant. Like the vendor kernel, leave
-DISABLE_WDT (0x408) alone. A separate counter clock (OSCCLK).
+as in the vendor kernel's exynos8 variant. Like the vendor kernel, also
+clear bit 24 of DISABLE_WDT (0x408) while the watchdog runs: S-Boot leaves
+it set (0xffffffff), and with it set the counter expires without a reset
+(tested on the phone, kernel #72). A separate counter clock (OSCCLK).
 
 Assisted-by: Claude (Anthropic)
 ---
@@ -38,8 +40,8 @@ index d11cf2382..7e4cfe399 100644
 +/*
 + * Exynos 8895: the watchdog at 0x10060000 (PERIS WDT_CLUSTER1) uses the
 + * Exynos7 PMU registers with bit 24, as the vendor kernel's exynos8
-+ * variant. The vendor kernel only writes MASK_WDT_RESET_REQUEST, never
-+ * DISABLE_WDT, so neither does this one.
++ * variant. Both DISABLE_WDT and MASK_WDT_RESET_REQUEST must be cleared,
++ * as the vendor kernel does: S-Boot leaves DISABLE_WDT set.
 + */
 +static const struct s3c2410_wdt_variant drv_data_exynos8895 = {
 +	.disable_reg = EXYNOS5_WDT_DISABLE_REG_OFFSET,
@@ -48,7 +50,7 @@ index d11cf2382..7e4cfe399 100644
 +	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
 +	.rst_stat_bit = 24,
 +	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET | \
-+		  QUIRK_HAS_PMU_RST_STAT,
++		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_PMU_AUTO_DISABLE,
 +};
 +
  static const struct s3c2410_wdt_variant drv_data_exynos850_cl0 = {

@@ -89,7 +89,7 @@ $C -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG
 # /etc/systemd/system.conf.d/10-s8-watchdog.conf), resets a hard-frozen SoC;
 # soft and hard (buddy: no NMI on this GIC) lockups panic, and a panic reboots
 # after 10 s. ramoops keeps the console across the reboot.
-$C -e WATCHDOG -e WATCHDOG_CORE -e S3C2410_WATCHDOG
+$C -e WATCHDOG -e WATCHDOG_CORE -e WATCHDOG_SYSFS -e S3C2410_WATCHDOG
 $C -e DEBUG_KERNEL -e SOFTLOCKUP_DETECTOR --set-val BOOTPARAM_SOFTLOCKUP_PANIC 1
 $C -e HARDLOCKUP_DETECTOR -e HARDLOCKUP_DETECTOR_PREFER_BUDDY -e BOOTPARAM_HARDLOCKUP_PANIC
 $C --set-val PANIC_TIMEOUT 10
